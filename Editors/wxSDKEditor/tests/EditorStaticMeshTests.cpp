@@ -11,6 +11,7 @@
 #include "editor_render/EditorStaticMeshPicking.h"
 #include "editor_render/EditorRenderScene.h"
 #include "editor_render/EditorSoftwareWireframeRenderer.h"
+#include "editor_view/EditorCameraFraming.h"
 #include "editor_view/EditorViewportController.h"
 
 #include "EditorTestObjectFiles.h"
@@ -463,6 +464,125 @@ int RunEditorStaticMeshTests()
         Camera(), false);
     failures += Check(!nearFrame.lines.empty(),
         "segments crossing the near plane are clipped and retained");
+
+    {
+        // Frame Selected line of sight against decoded static meshes: the
+        // small "near" mesh is the target, scaled quads are terrain and walls.
+        cache.Request(*quadAsset, &reason);
+        cache.Request(*nearAsset, &reason);
+        EditorRenderInstance target = Instance(*nearAsset);
+        target.logicalPath = "framed-target";
+        target.selected = true;
+        const EditorCameraFramingTarget framingTarget =
+            MakeEditorCameraFramingTarget(ComputeEditorWireframeWorldBounds(target));
+        const auto quadInstance = [&](const char* path)
+        {
+            EditorRenderInstance result = Instance(*quadAsset);
+            result.logicalPath = path;
+            result.transform.sx = 10.0f;
+            result.transform.sy = 10.0f;
+            return result;
+        };
+        const auto frameIn = [&](const EditorRenderScene& framingScene,
+            EditorViewportController& framing)
+        {
+            framing.OnResize(800, 600);
+            return framing.FrameCameraOn(framingTarget,
+                MakeEditorStaticMeshFramingOcclusion(framingScene, cache,
+                    target.logicalPath));
+        };
+        const auto centered = [&](const EditorViewportState& state)
+        {
+            const EditorProjectedPoint point = ProjectEditorWorldPoint(
+                {framingTarget.x, framingTarget.y, framingTarget.z},
+                MakeEditorRenderFrameContext(state));
+            return point.insideViewport &&
+                std::fabs(point.screenX - 400.0f) < 0.5f &&
+                std::fabs(point.screenY - 300.0f) < 0.5f;
+        };
+        // Independent check: first hit from a pose toward the target center,
+        // stopping extra units past the bounding sphere's near side.
+        const auto castToTarget = [&](const EditorRenderScene& framingScene,
+            const EditorCameraFramingPose& pose, float extra,
+            const std::string& ignored)
+        {
+            EditorStaticMeshRay ray;
+            ray.originX = pose.x; ray.originY = pose.y; ray.originZ = pose.z;
+            ray.directionX = framingTarget.x - pose.x;
+            ray.directionY = framingTarget.y - pose.y;
+            ray.directionZ = framingTarget.z - pose.z;
+            ray.maximumDistance = std::sqrt(ray.directionX * ray.directionX +
+                ray.directionY * ray.directionY + ray.directionZ * ray.directionZ) -
+                framingTarget.radius + extra;
+            return CastEditorStaticMeshRay(framingScene, cache, ray, ignored);
+        };
+        const auto poseOf = [](const EditorViewportState& state)
+        {
+            return EditorCameraFramingPose{state.camera.x, state.camera.y,
+                state.camera.z, state.camera.yaw, state.camera.pitch};
+        };
+
+        EditorRenderScene openScene;
+        openScene.Add(target);
+        EditorRenderInstance ground = quadInstance("ground");
+        ground.transform.pitch = 1.57079632679f;
+        // Keep the quad's diagonal edge away from the target center.
+        ground.transform.x = 0.37f;
+        ground.transform.z = 0.21f;
+        openScene.Add(ground);
+        EditorViewportController open;
+        open.SetCameraOrientation(20.0f, 5.0f);
+        const EditorCameraFramingResult openResult = frameIn(openScene, open);
+        const EditorCameraFramingPose openPose = poseOf(open.State());
+        failures += Check(openResult.unobstructed && openResult.candidate == 0 &&
+            std::fabs(open.State().camera.yaw - 20.0f) < 0.001f &&
+            std::fabs(open.State().camera.pitch + 25.0f) < 0.001f &&
+            open.State().camera.y > framingTarget.maximumY &&
+            centered(open.State()) &&
+            !castToTarget(openScene, openPose, 0.0f, target.logicalPath).hit &&
+            castToTarget(openScene, openPose, framingTarget.radius + 0.05f,
+                target.logicalPath).logicalPath == "ground",
+            "unobstructed framing keeps yaw, centers the target and ignores terrain inside its bounds");
+
+        EditorRenderScene tallScene;
+        tallScene.Add(target);
+        EditorRenderInstance tallWall = quadInstance("tall-wall");
+        tallWall.transform.z = -0.6f;
+        tallScene.Add(tallWall);
+        const auto tallCandidates = EditorCameraFramingCandidates(framingTarget, 0.0f);
+        EditorViewportController tall;
+        const EditorCameraFramingResult tallResult = frameIn(tallScene, tall);
+        failures += Check(castToTarget(tallScene, tallCandidates[0], 0.0f, {})
+                .logicalPath == "tall-wall" &&
+            castToTarget(tallScene, tallCandidates[0], framingTarget.radius + 0.5f,
+                "tall-wall").logicalPath == "framed-target" &&
+            tallResult.unobstructed && tallResult.candidate == 5 &&
+            std::fabs(tall.State().camera.yaw - 90.0f) < 0.001f &&
+            std::fabs(tall.State().camera.pitch + 25.0f) < 0.001f &&
+            centered(tall.State()) &&
+            !castToTarget(tallScene, poseOf(tall.State()), 0.0f,
+                target.logicalPath).hit,
+            "a wall hiding the target from every elevation turns to an unblocked heading");
+
+        EditorRenderScene lowScene;
+        lowScene.Add(target);
+        EditorRenderInstance lowWall = quadInstance("low-wall");
+        lowWall.transform.sy = 0.25f;
+        lowWall.transform.y = 0.3f;
+        lowWall.transform.z = -1.2f;
+        lowScene.Add(lowWall);
+        EditorViewportController low;
+        const EditorCameraFramingResult lowResult = frameIn(lowScene, low);
+        failures += Check(castToTarget(lowScene, tallCandidates[0], 0.0f,
+                target.logicalPath).logicalPath == "low-wall" &&
+            lowResult.unobstructed && lowResult.candidate == 1 &&
+            std::fabs(low.State().camera.yaw) < 0.001f &&
+            std::fabs(low.State().camera.pitch + 45.0f) < 0.001f &&
+            centered(low.State()) &&
+            !castToTarget(lowScene, poseOf(low.State()), 0.0f,
+                target.logicalPath).hit,
+            "a low obstacle raises the camera and keeps the heading");
+    }
 
     EditorWireframeCamera zeroCamera = Camera(); zeroCamera.viewportWidth = 0;
     failures += Check(!renderer.Render(scene, registry, cache, zeroCamera, false)

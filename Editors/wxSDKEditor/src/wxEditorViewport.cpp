@@ -387,12 +387,23 @@ bool wxEditorViewport::FrameSelected()
     const EditorWireframeWorldBounds bounds = renderInstance
         ? ComputeEditorWireframeWorldBounds(*renderInstance)
         : EditorWireframeWorldBounds{};
+    EditorCameraFramingTarget target;
     if (bounds.valid)
-        controller_.FrameCameraOn(bounds.center.x, bounds.center.y,
-            bounds.center.z, bounds.radius);
+        target = MakeEditorCameraFramingTarget(bounds);
     else
-        controller_.FrameCameraOn(selected->x, selected->y, selected->z,
-            (std::max)({selected->sizeX, selected->sizeY, selected->sizeZ}) * 0.5f);
+    {
+        target.x = selected->x;
+        target.y = selected->y;
+        target.z = selected->z;
+        target.radius = (std::max)({selected->sizeX, selected->sizeY,
+            selected->sizeZ}) * 0.5f;
+    }
+    // Decoded static meshes (terrain, buildings) between the camera and the
+    // object make framing try a higher or different viewpoint.
+    controller_.FrameCameraOn(target, geometryCache_
+        ? MakeEditorStaticMeshFramingOcclusion(renderScene_, *geometryCache_,
+            previewScene_.SelectedPath())
+        : EditorCameraFramingOcclusion{});
     Refresh(false);
     return true;
 }

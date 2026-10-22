@@ -19,19 +19,31 @@ struct Vector3
     float x = 0.0f, y = 0.0f, z = 0.0f;
 };
 
-Vector3 Transform(const EditorGeometryPosition& source,
-    const EditorTransform& transform)
+// Same math as the renderers' instance transform, with the rotation terms
+// evaluated once per instance instead of once per vertex.
+class InstanceTransform
 {
-    float x=source.x*transform.sx,y=source.y*transform.sy,
-        z=source.z*transform.sz;
-    const float cz=std::cos(transform.roll),sz=std::sin(transform.roll);
-    const float rzX=x*cz-y*sz,rzY=x*sz+y*cz;x=rzX;y=rzY;
-    const float cx=std::cos(transform.pitch),sx=std::sin(transform.pitch);
-    const float rxY=y*cx-z*sx,rxZ=y*sx+z*cx;y=rxY;z=rxZ;
-    const float cy=std::cos(transform.yaw),sy=std::sin(transform.yaw);
-    const float ryX=x*cy+z*sy,ryZ=-x*sy+z*cy;x=ryX;z=ryZ;
-    return {x+transform.x,y+transform.y,z+transform.z};
-}
+public:
+    explicit InstanceTransform(const EditorTransform& transform) :
+        transform_(transform),
+        cosRoll_(std::cos(transform.roll)),sinRoll_(std::sin(transform.roll)),
+        cosPitch_(std::cos(transform.pitch)),sinPitch_(std::sin(transform.pitch)),
+        cosYaw_(std::cos(transform.yaw)),sinYaw_(std::sin(transform.yaw)) {}
+
+    Vector3 Apply(const EditorGeometryPosition& source) const
+    {
+        float x=source.x*transform_.sx,y=source.y*transform_.sy,
+            z=source.z*transform_.sz;
+        const float rzX=x*cosRoll_-y*sinRoll_,rzY=x*sinRoll_+y*cosRoll_;x=rzX;y=rzY;
+        const float rxY=y*cosPitch_-z*sinPitch_,rxZ=y*sinPitch_+z*cosPitch_;y=rxY;z=rxZ;
+        const float ryX=x*cosYaw_+z*sinYaw_,ryZ=-x*sinYaw_+z*cosYaw_;x=ryX;z=ryZ;
+        return {x+transform_.x,y+transform_.y,z+transform_.z};
+    }
+
+private:
+    const EditorTransform& transform_;
+    float cosRoll_,sinRoll_,cosPitch_,sinPitch_,cosYaw_,sinYaw_;
+};
 
 Vector3 Subtract(const Vector3& a,const Vector3& b)
 { return {a.x-b.x,a.y-b.y,a.z-b.z}; }
@@ -86,36 +98,29 @@ bool RayTriangle(const Vector3& origin,const Vector3& direction,
 }
 }
 
-EditorStaticMeshPickResult PickEditorStaticMesh(
+EditorStaticMeshPickResult CastEditorStaticMeshRay(
     const EditorRenderScene& scene,const EditorRenderGeometryCache& cache,
-    const EditorViewportState& state,float screenX,float screenY)
+    const EditorStaticMeshRay& ray,const std::string& ignoredLogicalPath)
 {
     EditorStaticMeshPickResult result;
-    if(state.width<=0||state.height<=0||!std::isfinite(screenX)||
-        !std::isfinite(screenY)) return result;
-    const EditorWireframeCamera camera=MakeEditorWireframeCamera(state);
-    if(!camera.IsValid()) return result;
-    const EditorWireframeCameraBasis basis=ComputeEditorWireframeCameraBasis(camera);
-    const float tangent=std::tan(camera.verticalFovDegrees*Pi/360.0f);
-    const float aspect=static_cast<float>(state.width)/state.height;
-    const float nx=2.0f*screenX/state.width-1.0f;
-    const float ny=1.0f-2.0f*screenY/state.height;
-    Vector3 direction{basis.forward.x+basis.right.x*nx*tangent*aspect+
-            basis.up.x*ny*tangent,
-        basis.forward.y+basis.right.y*nx*tangent*aspect+basis.up.y*ny*tangent,
-        basis.forward.z+basis.right.z*nx*tangent*aspect+basis.up.z*ny*tangent};
+    const Vector3 origin{ray.originX,ray.originY,ray.originZ};
+    Vector3 direction{ray.directionX,ray.directionY,ray.directionZ};
     const float length=std::sqrt(Dot(direction,direction));
-    if(!std::isfinite(length)||length<=1.0e-8f) return result;
+    if(!std::isfinite(origin.x)||!std::isfinite(origin.y)||
+        !std::isfinite(origin.z)||!std::isfinite(length)||length<=1.0e-8f||
+        !std::isfinite(ray.maximumDistance)||ray.maximumDistance<=0.0f)
+        return result;
     direction={direction.x/length,direction.y/length,direction.z/length};
-    const Vector3 origin{camera.x,camera.y,camera.z};
-    float nearest=camera.farPlane;
+    float nearest=ray.maximumDistance;
     for(const auto& instance:scene.Instances())
     {
-        if(!instance.visible||instance.logicalPath.empty()) continue;
+        if(!instance.visible||instance.logicalPath.empty()||
+            instance.logicalPath==ignoredLogicalPath) continue;
         if(!RayBounds(origin,direction,ComputeEditorWireframeWorldBounds(instance),nearest))
             continue;
         const auto* geometry=cache.Find(instance.assetId);
         if(!geometry) continue;
+        const InstanceTransform transform(instance.transform);
         for(const auto& mesh:geometry->meshes)
         {
             const bool rendered=!mesh.buffer.renderVertices.empty()&&
@@ -131,18 +136,44 @@ EditorStaticMeshPickResult PickEditorStaticMesh(
                 const auto position=[&](std::uint32_t index)->EditorGeometryPosition
                 { return rendered?mesh.buffer.renderVertices[index].position:
                     mesh.buffer.positions[index]; };
-                const Vector3 a=Transform(position(triangle.a),instance.transform);
-                const Vector3 b=Transform(position(triangle.b),instance.transform);
-                const Vector3 c=Transform(position(triangle.c),instance.transform);
+                const Vector3 a=transform.Apply(position(triangle.a));
+                const Vector3 b=transform.Apply(position(triangle.b));
+                const Vector3 c=transform.Apply(position(triangle.c));
                 float distance=0.0f;
                 if(RayTriangle(origin,direction,a,b,c,distance)&&distance<nearest)
                 {
                     nearest=distance;result.hit=true;result.distance=distance;
                     result.logicalPath=instance.logicalPath;
                     result.assetId=instance.assetId;
+                    if(ray.anyHit) return result;
                 }
             }
         }
     }
     return result;
+}
+
+EditorStaticMeshPickResult PickEditorStaticMesh(
+    const EditorRenderScene& scene,const EditorRenderGeometryCache& cache,
+    const EditorViewportState& state,float screenX,float screenY)
+{
+    if(state.width<=0||state.height<=0||!std::isfinite(screenX)||
+        !std::isfinite(screenY)) return {};
+    const EditorWireframeCamera camera=MakeEditorWireframeCamera(state);
+    if(!camera.IsValid()) return {};
+    const EditorWireframeCameraBasis basis=ComputeEditorWireframeCameraBasis(camera);
+    const float tangent=std::tan(camera.verticalFovDegrees*Pi/360.0f);
+    const float aspect=static_cast<float>(state.width)/state.height;
+    const float nx=2.0f*screenX/state.width-1.0f;
+    const float ny=1.0f-2.0f*screenY/state.height;
+    EditorStaticMeshRay ray;
+    ray.originX=camera.x;ray.originY=camera.y;ray.originZ=camera.z;
+    ray.directionX=basis.forward.x+basis.right.x*nx*tangent*aspect+
+        basis.up.x*ny*tangent;
+    ray.directionY=basis.forward.y+basis.right.y*nx*tangent*aspect+
+        basis.up.y*ny*tangent;
+    ray.directionZ=basis.forward.z+basis.right.z*nx*tangent*aspect+
+        basis.up.z*ny*tangent;
+    ray.maximumDistance=camera.farPlane;
+    return CastEditorStaticMeshRay(scene,cache,ray);
 }

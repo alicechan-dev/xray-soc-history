@@ -33,6 +33,20 @@ bool Near(float left, float right)
 {
     return std::fabs(left - right) < 0.001f;
 }
+
+// True when the camera's forward vector points at the given world point.
+bool LooksAt(const EditorViewportCamera& camera, float x, float y, float z)
+{
+    constexpr float degreesToRadians = 0.01745329251994329577f;
+    const float yaw = camera.yaw * degreesToRadians;
+    const float pitch = camera.pitch * degreesToRadians;
+    const float dx = x - camera.x, dy = y - camera.y, dz = z - camera.z;
+    const float length = std::sqrt(dx * dx + dy * dy + dz * dz);
+    return length > 0.0f &&
+        Near(dx / length, std::sin(yaw) * std::cos(pitch)) &&
+        Near(dy / length, std::sin(pitch)) &&
+        Near(dz / length, std::cos(yaw) * std::cos(pitch));
+}
 }
 
 int RunEditorViewportControllerTests()
@@ -178,12 +192,83 @@ int RunEditorViewportControllerTests()
         "camera reset restores documented defaults");
     controller.FrameCameraOn(7.0f, 3.0f, 11.0f, 2.0f);
     check(Near(controller.State().camera.x, 7.0f) &&
-        Near(controller.State().camera.y, 3.0f) &&
+        controller.State().camera.y > 3.0f + 2.0f &&
         controller.State().camera.z < 9.0f &&
-        11.0f - controller.State().camera.z > 0.0f &&
         Near(controller.State().camera.yaw, 0.0f) &&
-        Near(controller.State().camera.pitch, 0.0f),
-        "frame-selected seam places camera with target in front along positive Z");
+        Near(controller.State().camera.pitch, -25.0f) &&
+        LooksAt(controller.State().camera, 7.0f, 3.0f, 11.0f),
+        "frame-selected keeps yaw zero, looks down at the target from above its bounds");
+
+    {
+        EditorCameraFramingTarget target;
+        target.x = -4.0f; target.y = 12.0f; target.z = 30.0f; target.radius = 1.5f;
+        EditorViewportController framing;
+        framing.SetCameraOrientation(30.0f, 10.0f);
+        const EditorCameraFramingResult clear = framing.FrameCameraOn(target,
+            [](const EditorCameraFramingPose&, const EditorCameraFramingTarget&)
+            { return false; });
+        const EditorViewportCamera& camera = framing.State().camera;
+        const float distance = EditorCameraFramingDistance(target.radius);
+        const float dx = target.x - camera.x, dy = target.y - camera.y,
+            dz = target.z - camera.z;
+        check(clear.unobstructed && clear.candidate == 0 &&
+            clear.candidatesTested == 1 && Near(camera.yaw, 30.0f) &&
+            Near(camera.pitch, -25.0f) && camera.y > target.y + target.radius &&
+            Near(std::sqrt(dx * dx + dy * dy + dz * dz), distance) &&
+            LooksAt(camera, target.x, target.y, target.z),
+            "unobstructed framing keeps the current yaw and centers the target");
+
+        const auto candidates = EditorCameraFramingCandidates(target, 30.0f);
+        bool allCentered = candidates.size() == 24;
+        for (const EditorCameraFramingPose& pose : candidates)
+        {
+            EditorViewportCamera poseCamera;
+            poseCamera.x = pose.x; poseCamera.y = pose.y; poseCamera.z = pose.z;
+            poseCamera.yaw = pose.yaw; poseCamera.pitch = pose.pitch;
+            allCentered = allCentered && pose.pitch < 0.0f &&
+                LooksAt(poseCamera, target.x, target.y, target.z);
+        }
+        const auto again = EditorCameraFramingCandidates(target, 30.0f);
+        bool deterministic = again.size() == candidates.size();
+        for (std::size_t index = 0; deterministic && index < again.size(); ++index)
+            deterministic = again[index].x == candidates[index].x &&
+                again[index].y == candidates[index].y &&
+                again[index].z == candidates[index].z &&
+                again[index].yaw == candidates[index].yaw &&
+                again[index].pitch == candidates[index].pitch;
+        check(allCentered && deterministic &&
+            Near(candidates[1].yaw, 30.0f) && Near(candidates[1].pitch, -45.0f) &&
+            Near(candidates[2].pitch, -70.0f) && Near(candidates[3].yaw, 75.0f) &&
+            Near(candidates[4].yaw, -15.0f) && Near(candidates[9].yaw, -150.0f) &&
+            Near(candidates[23].yaw, -150.0f) && Near(candidates[23].pitch, -70.0f),
+            "framing candidates are deterministic, look down and center the target");
+
+        const EditorCameraFramingResult higher = framing.FrameCameraOn(target,
+            [](const EditorCameraFramingPose& pose, const EditorCameraFramingTarget&)
+            { return pose.pitch > -30.0f; });
+        check(higher.unobstructed && higher.candidate == 1 &&
+            Near(framing.State().camera.yaw, 30.0f) &&
+            Near(framing.State().camera.pitch, -45.0f),
+            "a blocked low view raises the camera before changing heading");
+
+        const EditorCameraFramingResult turned = framing.FrameCameraOn(target,
+            [](const EditorCameraFramingPose& pose, const EditorCameraFramingTarget&)
+            { return std::fabs(std::remainder(pose.yaw - 30.0f, 360.0f)) <= 50.0f; });
+        check(turned.unobstructed && turned.candidate == 5 &&
+            turned.candidatesTested == 6 &&
+            Near(framing.State().camera.yaw, 120.0f) &&
+            Near(framing.State().camera.pitch, -25.0f),
+            "a heading blocked at every elevation turns to the nearest clear side");
+
+        framing.SetCameraOrientation(30.0f, 10.0f);
+        const EditorCameraFramingResult blocked = framing.FrameCameraOn(target,
+            [](const EditorCameraFramingPose&, const EditorCameraFramingTarget&)
+            { return true; });
+        check(!blocked.unobstructed && blocked.candidatesTested == 24 &&
+            blocked.candidate == 0 && Near(framing.State().camera.yaw, 30.0f) &&
+            Near(framing.State().camera.pitch, -25.0f),
+            "fully blocked framing falls back to the preferred view");
+    }
 
     controller.Render();
     check(renderer.renderCount == 1 &&

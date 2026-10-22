@@ -1,6 +1,7 @@
 #ifndef XR_WX_SDK_EDITOR_EDITOR_VIEWPORT_CONTROLLER_H
 #define XR_WX_SDK_EDITOR_EDITOR_VIEWPORT_CONTROLLER_H
 
+#include "editor_view/EditorCameraFraming.h"
 #include "editor_view/EditorViewportState.h"
 
 #include <functional>
@@ -51,6 +52,11 @@ public:
     void ToggleGrid();
     void ResetCamera();
     void FrameCameraOn(float x, float y, float z, float radius);
+    // Looks down at the target from the current heading, or from the first
+    // unblocked candidate view (see ChooseEditorCameraFraming).
+    EditorCameraFramingResult FrameCameraOn(
+        const EditorCameraFramingTarget& target,
+        const EditorCameraFramingOcclusion& occluded = {});
     void SetMovementSpeed(float speed);
     float MovementSpeed() const { return state_.camera.movementSpeed; }
     // Sets the current and target orientation together (no smoothing lag).

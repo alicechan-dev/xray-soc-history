@@ -210,19 +210,29 @@ void EditorViewportController::ResetCamera()
 void EditorViewportController::FrameCameraOn(
     float x, float y, float z, float radius)
 {
-    constexpr float halfVerticalFovRadians = 0.52359877559829887308f;
-    const float safeRadius = std::isfinite(radius) && radius > 0.0f
-        ? radius : 1.0f;
-    const float distance = (std::max)(2.0f,
-        safeRadius / std::tan(halfVerticalFovRadians) + safeRadius);
-    state_.camera.x = x;
-    state_.camera.y = y;
-    state_.camera.z = z - distance;
-    state_.camera.yaw = 0.0f;
-    state_.camera.pitch = 0.0f;
+    EditorCameraFramingTarget target;
+    target.x = x;
+    target.y = y;
+    target.z = z;
+    target.radius = radius;
+    FrameCameraOn(target);
+}
+
+EditorCameraFramingResult EditorViewportController::FrameCameraOn(
+    const EditorCameraFramingTarget& target,
+    const EditorCameraFramingOcclusion& occluded)
+{
+    const EditorCameraFramingResult result =
+        ChooseEditorCameraFraming(target, state_.camera.yaw, occluded);
+    state_.camera.x = result.pose.x;
+    state_.camera.y = result.pose.y;
+    state_.camera.z = result.pose.z;
+    state_.camera.yaw = result.pose.yaw;
+    state_.camera.pitch = result.pose.pitch;
     targetYaw_=state_.camera.yaw;targetPitch_=state_.camera.pitch;
     velocityX_=velocityY_=velocityZ_=0.0f;
     ClearInput();
+    return result;
 }
 
 std::string EditorViewportController::OnPrimaryClick(int x, int y) const

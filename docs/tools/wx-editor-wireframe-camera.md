@@ -7,10 +7,11 @@ viewport dimensions. The wx viewport maps its existing camera state into a
 looks along positive Z. Historical object rotation values remain radians and
 are applied roll-Z, pitch-X, then yaw-Y after scale.
 
-`Frame Selected` computes the selected instance's transformed world bounds,
-places the camera behind its center along the yaw-zero positive-Z view axis,
-copies the center Y coordinate, and chooses distance from the bounds radius and
-60-degree vertical FOV. It also resets yaw/pitch to zero. The earlier
+`Frame Selected` computes the selected instance's transformed world bounds and
+chooses distance from the bounds radius and 60-degree vertical FOV. It looks
+down at the bounds center from the current heading and avoids viewpoints that
+static meshes hide; see
+[Camera Controls](wx-editor-camera-controls.md#frame-selected). The earlier
 placeholder path copied only transform X/Z, ignored Y and bounds-center offset,
 and could leave a selected object outside the vertical frustum before geometry
 decode.
