@@ -613,6 +613,75 @@ bool RunProductionRendererTests(HWND window)
         renderer.SetTestHooks({});
     }
 
+    // Labels: rewriting only the previous and current label regions matches
+    // a full-viewport rewrite frame by frame (moved, removed, clipped,
+    // overlapping and many labels, and a frame without labels).
+    {
+        EditorRenderScene scene;
+        scene.Add(assets.Instance("quad", 0, 0, 0, true));
+        renderer.SetScene(scene);
+        const EditorViewportState state = View();
+        Image plain;
+        ok &= Check(RenderResident(renderer, state, Unlit(), &plain),
+            "label base frame renders");
+        const auto labels = [](std::vector<EditorRenderLabel> values)
+        {
+            EditorRenderOverlayBatch batch;
+            batch.labels = std::move(values);
+            return batch;
+        };
+        std::vector<EditorRenderLabel> many;
+        for (int i = 0; i < 80; ++i)
+            many.push_back({"many " + std::to_string(i),
+                static_cast<float>((i * 37) % Width), static_cast<float>((i * 23) % Height),
+                0.0f, i % 7 == 0, static_cast<std::size_t>(i)});
+        const std::vector<EditorRenderOverlayBatch> frames{
+            labels({{"Selected label", 40.0f, 30.0f, 0.0f, true, 0},
+                {"WMW fjy_/|\\ overhang", 120.7f, 200.2f, 0.0f, false, 1}}),
+            labels({{"Selected label", 44.0f, 33.0f, 0.0f, true, 0}}),
+            labels({}),
+            labels({{"Clipped at the top left", -6.0f, -5.0f, 0.0f, false, 0},
+                {"Clipped at the right edge", Width - 30.0f, Height - 8.0f, 0.0f, false, 1}}),
+            labels({{"Overlapping A", 100.0f, 100.0f, 0.0f, false, 0},
+                {"Overlapping B", 104.0f, 104.0f, 0.0f, true, 1}}),
+            labels(many),
+            labels({{"Back to one", 10.0f, 10.0f, 0.0f, false, 0}})};
+        constexpr std::size_t FullPixels = static_cast<std::size_t>(Width) * Height;
+        std::vector<Image> regionImages(frames.size());
+        std::vector<std::size_t> regionPixels;
+        bool rendered = true;
+        for (std::size_t i = 0; i < frames.size(); ++i)
+        {
+            rendered &= renderer.Render(state, Unlit(), frames[i]) &&
+                renderer.ReadPixels(regionImages[i].pixels, regionImages[i].width,
+                    regionImages[i].height);
+            regionPixels.push_back(renderer.Diagnostics().labelPixelsUpdated);
+        }
+        ok &= Check(rendered, "label-region frames render and read back");
+        EditorD3D11TestHooks fullLabels;
+        fullLabels.fullViewportLabels = true;
+        renderer.SetTestHooks(fullLabels);
+        bool identical = true;
+        for (std::size_t i = 0; i < frames.size(); ++i)
+        {
+            Image image;
+            identical &= renderer.Render(state, Unlit(), frames[i]) &&
+                renderer.ReadPixels(image.pixels, image.width, image.height) &&
+                image.pixels == regionImages[i].pixels;
+            if (!frames[i].labels.empty())
+                identical &= renderer.Diagnostics().labelPixelsUpdated == FullPixels;
+        }
+        renderer.SetTestHooks({});
+        ok &= Check(identical,
+            "label regions produce the same pixels as full-viewport label uploads");
+        ok &= Check(regionImages[0].pixels != plain.pixels &&
+            regionImages[2].pixels == plain.pixels,
+            "labels draw text and a frame without labels shows none");
+        ok &= Check(regionPixels[1] > 0 && regionPixels[1] < FullPixels / 4 &&
+            regionPixels[2] == 0,
+            "a moved label rewrites only its previous and current regions");
+    }
+
     // Camera-only detection, invalidation, pending and skeletal handling.
     {
         EditorRenderScene scene;
@@ -717,6 +786,6 @@ int main()
     if (!ok) return 1;
     std::cout << "PASS: wxSDKEditor D3D11 device features and production renderer "
         "(instancing, colors, transforms, winding, shadows, growth, overflow, "
-        "failure fallback, camera-only, GPU timing, resize/release) on WARP\n";
+        "failure fallback, label regions, camera-only, GPU timing, resize/release) on WARP\n";
     return 0;
 }

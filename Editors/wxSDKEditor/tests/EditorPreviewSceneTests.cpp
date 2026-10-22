@@ -287,5 +287,70 @@ int RunEditorPreviewSceneTests()
         overlayOptions);
     check(overlay.lines.size()==1&&overlay.skippedLines>0,
         "overlay line capacity is bounded deterministically");
+
+    EditorRenderScene indexed;
+    EditorRenderInstance original; original.logicalPath="box"; original.assetId="first";
+    EditorRenderInstance repeated=original; repeated.assetId="last";
+    indexed.Add(original); indexed.Add(repeated);
+    const EditorRenderScene indexedCopy=indexed;
+    check(indexed.FindByLogicalPath("box")&&
+        indexed.FindByLogicalPath("box")->assetId=="last"&&
+        !indexed.FindByLogicalPath("missing")&&
+        indexedCopy.FindByLogicalPath("box")==&indexedCopy.Instances()[1],
+        "render scene index resolves a repeated path to its last instance");
+
+    EditorPreviewScene boundsScene;
+    boundsScene.AddObject({"box","box",0,1,0,1,1,1,EditorPreviewKind::Box});
+    EditorRenderScene boundsRenderScene;
+    EditorRenderInstance boxInstance; boxInstance.logicalPath="box";
+    boxInstance.objectBounds={-0.5f,-0.5f,-0.5f,0.5f,0.5f,0.5f,true};
+    boundsRenderScene.Add(boxInstance);
+    EditorRenderOverlayOptions boundsOptions;
+    boundsOptions.grid=false;
+    boundsOptions.labels=EditorPreviewLabelPolicy::Off;
+    check(BuildEditorRenderOverlay(boundsScene,boundsRenderScene,frame,
+        boundsOptions).lines.size()==3,"a box without object bounds draws its cross");
+    boundsOptions.objectBounds=true;
+    check(BuildEditorRenderOverlay(boundsScene,boundsRenderScene,frame,
+        boundsOptions).lines.size()==12,"object bounds use the indexed render instance");
+
+    EditorPreviewScene labelScene;
+    labelScene.AddObject({"near","near label",0,1,0,1,1,1,EditorPreviewKind::Spawn});
+    labelScene.AddObject({"far","far label",0,1,4,1,1,1,EditorPreviewKind::Spawn});
+    labelScene.AddObject({"chosen","chosen label",0,1,8,1,1,1,EditorPreviewKind::Spawn});
+    labelScene.SetSelectedPath("chosen");
+    EditorRenderOverlayOptions labelOptions;
+    labelOptions.grid=false;
+    labelOptions.labels=EditorPreviewLabelPolicy::All;
+    labelOptions.maximumLabels=2;
+    overlay=BuildEditorRenderOverlay(labelScene,emptyRenderScene,frame,labelOptions);
+    check(overlay.labels.size()==2&&overlay.skippedLabels==1&&
+        overlay.labels[0].text=="chosen label"&&overlay.labels[0].stableOrder==2&&
+        overlay.labels[1].text=="near label"&&overlay.labels[1].stableOrder==0,
+        "label limit keeps the selected and then nearest labels with their text");
+
+    EditorPreviewRenderer fresh;
+    check(!fresh.Pick(0.0f,0.0f).hit&&fresh.DrawList().Primitives().empty(),
+        "a preview renderer without Render has nothing to draw or pick");
+    EditorPreviewScene lazyScene;
+    lazyScene.AddObject({"lazy","lazy light",0,1,0,1,1,1,EditorPreviewKind::Light});
+    EditorPreviewRenderer lazy;
+    lazy.SetScene(&lazyScene);
+    lazy.Resize(640,480);
+    EditorViewportState lazyView;
+    lazyView.width=640; lazyView.height=480;
+    lazy.Render(lazyView);
+    const EditorPreviewProjectedPoint lazyPoint=ProjectEditorPreviewObject(
+        lazyScene.GetObjects().front(),MakeEditorPreviewProjectionContext(lazyView,640,480));
+    lazy.SetLabelsVisible(false);
+    lazy.Resize(800,480);
+    check(lazyPoint.visible&&
+        CountStyle(lazy.DrawList(),EditorViewportStyle::Label)==1&&
+        lazy.Pick(lazyPoint.x,lazyPoint.y).logicalPath=="lazy",
+        "deferred draw list and pick shapes use the settings and size of the last Render");
+    lazy.Render(lazyView);
+    check(CountStyle(lazy.DrawList(),EditorViewportStyle::Label)==0&&
+        !lazy.Pick(lazyPoint.x,lazyPoint.y).hit,
+        "the next Render records the changed settings and size");
     return failures;
 }

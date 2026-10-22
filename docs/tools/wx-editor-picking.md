@@ -27,10 +27,13 @@ the preview highlight. Empty space clears tree selection and properties.
 Selection changes do not modify `EditorDocument` and do not enter command
 history.
 
-Pick shapes are rebuilt immediately whenever the derived preview scene changes
-and during rendering, so resize, camera movement, add/rename/move/delete,
-undo/redo, load, import, category changes, and label toggles cannot retain stale
-logical paths.
+Every `Render()` (each paint, and each derived preview scene change) discards
+the previous pick shapes and records the projection and scene they come from.
+The shapes are built from that record on the first pick after it, so resize,
+camera movement, add/rename/move/delete, undo/redo, load, import, category
+changes, and label toggles cannot retain stale logical paths. Building them
+lazily keeps D3D11 frames from projecting every preview object when nobody
+clicks; the software draw list is deferred the same way.
 
 Headless tests cover projection, resize/camera offsets, zero-size safety,
 box/light/marker hits and misses, tolerance, ignored shapes, reverse-order

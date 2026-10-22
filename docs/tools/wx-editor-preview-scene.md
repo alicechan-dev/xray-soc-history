@@ -41,7 +41,8 @@ including add, rename, move, delete, undo/redo, load, and import.
 wx-free. It projects world X/Z around the placeholder camera into screen space
 and produces `EditorViewportDrawList` line, rectangle, circle, and text
 primitives with semantic styles. Selected objects receive a separate highlight
-rectangle. Labels can be disabled.
+rectangle. Labels can be disabled. The draw list is built on first use after
+`Render()`, so only the software backend, which draws it, pays for it.
 
 `wxEditorViewport` translates those semantic primitives to `wxDC` colors and
 keeps the existing grid and diagnostic overlay. No graphics API or historical

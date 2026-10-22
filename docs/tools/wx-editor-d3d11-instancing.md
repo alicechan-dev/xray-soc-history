@@ -106,8 +106,12 @@ through an offscreen target (`InitializeOffscreen`, `ReadPixels`). It covers:
 * capacity overflow and injected create/map failures, all pixel-identical to
   the bulk image;
 * per-object A/B pixel identity;
+* label-region uploads pixel-identical to full-viewport label uploads over
+  moved, removed, clipped, overlapping and many labels and a frame without
+  labels;
 * camera-only detection, pending and skeletal handling, and GPU timestamps;
 * offscreen resize and windowed swap-chain present, resize, zero-size and
   release.
 
-`EditorD3D11TestHooks` provides the deterministic failure injection.
+`EditorD3D11TestHooks` provides the deterministic failure injection and the
+full-viewport label path used as the label reference.

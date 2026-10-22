@@ -159,6 +159,10 @@ struct EditorD3D11Diagnostics
     std::string normalInputLayout;
     std::size_t overlayPrimitives = 0;
     std::size_t labelsDrawn = 0;
+    // Label texture rectangles rewritten this frame (previous and current
+    // label extents) and their total pixel count.
+    std::size_t labelRegionsUpdated = 0;
+    std::size_t labelPixelsUpdated = 0;
     std::size_t overlayDrawCalls = 0;
     std::size_t gpuBytes = 0;
     std::string status;
@@ -170,6 +174,9 @@ struct EditorD3D11TestHooks
     std::size_t maximumInstanceCapacity = 0;
     bool failInstanceBufferCreation = false;
     bool failInstanceMap = false;
+    // Rewrites the whole label texture every frame (the path before label
+    // regions) so tests can compare both pixel for pixel.
+    bool fullViewportLabels = false;
 };
 
 class EditorD3D11Renderer

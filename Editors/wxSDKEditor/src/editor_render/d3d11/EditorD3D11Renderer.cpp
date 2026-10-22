@@ -15,6 +15,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -245,6 +246,115 @@ struct FrameSignature
             maximumShadowCasterInstances == other.maximumShadowCasterInstances;
     }
 };
+
+// Persistent top-down 32-bit GDI target for label text, recreated only when
+// the viewport size changes.  A new surface has undefined contents.
+class LabelSurface
+{
+public:
+    LabelSurface() = default;
+    LabelSurface(const LabelSurface&) = delete;
+    LabelSurface& operator=(const LabelSurface&) = delete;
+    ~LabelSurface() { Release(); }
+
+    bool Ensure(int width, int height, bool& created)
+    {
+        created = false;
+        if (bitmap_ && width == width_ && height == height_) return true;
+        Release();
+        dc_ = CreateCompatibleDC(nullptr);
+        if (!dc_) return false;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        bitmap_ = CreateDIBSection(dc_, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap_ || !bits) { Release(); return false; }
+        pixels_ = static_cast<std::uint32_t*>(bits);
+        width_ = width; height_ = height;
+        oldBitmap_ = SelectObject(dc_, bitmap_);
+        oldFont_ = SelectObject(dc_, GetStockObject(DEFAULT_GUI_FONT));
+        SetBkMode(dc_, TRANSPARENT);
+        TEXTMETRICA metrics{};
+        GetTextMetricsA(dc_, &metrics);
+        // Ink can pass the text extent by a glyph's negative A or C width
+        // and ClearType filtering adds about one pixel; the padding keeps
+        // every drawn pixel inside its label's region.  Without ABC widths
+        // for all characters (raster fonts, double-byte code pages) one
+        // widest glyph bounds the overhang.
+        LONG overhang = metrics.tmMaxCharWidth;
+        CPINFO codePage{};
+        std::array<ABC, 256> widths{};
+        if (GetCPInfo(CP_ACP, &codePage) && codePage.MaxCharSize == 1 &&
+            GetCharABCWidthsA(dc_, 0, 255, widths.data()))
+        {
+            overhang = metrics.tmOverhang;
+            for (const ABC& width : widths)
+                overhang = (std::max)({overhang, static_cast<LONG>(-width.abcA),
+                    static_cast<LONG>(-width.abcC)});
+        }
+        padX_ = overhang + 2;
+        padY_ = (std::max)(2L, metrics.tmHeight / 4);
+        created = true;
+        return true;
+    }
+
+    void Release()
+    {
+        if (dc_ && oldFont_) SelectObject(dc_, oldFont_);
+        if (dc_ && oldBitmap_) SelectObject(dc_, oldBitmap_);
+        if (bitmap_) DeleteObject(bitmap_);
+        if (dc_) DeleteDC(dc_);
+        dc_ = nullptr; bitmap_ = nullptr; oldBitmap_ = oldFont_ = nullptr;
+        pixels_ = nullptr; width_ = height_ = 0;
+    }
+
+    HDC Dc() const { return dc_; }
+    std::uint32_t* Pixels() const { return pixels_; }
+    LONG PadX() const { return padX_; }
+    LONG PadY() const { return padY_; }
+
+private:
+    HDC dc_ = nullptr;
+    HBITMAP bitmap_ = nullptr;
+    HGDIOBJ oldBitmap_ = nullptr, oldFont_ = nullptr;
+    std::uint32_t* pixels_ = nullptr;
+    int width_ = 0, height_ = 0;
+    LONG padX_ = 0, padY_ = 0;
+};
+
+constexpr std::size_t MaximumLabelRegions = 64;
+
+// Merges overlapping label rectangles until none overlap, so each pixel is
+// cleared, converted and uploaded once.  Beyond MaximumLabelRegions the
+// rectangles collapse to their bounds to keep merging cheap.
+void MergeLabelRegions(std::vector<RECT>& regions)
+{
+    if (regions.size() > MaximumLabelRegions)
+    {
+        RECT bounds = regions.front();
+        for (const RECT& region : regions) UnionRect(&bounds, &bounds, &region);
+        regions.assign(1, bounds);
+        return;
+    }
+    for (bool merged = true; merged;)
+    {
+        merged = false;
+        for (std::size_t i = 0; i < regions.size(); ++i)
+            for (std::size_t j = i + 1; j < regions.size();)
+            {
+                RECT overlap{};
+                if (!IntersectRect(&overlap, &regions[i], &regions[j])) { ++j; continue; }
+                UnionRect(&regions[i], &regions[i], &regions[j]);
+                regions.erase(regions.begin() + static_cast<std::ptrdiff_t>(j));
+                merged = true;
+            }
+    }
+}
 }
 
 class EditorD3D11Renderer::Impl
@@ -640,13 +750,15 @@ public:
         labels.MipLevels=labels.ArraySize=1;
         labels.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
         labels.SampleDesc.Count=1;
-        labels.Usage=D3D11_USAGE_DYNAMIC;
+        // Updated per label region with UpdateSubresource, not mapped whole.
+        labels.Usage=D3D11_USAGE_DEFAULT;
         labels.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-        labels.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
         if(FAILED(device->CreateTexture2D(&labels,nullptr,&labelTexture)) ||
             FAILED(device->CreateShaderResourceView(labelTexture.Get(),nullptr,
                 &labelView)))
             return Fail("D3D11 label texture creation failed.",reason);
+        // The new texture's contents are undefined: rewrite all of it once.
+        labelRegions.assign(1,RECT{0,0,viewportWidth,viewportHeight});
         return true;
     }
 
@@ -661,6 +773,7 @@ public:
         wireNoCull.Reset(); solidNoCull.Reset(); solidCull.Reset();
         solidCullMirrored.Reset();
         labelView.Reset(); labelTexture.Reset(); labelSampler.Reset();
+        labelSurface.Release(); labelRegions.clear();
         alphaBlend.Reset(); depthOffState.Reset(); depthReadState.Reset(); depthState.Reset();
         screenVertices.Reset(); overlayVertices.Reset(); instanceBuffer.Reset();
         chunkInstanceBuffer.Reset(); instanceCapacity=0; instanceBufferGrowths=0;
@@ -971,23 +1084,43 @@ public:
     {
         if(overlay.labels.empty() || !labelTexture || viewportWidth<=0 ||
             viewportHeight<=0) return;
-        BITMAPINFO info{};
-        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth=viewportWidth;
-        info.bmiHeader.biHeight=-viewportHeight;
-        info.bmiHeader.biPlanes=1;
-        info.bmiHeader.biBitCount=32;
-        info.bmiHeader.biCompression=BI_RGB;
-        void* bits=nullptr;
-        HDC dc=CreateCompatibleDC(nullptr);
-        HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
-        if(!dc||!bitmap||!bits)
-        { if(bitmap) DeleteObject(bitmap); if(dc) DeleteDC(dc); return; }
-        HGDIOBJ oldBitmap=SelectObject(dc,bitmap);
-        std::memset(bits,0,static_cast<std::size_t>(viewportWidth)*viewportHeight*4);
-        SetBkMode(dc,TRANSPARENT);
-        HFONT font=static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-        HGDIOBJ oldFont=SelectObject(dc,font);
+        bool created=false;
+        if(!labelSurface.Ensure(viewportWidth,viewportHeight,created)) return;
+        const RECT viewport{0,0,viewportWidth,viewportHeight};
+        if(created) labelRegions.assign(1,viewport);
+        HDC dc=labelSurface.Dc();
+        // Only pixels inside label extents change.  The DIB and the texture
+        // are zero outside the previous frame's regions, so clearing and
+        // uploading previous plus current regions reproduces a full rewrite.
+        labelCurrent.clear();
+        // Many labels cover most of the viewport, and measuring each one
+        // (several microseconds per GetTextExtentPoint32A) costs more than
+        // the smaller region would save.
+        if(testHooks.fullViewportLabels || overlay.labels.size()>MaximumLabelRegions)
+            labelCurrent.push_back(viewport);
+        else
+            for(const auto& label:overlay.labels)
+            {
+                SIZE size{};
+                GetTextExtentPoint32A(dc,label.text.c_str(),
+                    static_cast<int>(label.text.size()),&size);
+                const LONG x=static_cast<int>(label.screenX);
+                const LONG y=static_cast<int>(label.screenY);
+                RECT region{x-labelSurface.PadX(),y-labelSurface.PadY(),
+                    x+size.cx+labelSurface.PadX(),y+size.cy+labelSurface.PadY()};
+                if(IntersectRect(&region,&region,&viewport))
+                    labelCurrent.push_back(region);
+            }
+        MergeLabelRegions(labelCurrent);
+        labelDirty=labelRegions;
+        labelDirty.insert(labelDirty.end(),labelCurrent.begin(),labelCurrent.end());
+        MergeLabelRegions(labelDirty);
+        std::uint32_t* pixels=labelSurface.Pixels();
+        const std::size_t pitch=static_cast<std::size_t>(viewportWidth);
+        for(const RECT& region:labelDirty)
+            for(LONG y=region.top;y<region.bottom;++y)
+                std::memset(pixels+y*pitch+region.left,0,
+                    static_cast<std::size_t>(region.right-region.left)*4);
         for(const auto& label:overlay.labels)
         {
             SetTextColor(dc,label.selected?RGB(255,145,55):RGB(220,225,230));
@@ -995,48 +1128,51 @@ public:
                 static_cast<int>(label.screenY),label.text.c_str(),
                 static_cast<int>(label.text.size()));
         }
-        auto* pixels=static_cast<std::uint32_t*>(bits);
-        const std::size_t count=static_cast<std::size_t>(viewportWidth)*viewportHeight;
-        for(std::size_t i=0;i<count;++i)
+        GdiFlush();
+        // Text lands only inside the current regions; the rest of the dirty
+        // area is zero, which the alpha conversion leaves unchanged.
+        for(const RECT& region:labelCurrent)
+            for(LONG y=region.top;y<region.bottom;++y)
+            {
+                std::uint32_t* row=pixels+y*pitch;
+                for(LONG x=region.left;x<region.right;++x)
+                {
+                    const std::uint32_t rgb=row[x]&0x00ffffffu;
+                    const std::uint32_t b=rgb&255u,g=(rgb>>8)&255u,r=(rgb>>16)&255u;
+                    row[x]=rgb|((std::max)({r,g,b})<<24);
+                }
+            }
+        for(const RECT& region:labelDirty)
         {
-            const std::uint32_t rgb=pixels[i]&0x00ffffffu;
-            const std::uint32_t b=rgb&255u,g=(rgb>>8)&255u,r=(rgb>>16)&255u;
-            pixels[i]=rgb|((std::max)({r,g,b})<<24);
+            const D3D11_BOX box{static_cast<UINT>(region.left),
+                static_cast<UINT>(region.top),0,static_cast<UINT>(region.right),
+                static_cast<UINT>(region.bottom),1};
+            context->UpdateSubresource(labelTexture.Get(),0,&box,
+                pixels+region.top*pitch+region.left,static_cast<UINT>(pitch*4),0);
+            diagnostics.labelPixelsUpdated+=static_cast<std::size_t>(
+                region.right-region.left)*(region.bottom-region.top);
         }
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if(SUCCEEDED(context->Map(labelTexture.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&mapped)))
-        {
-            const auto* source=static_cast<const std::uint8_t*>(bits);
-            auto* target=static_cast<std::uint8_t*>(mapped.pData);
-            for(int y=0;y<viewportHeight;++y)
-                std::memcpy(target+static_cast<std::size_t>(y)*mapped.RowPitch,
-                    source+static_cast<std::size_t>(y)*viewportWidth*4,
-                    static_cast<std::size_t>(viewportWidth)*4);
-            context->Unmap(labelTexture.Get(),0);
-            const UINT stride=sizeof(ScreenVertex),offset=0;
-            ID3D11Buffer* buffer=screenVertices.Get();
-            context->IASetInputLayout(screenInputLayout.Get());
-            context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context->IASetVertexBuffers(0,1,&buffer,&stride,&offset);
-            context->VSSetShader(screenVertexShader.Get(),nullptr,0);
-            context->PSSetShader(screenPixelShader.Get(),nullptr,0);
-            ID3D11ShaderResourceView* view=labelView.Get();
-            ID3D11SamplerState* sampler=labelSampler.Get();
-            context->PSSetShaderResources(0,1,&view);
-            context->PSSetSamplers(0,1,&sampler);
-            context->OMSetDepthStencilState(depthOffState.Get(),0);
-            const float blendFactor[4]{};
-            context->OMSetBlendState(alphaBlend.Get(),blendFactor,0xffffffffu);
-            context->Draw(6,0);
-            context->OMSetBlendState(nullptr,blendFactor,0xffffffffu);
-            ID3D11ShaderResourceView* nullView=nullptr;
-            context->PSSetShaderResources(0,1,&nullView);
-            ++diagnostics.overlayDrawCalls;
-        }
-        SelectObject(dc,oldFont);
-        SelectObject(dc,oldBitmap);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
+        diagnostics.labelRegionsUpdated=labelDirty.size();
+        labelRegions.swap(labelCurrent);
+        const UINT stride=sizeof(ScreenVertex),offset=0;
+        ID3D11Buffer* buffer=screenVertices.Get();
+        context->IASetInputLayout(screenInputLayout.Get());
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        context->IASetVertexBuffers(0,1,&buffer,&stride,&offset);
+        context->VSSetShader(screenVertexShader.Get(),nullptr,0);
+        context->PSSetShader(screenPixelShader.Get(),nullptr,0);
+        ID3D11ShaderResourceView* view=labelView.Get();
+        ID3D11SamplerState* sampler=labelSampler.Get();
+        context->PSSetShaderResources(0,1,&view);
+        context->PSSetSamplers(0,1,&sampler);
+        context->OMSetDepthStencilState(depthOffState.Get(),0);
+        const float blendFactor[4]{};
+        context->OMSetBlendState(alphaBlend.Get(),blendFactor,0xffffffffu);
+        context->Draw(6,0);
+        context->OMSetBlendState(nullptr,blendFactor,0xffffffffu);
+        ID3D11ShaderResourceView* nullView=nullptr;
+        context->PSSetShaderResources(0,1,&nullView);
+        ++diagnostics.overlayDrawCalls;
     }
 
     // Reads the oldest timer set.  Windowed frames never block; offscreen
@@ -1511,6 +1647,10 @@ public:
     ComPtr<ID3D11SamplerState> shadowSampler;
     ComPtr<ID3D11Texture2D> labelTexture;
     ComPtr<ID3D11ShaderResourceView> labelView;
+    LabelSurface labelSurface;
+    // labelRegions: where the label DIB and texture may be nonzero (the last
+    // drawn labels).  The other two are per-frame scratch.
+    std::vector<RECT> labelRegions, labelCurrent, labelDirty;
     ComPtr<ID3D11Texture2D> shadowTexture;
     ComPtr<ID3D11DepthStencilView> shadowDepthView;
     ComPtr<ID3D11ShaderResourceView> shadowResourceView;

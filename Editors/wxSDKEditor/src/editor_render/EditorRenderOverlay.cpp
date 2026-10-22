@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <unordered_map>
 
 namespace
 {
@@ -92,8 +91,11 @@ EditorRenderOverlayBatch BuildEditorRenderOverlay(
     const EditorRenderOverlayOptions& options)
 {
     EditorRenderOverlayBatch batch;
-    std::unordered_map<std::string,const EditorRenderInstance*> instances;
-    for (const auto& value:renderScene.Instances()) instances[value.logicalPath]=&value;
+    const auto& objects=previewScene.GetObjects();
+    // The grid adds 82 lines and most objects one 3-line cross; reserving
+    // avoids regrowing the vector several times per frame.
+    batch.lines.reserve((std::min)(options.maximumLines,
+        (options.grid?std::size_t{82}:std::size_t{0})+objects.size()*3));
 
     if (options.grid)
     {
@@ -109,9 +111,18 @@ EditorRenderOverlayBatch BuildEditorRenderOverlay(
         }
     }
 
-    std::vector<EditorRenderLabel> labels;
+    // Label text is copied only for the labels that survive sorting and the
+    // label limit; "All" can project thousands of candidates.
+    struct LabelCandidate
+    {
+        std::size_t object=0;
+        float screenX=0.0f, screenY=0.0f, depth=0.0f;
+        bool selected=false;
+        std::size_t stableOrder=0;
+    };
+    std::vector<LabelCandidate> labels;
     std::size_t order=0;
-    for (const auto& object:previewScene.GetObjects())
+    for (const auto& object:objects)
     {
         if (!object.visible) { ++order; continue; }
         const bool runtime=object.kind==EditorPreviewKind::Spawn ||
@@ -132,9 +143,10 @@ EditorRenderOverlayBatch BuildEditorRenderOverlay(
         else if(object.kind==EditorPreviewKind::Unknown)
             style=EditorRenderOverlayStyle::Unsupported;
 
-        const auto found=instances.find(object.logicalPath);
-        if (options.objectBounds && found!=instances.end())
-            AddBounds(batch,options,*found->second);
+        const EditorRenderInstance* instance=options.objectBounds?
+            renderScene.FindByLogicalPath(object.logicalPath):nullptr;
+        if (instance)
+            AddBounds(batch,options,*instance);
         else if (object.kind==EditorPreviewKind::Light ||
             object.kind==EditorPreviewKind::Glow ||
             object.kind==EditorPreviewKind::HistoricalLight)
@@ -163,8 +175,9 @@ EditorRenderOverlayBatch BuildEditorRenderOverlay(
             const EditorProjectedPoint projected=ProjectEditorWorldPoint(center,frame);
             if(projected.finite&&projected.inFront&&projected.insideDepth&&
                 projected.insideViewport)
-                labels.push_back({object.label,projected.screenX+10.0f,
-                    projected.screenY-8.0f,projected.depth,object.selected,order});
+                labels.push_back({static_cast<std::size_t>(&object-objects.data()),
+                    projected.screenX+10.0f,projected.screenY-8.0f,
+                    projected.depth,object.selected,order});
         }
         ++order;
     }
@@ -176,6 +189,9 @@ EditorRenderOverlayBatch BuildEditorRenderOverlay(
     if(labels.size()>options.maximumLabels)
     { batch.skippedLabels=labels.size()-options.maximumLabels;
       labels.resize(options.maximumLabels); }
-    batch.labels=std::move(labels);
+    batch.labels.reserve(labels.size());
+    for(const auto& label:labels)
+        batch.labels.push_back({objects[label.object].label,label.screenX,
+            label.screenY,label.depth,label.selected,label.stableOrder});
     return batch;
 }

@@ -74,6 +74,63 @@ The user confirmed that manual camera motion no longer freezes or lags after
 fixes 1-4. The later key-light change is described in
 [Shadow Caster Filtering](wx-editor-shadow-caster-filtering.md).
 
+## Per-frame CPU outside the renderer
+
+With rendering at about 1 ms, three stages outside the renderer were the
+largest per-frame CPU costs. Each now does work only for what it needs:
+
+1. **Overlay build.** `BuildEditorRenderOverlay` rebuilt an `unordered_map`
+   over all 4,479 render instances by logical path every frame.
+   `EditorRenderScene` now keeps that index, filled while the scene is
+   assembled (a repeated path still resolves to its last instance), and the
+   overlay looks it up only while object bounds are shown. Line storage is
+   reserved up front, and label text is copied only for labels that survive
+   sorting and the label limit.
+2. **Preview projection.** `EditorPreviewRenderer::Render()` now only records
+   the projection and draw settings. The draw list and pick shapes are built
+   from that record on first use. D3D11 frames never use the draw list, so
+   they no longer project every preview object; a click builds the pick shapes
+   once. Results are those of the last `Render()`, as before (see
+   [Preview Picking](wx-editor-picking.md)).
+3. **Labels.** The D3D11 renderer keeps one GDI DIB per viewport size and a
+   `DEFAULT`-usage label texture. Each frame it clears the previous and current
+   label rectangles, draws the text, converts alpha inside the current
+   rectangles and uploads the changed rectangles with `UpdateSubresource`.
+   Rectangles are text extents padded by the font's ABC overhang plus 2 px
+   for ClearType fringes (a 1 px fringe was observed). Outside them the DIB
+   and texture stay zero, so the result equals the old full-viewport rewrite.
+   More than 64 labels use the whole viewport, because measuring each label
+   (about 4-6 us per `GetTextExtentPoint32A`) costs more than it saves.
+   `wxSDKEditorD3D11Tests` compares both paths pixel for pixel through a test
+   hook; that test fails if previous rectangles are not cleared or if the
+   padding is removed.
+
+Measured with `View > Performance > Run Camera Sweep Benchmark (10 s)` on
+`l01_escape` (docked viewport 426x481, instanced, shadows on, nothing
+selected). "Before" is four runs of the previous build, "after" two runs of the
+final build interleaved with them; stage columns are per-frame averages in ms.
+
+| Overlay configuration | Build | FPS | Paint avg | Preview | Overlay build | Labels |
+|---|---|---|---|---|---|---|
+| Default (labels selected-only) | before | 162-165 | 5.7 | 0.87 | 1.44 | 0 |
+| | after | 162-164 | 5.6 | 0.001 | 0.52 | 0 |
+| Render Asset Diagnostics on (17 label lines) | before | 164 | 5.7-5.8 | 0.81 | 1.41 | 1.59 |
+| | after | 164 | 5.7 | 0.001 | 0.48 | 0.83 |
+| Diagnostics on + labels All | before | 103-108 | 9.2 | 0.81 | 1.95 | 5.70 |
+| | after | 140-141 | 6.8 | 0.001 | 0.75 | 5.28 |
+
+The three stages together dropped from 2.3 to 0.5 ms (default), 3.8 to
+1.3 ms (diagnostics) and 8.5 to 6.0 ms (labels All). The first two
+configurations were already paced by vsync, so their frame rate is unchanged
+and the saved time moves into the present wait: "renderer CPU incl. present"
+rose from about 3.4 to 5.1 ms while paint time stayed at 5.6-5.7 ms. GPU
+timestamps in these editor runs also rose (about 3.5 to 5.2 ms) with the same
+draws, instances and triangles. The headless `wxSDKEditorRenderBenchmark`
+measures the same renderer CPU and GPU time with both builds (instanced,
+shadows on: GPU p50 0.88 and 0.92 ms), so this is not added GPU work; lower
+GPU clocks while the GPU idles longer per vsync interval are a likely but
+unverified cause.
+
 ## Diagnostics
 
 * `View > Render Asset Diagnostics` draws a bounded set of short overlay lines.
@@ -95,17 +152,23 @@ fixes 1-4. The later key-light change is described in
 
 ## Remaining bottlenecks
 
-* With rendering at about 1 ms, the largest per-frame CPU costs are now
-  outside the renderer:
-  * overlay build: about 1.4 ms (it rebuilds an `unordered_map` over all
-    instances by logical path);
-  * preview projection: about 0.8-1.7 ms (`controller_.Render()` projects
-    every preview object even in D3D mode);
-  * label rendering: about 1.4-2.9 ms whenever labels or diagnostics are
-    visible (a full-viewport GDI DIB per frame).
+* Labels are still the largest overlay cost when many are visible: about
+  0.8 ms for the diagnostic lines and 5.3 ms with labels All. Measured
+  separately on a memory DIB, one `TextOutA` takes about 10-21 us, so a few
+  hundred labels cost 3-4 ms in GDI alone. Rasterized text cannot be cached
+  without changing the output, because overlapping ClearType text blends with
+  what is already in the DIB; a GPU glyph atlas would remove the cost but
+  would change how labels look.
+* Overlay build is about 0.5 ms (0.75 ms with labels All). It still emits a
+  marker for every visible preview object each frame (`l01_escape` has 4,479
+  records; static objects get 3-line crosses), and the D3D11 overlay pass
+  converts those lines to vertices (overlay draw about 0.2 ms). Caching the
+  world-space lines per preview-scene change would remove most of both.
+* Preview projection now runs only for a click (one pick-shape build, about
+  the old per-frame cost) and for the software backend's draw list.
 
-  None prevents vsync-rate rendering on this machine, but each is the next
-  candidate on slower hardware.
+  None of these prevents vsync-rate rendering on this machine with the
+  default overlays; they are the next candidates on slower hardware.
 * Decodes are serialized on one worker. The largest asset (about 2 s) delays
   only its own residency, but closing the editor during it waits for it.
 * The status bar and diagnostic texts are not localized; capture summaries go

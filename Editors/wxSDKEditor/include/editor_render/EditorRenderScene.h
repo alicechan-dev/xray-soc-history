@@ -4,7 +4,9 @@
 #include "editor_model/EditorTransform.h"
 #include "editor_render/EditorRenderAsset.h"
 
+#include <cstddef>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 class EditorTreeModel;
@@ -27,9 +29,22 @@ class EditorRenderScene
 {
 public:
     const std::vector<EditorRenderInstance>& Instances() const { return instances_; }
-    void Add(EditorRenderInstance instance) { instances_.push_back(std::move(instance)); }
+    void Add(EditorRenderInstance instance)
+    {
+        // A repeated logical path resolves to its last instance.
+        byLogicalPath_[instance.logicalPath] = instances_.size();
+        instances_.push_back(std::move(instance));
+    }
+    // Built while the scene is assembled, so per-frame lookups (overlay
+    // bounds) do not rebuild a map over every instance.
+    const EditorRenderInstance* FindByLogicalPath(const std::string& path) const
+    {
+        const auto found = byLogicalPath_.find(path);
+        return found == byLogicalPath_.end() ? nullptr : &instances_[found->second];
+    }
 private:
     std::vector<EditorRenderInstance> instances_;
+    std::unordered_map<std::string, std::size_t> byLogicalPath_;
 };
 
 EditorRenderScene BuildEditorRenderScene(const EditorTreeModel& model,
