@@ -1,5 +1,30 @@
 # wxSDKEditor Viewport Host
 
+Smooth Solid is the clean default presentation: neutral filled geometry, grid,
+studio lighting, and shadows. Object bounds and real-mesh wireframe are off by
+default and remain explicit diagnostic toggles in the View menu.
+
+During historical-scene resolution, real geometry appears progressively in
+selected/visible/nearest order. A large alphabetically early terrain asset can
+no longer monopolize the first solid frames while nearby object geometry waits
+for decode.
+
+While the camera moves (held movement keys, smoothed mouse-look rotation,
+decaying velocity, or a benchmark sweep) the viewport repaints from
+`wxEVT_IDLE` and paces to the display with `Present(1, 0)`. When nothing
+moves it falls back to the 33 ms timer, which Windows delivers about every
+47 ms. Every paint advances the camera to the current time, so mouse-move
+repaints never present a stale view. Geometry decoding runs on a background
+worker, so camera input stays responsive while a level loads. `View >
+Performance` holds small-object culling, the shadow caster settings, the
+per-object A/B diagnostic, a 10 s frame-statistics capture and a 10 s 360 deg
+camera sweep; each capture writes one summary line to Output. See
+[Camera Motion Performance](wx-editor-camera-motion-performance.md).
+
+View > Shading selects Unlit, Flat, Smooth Solid, or Smooth Solid + Shadows.
+The preference is stored in `wxConfig` and does not dirty documents. Shading
+Debug provides bounded session-only inspection modes.
+
 `wxSDKEditor` now has a dedicated viewport host ready for later renderer
 integration without linking any historical render target.
 

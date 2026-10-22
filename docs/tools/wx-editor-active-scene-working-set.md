@@ -7,6 +7,12 @@ render scene changes and never enters snapshot output.
 
 Switching documents replaces render instances immediately. Bounded CPU/GPU
 caches may retain reusable assets, but stale instances, markers, labels, and
-selection do not survive scene replacement. Decode happens before drawing; the
+selection do not survive scene replacement. Decode happens on a background worker before drawing; the
 frame performs bounded uploads, visibility submission, shadow pass, shaded
 pass, optional wireframe, world overlay, labels, and one Present.
+
+A fresh audit of `l01_escape.level` found 4,479 scene records, 1,216 of them
+without an asset reference, and 3,263 static mesh instances of 114 unique
+static assets (0 skeletal, 0 missing, 0 mirrored). Sixty-six assets repeat,
+covering 3,215 instances; the most repeated is `trees\bush_green5` with 561
+instances.

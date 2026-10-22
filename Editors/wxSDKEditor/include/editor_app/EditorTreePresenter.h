@@ -93,6 +93,9 @@ public:
     bool LoadObjectLibrary(const std::filesystem::path& root,
         EditorObjectLibraryLoadStatistics& statistics,
         std::string* reason = nullptr);
+    bool InstallObjectLibrary(EditorObjectLibrary library,
+        const EditorObjectLibraryLoadStatistics& statistics,
+        std::string* reason = nullptr);
     void ClearObjectLibrary();
     const EditorObjectLibrary& ObjectLibrary() const { return objectLibrary_; }
     EditorObjectLibraryStatistics ObjectLibraryStatistics() const

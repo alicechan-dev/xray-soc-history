@@ -1,12 +1,148 @@
 #include "editor_render/EditorGeometryBuffer.h"
+#include "editor_app/EditorStartupTimeline.h"
 
+#include <chrono>
 #include <cmath>
+#include <cstring>
+#include <unordered_map>
 
 std::size_t EditorGeometryBuffer::MemoryBytes() const
 {
     return positions.size() * sizeof(EditorGeometryPosition) +
         normals.size() * sizeof(EditorGeometryNormal) +
-        triangles.size() * sizeof(EditorGeometryTriangle);
+        triangles.size() * sizeof(EditorGeometryTriangle) +
+        renderVertices.size() * sizeof(EditorGeometryRenderVertex) +
+        renderTriangles.size() * sizeof(EditorGeometryTriangle);
+}
+
+namespace
+{
+struct RenderVertexKey
+{
+    std::uint32_t position = 0;
+    std::uint32_t nx = 0, ny = 0, nz = 0;
+    bool operator==(const RenderVertexKey& other) const
+    {
+        return position == other.position && nx == other.nx &&
+            ny == other.ny && nz == other.nz;
+    }
+};
+struct RenderVertexKeyHash
+{
+    std::size_t operator()(const RenderVertexKey& value) const
+    {
+        std::size_t result = value.position;
+        result = result * 16777619u ^ value.nx;
+        result = result * 16777619u ^ value.ny;
+        return result * 16777619u ^ value.nz;
+    }
+};
+std::uint32_t FloatBits(float value)
+{
+    std::uint32_t result = 0;
+    std::memcpy(&result, &value, sizeof(result));
+    return result;
+}
+bool CompatibleSmoothingGroup(std::uint32_t current, std::uint32_t adjacent,
+    bool maskMode)
+{
+    if (maskMode) return current != 0 && (current & adjacent) != 0;
+    return current == 0xffffffffu || current == adjacent;
+}
+}
+
+bool GenerateEditorGeometryCornerNormals(EditorGeometryBuffer& buffer,
+    const std::vector<std::uint32_t>& smoothingGroups,
+    bool smoothingGroupsAreMasks, std::size_t* ignoredZeroAreaTriangles)
+{
+    const auto normalStarted = std::chrono::steady_clock::now();
+    if (ignoredZeroAreaTriangles) *ignoredZeroAreaTriangles = 0;
+    buffer.renderVertices.clear();
+    buffer.renderTriangles.clear();
+    if (smoothingGroups.size() != buffer.triangles.size())
+    {
+        buffer.normalStatus = EditorGeometryNormalStatus::NormalGenerationFailed;
+        return false;
+    }
+    std::vector<EditorGeometryNormal> faceNormals(buffer.triangles.size());
+    std::vector<std::vector<std::size_t>> adjacency(buffer.positions.size());
+    for (std::size_t face = 0; face < buffer.triangles.size(); ++face)
+    {
+        const auto triangle = buffer.triangles[face];
+        if (triangle.a >= buffer.positions.size() || triangle.b >= buffer.positions.size() ||
+            triangle.c >= buffer.positions.size()) return false;
+        const auto& a = buffer.positions[triangle.a];
+        const auto& b = buffer.positions[triangle.b];
+        const auto& c = buffer.positions[triangle.c];
+        const double abx=b.x-a.x, aby=b.y-a.y, abz=b.z-a.z;
+        const double acx=c.x-a.x, acy=c.y-a.y, acz=c.z-a.z;
+        const double nx=aby*acz-abz*acy, ny=abz*acx-abx*acz,
+            nz=abx*acy-aby*acx;
+        const double length=std::sqrt(nx*nx+ny*ny+nz*nz);
+        if (!std::isfinite(length) || length <= 1.0e-10)
+        {
+            if (ignoredZeroAreaTriangles) ++*ignoredZeroAreaTriangles;
+            continue;
+        }
+        faceNormals[face] = {static_cast<float>(nx/length),
+            static_cast<float>(ny/length),static_cast<float>(nz/length)};
+        adjacency[triangle.a].push_back(face);
+        adjacency[triangle.b].push_back(face);
+        adjacency[triangle.c].push_back(face);
+    }
+    std::unordered_map<RenderVertexKey,std::uint32_t,RenderVertexKeyHash> vertices;
+    bool any = false;
+    for (std::size_t face = 0; face < buffer.triangles.size(); ++face)
+    {
+        const std::uint32_t sourceIndices[3] = {buffer.triangles[face].a,
+            buffer.triangles[face].b,buffer.triangles[face].c};
+        EditorGeometryTriangle output{};
+        std::uint32_t* outputIndices[3] = {&output.a,&output.b,&output.c};
+        for (int corner=0;corner<3;++corner)
+        {
+            EditorGeometryNormal normal{};
+            if (faceNormals[face].x != 0 || faceNormals[face].y != 0 ||
+                faceNormals[face].z != 0)
+            {
+                for (std::size_t adjacent : adjacency[sourceIndices[corner]])
+                    if (CompatibleSmoothingGroup(smoothingGroups[face],
+                            smoothingGroups[adjacent],smoothingGroupsAreMasks))
+                    {
+                        normal.x += faceNormals[adjacent].x;
+                        normal.y += faceNormals[adjacent].y;
+                        normal.z += faceNormals[adjacent].z;
+                    }
+                const double length=std::sqrt(static_cast<double>(normal.x)*normal.x+
+                    static_cast<double>(normal.y)*normal.y+
+                    static_cast<double>(normal.z)*normal.z);
+                if (length <= 1.0e-10)
+                    normal = faceNormals[face];
+                else
+                {
+                    normal.x=static_cast<float>(normal.x/length);
+                    normal.y=static_cast<float>(normal.y/length);
+                    normal.z=static_cast<float>(normal.z/length);
+                }
+                any = true;
+            }
+            else normal={0,1,0};
+            const RenderVertexKey key{sourceIndices[corner],FloatBits(normal.x),
+                FloatBits(normal.y),FloatBits(normal.z)};
+            const auto inserted=vertices.emplace(key,
+                static_cast<std::uint32_t>(buffer.renderVertices.size()));
+            if(inserted.second) buffer.renderVertices.push_back(
+                {buffer.positions[sourceIndices[corner]],normal});
+            *outputIndices[corner]=inserted.first->second;
+        }
+        buffer.renderTriangles.push_back(output);
+    }
+    buffer.normalStatus=any?EditorGeometryNormalStatus::NormalsGenerated:
+        EditorGeometryNormalStatus::NormalGenerationFailed;
+    if(!any){buffer.renderVertices.clear();buffer.renderTriangles.clear();}
+    GetEditorStartupTimeline().RecordOnce(EditorStartupPhase::NormalGeneration,
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - normalStarted).count());
+    return any;
 }
 
 bool GenerateEditorGeometryNormals(EditorGeometryBuffer& buffer,

@@ -1,0 +1,439 @@
+// Headless viewport benchmark for a historical .level and its Object Library.
+//
+//   wxSDKEditorRenderBenchmark --level <file.level> --library <sdk data root>
+//       [--frames N] [--size WxH] [--camera x,y,z,yaw,pitch] [--warp]
+//
+// Inputs are opened read-only through the same probe, loader, registry,
+// geometry cache and production D3D11 renderer the editor uses.  Rendering
+// goes to an offscreen target; nothing is presented, exported or written.
+
+#include "editor_assets/EditorObjectLibraryLoader.h"
+#include "editor_render/EditorFrameStatistics.h"
+#include "editor_render/EditorRenderAssetRegistry.h"
+#include "editor_render/EditorRenderAssetWorkingSet.h"
+#include "editor_render/EditorRenderBatch.h"
+#include "editor_render/EditorRenderGeometryCache.h"
+#include "editor_render/EditorRenderScene.h"
+#include "editor_render/EditorSolidShading.h"
+#include "editor_render/d3d11/EditorD3D11Renderer.h"
+#include "editor_scene/EditorHistoricalSceneDocument.h"
+#include "editor_scene/EditorHistoricalSceneProbe.h"
+#include "editor_view/EditorViewportState.h"
+
+#include <windows.h>
+#include <dxgi.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace
+{
+using Clock = std::chrono::steady_clock;
+
+double Milliseconds(Clock::time_point start, Clock::time_point end)
+{ return std::chrono::duration<double, std::milli>(end - start).count(); }
+
+struct Arguments
+{
+    std::filesystem::path level;
+    std::filesystem::path library;
+    int frames = 240;
+    int width = 1280;
+    int height = 720;
+    bool warp = false;
+    bool haveCamera = false;
+    float camera[5]{};
+};
+
+bool Parse(int argc, char** argv, Arguments& result)
+{
+    for (int i = 1; i < argc; ++i)
+    {
+        const std::string option = argv[i];
+        const bool hasValue = i + 1 < argc;
+        if (option == "--level" && hasValue) result.level = argv[++i];
+        else if (option == "--library" && hasValue) result.library = argv[++i];
+        else if (option == "--frames" && hasValue) result.frames = std::atoi(argv[++i]);
+        else if (option == "--size" && hasValue)
+        {
+            char* end = nullptr;
+            result.width = static_cast<int>(std::strtol(argv[++i], &end, 10));
+            if (!end || *end != 'x') return false;
+            result.height = static_cast<int>(std::strtol(end + 1, &end, 10));
+            if (!end || *end != '\0') return false;
+        }
+        else if (option == "--camera" && hasValue)
+        {
+            const char* cursor = argv[++i];
+            for (int value = 0; value < 5; ++value)
+            {
+                char* end = nullptr;
+                result.camera[value] = std::strtof(cursor, &end);
+                if (end == cursor || (value < 4 ? *end != ',' : *end != '\0'))
+                    return false;
+                cursor = end + 1;
+            }
+            result.haveCamera = true;
+        }
+        else if (option == "--warp") result.warp = true;
+        else return false;
+    }
+    return !result.level.empty() && !result.library.empty() &&
+        result.frames >= 8 && result.width > 0 && result.height > 0;
+}
+
+std::string AdapterName()
+{
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 description{};
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumAdapters1(0, &adapter)) ||
+        FAILED(adapter->GetDesc1(&description)))
+        return "unknown";
+    char name[256]{};
+    WideCharToMultiByte(CP_UTF8, 0, description.Description, -1, name,
+        sizeof(name) - 1, nullptr, nullptr);
+    return name;
+}
+
+float Median(std::vector<float> values)
+{
+    if (values.empty()) return 0.0f;
+    std::nth_element(values.begin(), values.begin() + values.size() / 2, values.end());
+    return values[values.size() / 2];
+}
+
+struct ModeResult
+{
+    std::string name;
+    std::vector<EditorFrameSample> samples;
+    EditorD3D11Diagnostics last;
+};
+
+void PrintDistribution(const char* label, const std::vector<EditorFrameSample>& samples,
+    double EditorFrameSample::*field, bool skipNegative = false)
+{
+    std::vector<double> values;
+    for (const auto& sample : samples)
+        if (!skipNegative || sample.*field >= 0.0) values.push_back(sample.*field);
+    const auto d = SummarizeEditorFrameValues(values);
+    std::printf("    %-26s avg %8.3f  p50 %8.3f  p95 %8.3f  max %8.3f  (n=%zu)\n",
+        label, d.average, d.median, d.p95, d.maximum, d.count);
+}
+
+double AverageOf(const std::vector<EditorFrameSample>& samples,
+    double EditorFrameSample::*field)
+{
+    double total = 0.0;
+    for (const auto& sample : samples) total += sample.*field;
+    return samples.empty() ? 0.0 : total / static_cast<double>(samples.size());
+}
+
+double AverageCount(const std::vector<EditorFrameSample>& samples,
+    std::size_t EditorFrameSample::*field)
+{
+    double total = 0.0;
+    for (const auto& sample : samples) total += static_cast<double>(sample.*field);
+    return samples.empty() ? 0.0 : total / static_cast<double>(samples.size());
+}
+}
+
+int main(int argc, char** argv)
+{
+    Arguments arguments;
+    if (!Parse(argc, argv, arguments))
+    {
+        std::cerr << "usage: wxSDKEditorRenderBenchmark --level <file.level> "
+            "--library <sdk data root> [--frames N>=8] [--size WxH] "
+            "[--camera x,y,z,yaw,pitch] [--warp]\n";
+        return 2;
+    }
+    std::string reason;
+    const auto loadStarted = Clock::now();
+    EditorSceneManifest manifest;
+    EditorHistoricalSceneDocument document;
+    if (!EditorHistoricalSceneProbe().ProbeSceneFile(arguments.level, manifest, &reason) ||
+        !document.BuildFromManifest(std::move(manifest), &reason))
+    { std::cerr << "Level open failed: " << reason << '\n'; return 3; }
+    EditorObjectLibrary library;
+    EditorObjectLibraryLoadStatistics libraryStatistics;
+    EditorRenderAssetRegistry registry;
+    if (!EditorObjectLibraryLoader().Load(arguments.library, library,
+            libraryStatistics, &reason) || !registry.Build(library, &reason))
+    { std::cerr << "Object Library load failed: " << reason << '\n'; return 4; }
+    EditorRenderGeometryCache cache;
+    cache.Bind(library.Root(), &registry);
+    const EditorRenderScene scene = BuildHistoricalRenderScene(document, registry);
+    EditorRenderAssetWorkingSet workingSet;
+    workingSet.Rebuild(scene, registry);
+    const double loadMilliseconds = Milliseconds(loadStarted, Clock::now());
+
+    // Decode the static working set up front, as the editor's background
+    // queue does before geometry is resident.
+    const auto decodeStarted = Clock::now();
+    std::size_t decoded = 0, decodeFailures = 0;
+    std::vector<std::pair<double, std::string>> decodeTimes;
+    for (const auto& entry : workingSet.Entries())
+    {
+        if (!entry.staticGeometry) continue;
+        const EditorRenderObjectAsset* asset = registry.Find(entry.assetId);
+        const auto assetStarted = Clock::now();
+        if (asset && cache.Request(*asset, &reason)) ++decoded; else ++decodeFailures;
+        decodeTimes.push_back({Milliseconds(assetStarted, Clock::now()), entry.assetId});
+    }
+    const double decodeMilliseconds = Milliseconds(decodeStarted, Clock::now());
+    std::sort(decodeTimes.rbegin(), decodeTimes.rend());
+
+    EditorRenderSceneRecords records;
+    const auto recordsStarted = Clock::now();
+    records.Build(scene);
+    const double recordMilliseconds = Milliseconds(recordsStarted, Clock::now());
+    const auto& recordStatistics = records.Statistics();
+
+    std::map<std::string, std::size_t> perAsset;
+    std::size_t potentialTriangles = 0, decodedRecords = 0;
+    std::vector<float> xs, ys, zs;
+    for (const auto& record : records.Records())
+    {
+        const std::string& id = records.AssetId(record.assetSlot);
+        ++perAsset[id];
+        xs.push_back(record.center.x); ys.push_back(record.center.y);
+        zs.push_back(record.center.z);
+        if (const auto* geometry = cache.Find(id))
+        { potentialTriangles += geometry->totalTriangles; ++decodedRecords; }
+    }
+    std::vector<std::pair<std::size_t, std::string>> ranked;
+    std::size_t repeatedAssets = 0, instancesOfRepeated = 0;
+    for (const auto& pair : perAsset)
+    {
+        ranked.push_back({pair.second, pair.first});
+        if (pair.second > 1) { ++repeatedAssets; instancesOfRepeated += pair.second; }
+    }
+    std::sort(ranked.rbegin(), ranked.rend());
+
+    std::printf("Level: %s\nObject Library: %s (%zu entries)\nAdapter: %s%s\n",
+        arguments.level.string().c_str(), arguments.library.string().c_str(),
+        libraryStatistics.entriesLoaded, arguments.warp ? "WARP (forced)" :
+        AdapterName().c_str(), arguments.warp ? "" : " (hardware)");
+    std::printf("Load %.1f ms, decode %zu static assets in %.1f ms (%zu failed), "
+        "records %.3f ms\n", loadMilliseconds, decoded, decodeMilliseconds,
+        decodeFailures, recordMilliseconds);
+    std::printf("Slowest single-asset decodes (each blocks its calling thread):");
+    for (std::size_t i = 0; i < decodeTimes.size() && i < 6; ++i)
+        std::printf(" %s %.0f ms%s", decodeTimes[i].second.c_str(), decodeTimes[i].first,
+            i + 1 < (std::min)(decodeTimes.size(), std::size_t{6}) ? "," : "\n");
+    std::size_t decodesOver50 = 0;
+    for (const auto& item : decodeTimes) decodesOver50 += item.first > 50.0 ? 1u : 0u;
+    std::printf("Asset decodes over 50 ms: %zu of %zu\n", decodesOver50, decodeTimes.size());
+    std::printf("Scene records %zu | working set %zu unique assets (%zu static, %zu skeletal, "
+        "%zu missing)\n", recordStatistics.sceneInstances,
+        workingSet.Statistics().uniqueAssets, workingSet.Statistics().staticAssets,
+        workingSet.Statistics().skeletalDeferredAssets,
+        workingSet.Statistics().missingAssets);
+    std::printf("Static mesh instances %zu over %zu assets (%zu with decoded geometry) | "
+        "excluded: hidden %zu, no asset %zu, skeletal %zu, unsupported/missing %zu, "
+        "invalid bounds %zu, invalid transform %zu | mirrored %zu\n",
+        recordStatistics.meshRecords, recordStatistics.uniqueAssets, decodedRecords,
+        recordStatistics.hidden, recordStatistics.withoutAsset,
+        recordStatistics.skeletalDeferred, recordStatistics.nonStaticOrUnsupported,
+        recordStatistics.invalidBounds, recordStatistics.invalidTransform,
+        recordStatistics.mirrored);
+    std::printf("Repeated assets %zu covering %zu instances | all-instance triangles %zu\n",
+        repeatedAssets, instancesOfRepeated, potentialTriangles);
+    std::printf("Most repeated:");
+    for (std::size_t i = 0; i < ranked.size() && i < 8; ++i)
+        std::printf(" %s x%zu%s", ranked[i].second.c_str(), ranked[i].first,
+            i + 1 < (std::min)(ranked.size(), std::size_t{8}) ? "," : "\n");
+
+    EditorViewportState state;
+    state.width = arguments.width;
+    state.height = arguments.height;
+    if (arguments.haveCamera)
+    {
+        state.camera.x = arguments.camera[0]; state.camera.y = arguments.camera[1];
+        state.camera.z = arguments.camera[2]; state.camera.yaw = arguments.camera[3];
+        state.camera.pitch = arguments.camera[4];
+    }
+    else
+    {
+        state.camera.x = Median(xs); state.camera.y = Median(ys) + 3.0f;
+        state.camera.z = Median(zs); state.camera.pitch = -10.0f;
+    }
+    std::printf("Camera (%.2f, %.2f, %.2f) pitch %.1f, 360 deg yaw sweep over %d frames, "
+        "%dx%d\n", state.camera.x, state.camera.y, state.camera.z, state.camera.pitch,
+        arguments.frames, arguments.width, arguments.height);
+
+    // Same-camera comparison of the old per-object CPU preparation (bounds,
+    // world and normal matrices rebuilt per instance per frame) with the
+    // cached-record culling and batching used now.
+    {
+        constexpr int Repeats = 50;
+        const auto reconstructionStarted = Clock::now();
+        volatile float sink = 0.0f;
+        for (int repeat = 0; repeat < Repeats; ++repeat)
+            for (const auto& instance : scene.Instances())
+            {
+                if (instance.assetId.empty() || !instance.visible) continue;
+                const auto bounds = ComputeEditorWireframeWorldBounds(instance);
+                std::array<float, 9> normal{};
+                ComputeEditorNormalMatrix(instance.transform, normal);
+                const auto world = ComputeEditorWorldMatrix(instance.transform);
+                sink = sink + bounds.radius + normal[0] + world[0];
+            }
+        const double reconstruction = Milliseconds(reconstructionStarted, Clock::now()) / Repeats;
+        EditorRenderBatchCollection collection;
+        EditorRenderBatchOptions options;
+        const auto cachedStarted = Clock::now();
+        for (int repeat = 0; repeat < Repeats; ++repeat)
+            BuildEditorRenderBatches(records, state, options, collection);
+        const double cached = Milliseconds(cachedStarted, Clock::now()) / Repeats;
+        std::printf("CPU per frame: per-instance bounds+matrices reconstruction %.3f ms "
+            "(one pass; the old renderer did bounds twice) vs cached cull+batch %.3f ms\n",
+            reconstruction, cached);
+    }
+
+    EditorD3D11Renderer renderer;
+    if (!renderer.InitializeOffscreen(arguments.width, arguments.height,
+            arguments.warp, &reason))
+    { std::cerr << "Renderer initialization failed: " << reason << '\n'; return 5; }
+    renderer.Bind(&registry, &cache);
+    renderer.SetScene(scene);
+
+    struct Mode { const char* name; EditorD3D11SubmissionMode submission; bool shadows; };
+    const Mode modes[] = {
+        {"instanced, shadows on", EditorD3D11SubmissionMode::Instanced, true},
+        {"per-object A/B, shadows on", EditorD3D11SubmissionMode::PerObjectDiagnostic, true},
+        {"instanced, shadows off", EditorD3D11SubmissionMode::Instanced, false},
+        {"per-object A/B, shadows off", EditorD3D11SubmissionMode::PerObjectDiagnostic, false}};
+    std::vector<ModeResult> results;
+    for (const Mode& mode : modes)
+    {
+        EditorD3D11RenderOptions options;
+        options.submissionMode = mode.submission;
+        options.shadows = mode.shadows;
+        EditorViewportState frameState = state;
+        // Warm up: upload every resident asset and fill the GPU timer ring.
+        double slowestUploadFrame = 0.0;
+        std::size_t uploadFrames = 0;
+        for (int frame = 0, quiet = 0; frame < 2000 && quiet < 8; ++frame)
+        {
+            frameState.camera.yaw = state.camera.yaw + 360.0f * frame / 64.0f;
+            if (!renderer.Render(frameState, options))
+            { std::cerr << "Render failed during warm-up\n"; return 6; }
+            const auto& d = renderer.Diagnostics();
+            quiet = d.uploadsThisFrame == 0 ? quiet + 1 : 0;
+            if (d.uploadsThisFrame != 0)
+            {
+                ++uploadFrames;
+                slowestUploadFrame = (std::max)(slowestUploadFrame,
+                    d.geometryUploadMilliseconds);
+            }
+        }
+        if (uploadFrames != 0)
+            std::printf("[%s] warm-up: %zu frames uploaded geometry (up to 4 assets each), "
+                "slowest upload frame %.1f ms\n", mode.name, uploadFrames, slowestUploadFrame);
+        ModeResult result;
+        result.name = mode.name;
+        auto previous = Clock::now();
+        for (int frame = 0; frame < arguments.frames; ++frame)
+        {
+            frameState.camera.yaw = state.camera.yaw + 360.0f * frame / arguments.frames;
+            const auto started = Clock::now();
+            if (!renderer.Render(frameState, options))
+            { std::cerr << "Render failed\n"; return 7; }
+            const auto finished = Clock::now();
+            const auto& d = renderer.Diagnostics();
+            EditorFrameSample sample;
+            sample.intervalMilliseconds = Milliseconds(previous, finished);
+            sample.paintMilliseconds = Milliseconds(started, finished);
+            previous = finished;
+            sample.rendererMilliseconds = d.cpuFrameMilliseconds;
+            sample.mainCullMilliseconds = d.mainCullMilliseconds;
+            sample.mainBatchMilliseconds = d.mainBatchMilliseconds;
+            sample.shadowSelectionMilliseconds = d.shadowSelectionMilliseconds;
+            sample.shadowBatchMilliseconds = d.shadowBatchMilliseconds;
+            sample.geometryUploadMilliseconds = d.geometryUploadMilliseconds;
+            sample.instanceUploadMilliseconds = d.instanceUploadMilliseconds;
+            sample.shadowSubmissionMilliseconds = d.shadowSubmissionMilliseconds;
+            sample.mainSubmissionMilliseconds = d.mainSubmissionMilliseconds;
+            sample.presentMilliseconds = d.presentMilliseconds;
+            if (d.gpuTimingValid)
+            {
+                sample.gpuFrameMilliseconds = d.gpuFrameMilliseconds;
+                sample.gpuShadowMilliseconds = d.gpuShadowMilliseconds;
+                sample.gpuMainMilliseconds = d.gpuMainMilliseconds;
+            }
+            sample.instancesDrawn = d.instancesDrawn;
+            sample.mainDrawCalls = d.mainInstancedDrawCalls;
+            sample.shadowDrawCalls = d.shadowDrawCalls;
+            sample.shadowCasters = d.shadowCasters;
+            sample.triangles = d.trianglesSubmitted;
+            sample.shadowTriangles = d.shadowTrianglesSubmitted;
+            sample.geometryUploads = d.uploadsThisFrame;
+            sample.instanceMaps = d.instanceMaps;
+            sample.cameraOnly = d.cameraOnlyFrame;
+            result.samples.push_back(sample);
+            result.last = d;
+        }
+        results.push_back(std::move(result));
+    }
+
+    for (const ModeResult& result : results)
+    {
+        const auto& s = result.samples;
+        const auto& d = result.last;
+        std::size_t cameraOnly = 0, uploads = 0, largestMain = 0, maxInstances = 0;
+        for (const auto& sample : s)
+        {
+            cameraOnly += sample.cameraOnly ? 1u : 0u;
+            uploads += sample.geometryUploads;
+            maxInstances = (std::max)(maxInstances, sample.instancesDrawn);
+        }
+        largestMain = d.largestMainBatch;
+        std::printf("\n[%s] %zu frames, camera-only %zu, geometry uploads %zu, fallback %zu, "
+            "pending %zu, instance capacity %zu, chunk-fallback %s\n",
+            result.name.c_str(), s.size(), cameraOnly, uploads, d.fallbackBounds,
+            d.pendingGeometryInstances, d.instanceCapacity,
+            d.usingFallbackInstancing ? "yes" : "no");
+        std::printf("    avg visible instances %.0f (max %zu) | main draws %.1f | batches %zu "
+            "(last frame), largest %zu | shadow casters %.0f, shadow draws %.1f | triangles "
+            "main %.0f shadow %.0f | instance maps %.1f\n",
+            AverageCount(s, &EditorFrameSample::instancesDrawn), maxInstances,
+            AverageCount(s, &EditorFrameSample::mainDrawCalls), d.mainBatches, largestMain,
+            AverageCount(s, &EditorFrameSample::shadowCasters),
+            AverageCount(s, &EditorFrameSample::shadowDrawCalls),
+            AverageCount(s, &EditorFrameSample::triangles),
+            AverageCount(s, &EditorFrameSample::shadowTriangles),
+            AverageCount(s, &EditorFrameSample::instanceMaps));
+        PrintDistribution("wall frame interval ms", s,
+            &EditorFrameSample::intervalMilliseconds);
+        PrintDistribution("renderer CPU ms", s, &EditorFrameSample::rendererMilliseconds);
+        PrintDistribution("GPU frame ms", s, &EditorFrameSample::gpuFrameMilliseconds, true);
+        PrintDistribution("GPU shadow ms", s, &EditorFrameSample::gpuShadowMilliseconds, true);
+        PrintDistribution("GPU main ms", s, &EditorFrameSample::gpuMainMilliseconds, true);
+        std::printf("    CPU stage avg ms: cull %.3f batch %.3f shadow-select %.3f "
+            "shadow-batch %.3f geo-upload %.3f inst-upload %.3f shadow-submit %.3f "
+            "main-submit %.3f flush %.3f\n",
+            AverageOf(s, &EditorFrameSample::mainCullMilliseconds),
+            AverageOf(s, &EditorFrameSample::mainBatchMilliseconds),
+            AverageOf(s, &EditorFrameSample::shadowSelectionMilliseconds),
+            AverageOf(s, &EditorFrameSample::shadowBatchMilliseconds),
+            AverageOf(s, &EditorFrameSample::geometryUploadMilliseconds),
+            AverageOf(s, &EditorFrameSample::instanceUploadMilliseconds),
+            AverageOf(s, &EditorFrameSample::shadowSubmissionMilliseconds),
+            AverageOf(s, &EditorFrameSample::mainSubmissionMilliseconds),
+            AverageOf(s, &EditorFrameSample::presentMilliseconds));
+    }
+    renderer.Shutdown();
+    return 0;
+}

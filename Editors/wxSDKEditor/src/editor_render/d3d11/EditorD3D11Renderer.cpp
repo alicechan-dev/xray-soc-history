@@ -1,7 +1,9 @@
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 
 #include "editor_render/EditorRenderAssetRegistry.h"
+#include "editor_render/EditorRenderBatch.h"
 #include "editor_render/EditorRenderGeometryCache.h"
+#include "editor_app/EditorStartupTimeline.h"
 #include "editor_render/EditorRenderScene.h"
 #include "editor_render/EditorRenderOverlay.h"
 #include "editor_render/EditorRenderProjection.h"
@@ -10,6 +12,7 @@
 #include "editor_view/EditorViewportState.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -31,35 +34,63 @@ namespace
 constexpr std::size_t MaximumGpuBytes = 512ull * 1024ull * 1024ull;
 constexpr std::size_t MaximumAssetBytes = 128ull * 1024ull * 1024ull;
 constexpr std::size_t MaximumUploadsPerFrame = 4;
+constexpr double UploadMillisecondsBudget = 4.0;
 constexpr std::size_t MaximumDrawCalls = 8192;
+constexpr std::size_t MaximumMainInstances = 8192;
+constexpr std::size_t MaximumShadowCasterInstances = 4096;
+constexpr std::size_t MaximumShadowBatches = 512;
+constexpr std::size_t MaximumShadowTriangles = 12000000;
+constexpr std::size_t MaximumInstanceCapacity =
+    MaximumMainInstances + MaximumShadowCasterInstances;
+constexpr std::size_t InitialInstanceCapacity = 256;
+constexpr std::size_t FallbackChunkInstances = 256;
 constexpr std::size_t MaximumOverlayVertices = 131072;
-constexpr UINT ShadowMapSize = 1024;
-constexpr float Pi = 3.14159265358979323846f;
+constexpr UINT ShadowMapSize = 2048;
+constexpr float ShadowFocusDistance = 180.0f;
+constexpr float ShadowCasterDistance = ShadowFocusDistance * 2.0f;
+using Clock = std::chrono::steady_clock;
+
+double Milliseconds(Clock::time_point start, Clock::time_point end)
+{ return std::chrono::duration<double, std::milli>(end - start).count(); }
 
 const char* ShaderSource = R"(
 cbuffer FrameConstants : register(b0) {
     row_major float4x4 viewProjection;
     row_major float4x4 lightViewProjection;
-    float4 lightDirectionAmbient;
-    float4 lightingAndShadow;
+    float4 lightDirectionKey;
+    float4 hemisphereAndWrap;
+    float4 specularAndMode;
+    float4 cameraAndShadow;
+    float4 shadowParameters;
 };
-cbuffer ObjectConstants : register(b1) {
-    row_major float4x4 world;
-    row_major float4x4 normalMatrix;
-    float4 color;
+cbuffer PassConstants : register(b1) {
+    float4 passColorOverride;
 };
-struct VSInput { float3 position : POSITION; float3 normal : NORMAL; };
-struct VSOutput { float4 position : SV_POSITION; float3 normal : NORMAL; float4 shadowPosition : TEXCOORD0; };
+struct VSInput {
+    float3 position : POSITION; float3 normal : NORMAL;
+    float4 world0 : INSTANCEWORLD0; float4 world1 : INSTANCEWORLD1;
+    float4 world2 : INSTANCEWORLD2; float4 world3 : INSTANCEWORLD3;
+    float4 normal0 : INSTANCENORMAL0; float4 normal1 : INSTANCENORMAL1;
+    float4 normal2 : INSTANCENORMAL2; float4 normal3 : INSTANCENORMAL3;
+    float4 instanceColor : INSTANCECOLOR; uint instanceFlags : INSTANCEFLAGS;
+};
+struct VSOutput { float4 position : SV_POSITION; float3 worldNormal : NORMAL; float3 worldPosition : TEXCOORD0; float4 shadowPosition : TEXCOORD1; nointerpolation float4 instanceColor : COLOR0; };
 struct OverlayInput { float3 position : POSITION; float4 color : COLOR; };
 struct OverlayOutput { float4 position : SV_POSITION; float4 color : COLOR; };
 struct ScreenInput { float2 position : POSITION; float2 uv : TEXCOORD; };
 struct ScreenOutput { float4 position : SV_POSITION; float2 uv : TEXCOORD; };
 VSOutput VSMain(VSInput value) {
     VSOutput output;
-    float4 worldPosition = mul(float4(value.position, 1.0), world);
+    float4x4 instanceWorld=float4x4(value.world0,value.world1,value.world2,value.world3);
+    float4x4 instanceNormal=float4x4(value.normal0,value.normal1,value.normal2,value.normal3);
+    float4 worldPosition = mul(float4(value.position, 1.0), instanceWorld);
     output.position = mul(worldPosition, viewProjection);
-    output.normal = normalize(mul(float4(value.normal, 0.0), normalMatrix).xyz);
+    output.worldNormal = normalize(mul(float4(value.normal, 0.0), instanceNormal).xyz);
+    output.worldPosition = worldPosition.xyz;
     output.shadowPosition = mul(worldPosition, lightViewProjection);
+    // The wireframe overlay recolors unselected instances only.
+    bool overrideColor = passColorOverride.w > 0.5 && (value.instanceFlags & 1u) == 0u;
+    output.instanceColor = overrideColor ? float4(passColorOverride.rgb, 1.0) : value.instanceColor;
     return output;
 }
 Texture2D shadowMap : register(t1);
@@ -71,18 +102,43 @@ float ShadowFactor(float4 position) {
     float result = 0.0;
     [unroll] for (int y=-1;y<=1;++y) [unroll] for (int x=-1;x<=1;++x)
         result += shadowMap.SampleCmpLevelZero(shadowSampler,
-            uv + float2(x,y) * lightingAndShadow.z, projected.z - lightingAndShadow.w);
+            uv + float2(x,y) * shadowParameters.x, projected.z - shadowParameters.y);
     return result / 9.0;
 }
 float4 PSMain(VSOutput value) : SV_TARGET {
-    float diffuse = saturate(dot(normalize(value.normal), -lightDirectionAmbient.xyz));
-    float shadow = lightingAndShadow.y > 0.5 ? ShadowFactor(value.shadowPosition) : 1.0;
-    float light = lightDirectionAmbient.w + lightingAndShadow.x * diffuse * lerp(0.35, 1.0, shadow);
-    return float4(color.rgb * saturate(light), color.a);
+    float3 smoothNormal = normalize(value.worldNormal);
+    float3 flatNormal = normalize(cross(ddx(value.worldPosition), ddy(value.worldPosition)));
+    if (dot(flatNormal, smoothNormal) < 0.0) flatNormal = -flatNormal;
+    int mode = (int)(specularAndMode.z + 0.5);
+    int debugMode = (int)(specularAndMode.w + 0.5);
+    float3 normal = mode == 1 || debugMode == 2 ? flatNormal : smoothNormal;
+    if (debugMode == 1 || debugMode == 2 || debugMode == 3)
+        return float4(normal * 0.5 + 0.5, 1.0);
+    if (mode == 0) return value.instanceColor;
+    float hemisphere = lerp(hemisphereAndWrap.y, hemisphereAndWrap.x,
+        saturate(normal.y * 0.5 + 0.5));
+    float ndl = dot(normal, -lightDirectionKey.xyz);
+    float diffuse = saturate((ndl + hemisphereAndWrap.z) /
+        (1.0 + hemisphereAndWrap.z)) * lightDirectionKey.w;
+    float shadow = cameraAndShadow.w > 0.5 ? ShadowFactor(value.shadowPosition) : 1.0;
+    diffuse *= shadow;
+    float specular = 0.0;
+    float3 viewDirection = normalize(cameraAndShadow.xyz - value.worldPosition);
+    float cameraFill = shadowParameters.z * saturate(dot(normal, viewDirection));
+    if (specularAndMode.y > 0.5) {
+        float3 halfVector = normalize(viewDirection - lightDirectionKey.xyz);
+        specular = hemisphereAndWrap.w * pow(saturate(dot(normal, halfVector)),
+            max(1.0, specularAndMode.x)) * shadow;
+    }
+    if (debugMode == 4) return float4((hemisphere + cameraFill + diffuse + specular).xxx, 1.0);
+    if (debugMode == 5) return float4(hemisphere.xxx, 1.0);
+    if (debugMode == 6) return float4(shadow.xxx, 1.0);
+    return float4(saturate(value.instanceColor.rgb * (hemisphere + cameraFill + diffuse) + specular), value.instanceColor.a);
 }
-float4 FlatPS(VSOutput value) : SV_TARGET { return color; }
+float4 FlatPS(VSOutput value) : SV_TARGET { return value.instanceColor; }
 float4 ShadowVS(VSInput value) : SV_POSITION {
-    return mul(mul(float4(value.position, 1.0), world), lightViewProjection);
+    float4x4 instanceWorld=float4x4(value.world0,value.world1,value.world2,value.world3);
+    return mul(mul(float4(value.position, 1.0), instanceWorld), lightViewProjection);
 }
 OverlayOutput OverlayVS(OverlayInput value) {
     OverlayOutput output;
@@ -106,16 +162,16 @@ struct FrameConstants
 {
     XMFLOAT4X4 viewProjection;
     XMFLOAT4X4 lightViewProjection;
-    XMFLOAT4 lightDirectionAmbient;
-    XMFLOAT4 lightingAndShadow;
+    XMFLOAT4 lightDirectionKey;
+    XMFLOAT4 hemisphereAndWrap;
+    XMFLOAT4 specularAndMode;
+    XMFLOAT4 cameraAndShadow;
+    XMFLOAT4 shadowParameters;
 };
-struct ObjectConstants
-{
-    XMFLOAT4X4 world;
-    XMFLOAT4X4 normalMatrix;
-    XMFLOAT4 color;
-};
+struct PassConstants { XMFLOAT4 colorOverride; };
 struct MeshVertex { EditorGeometryPosition position; EditorGeometryNormal normal; };
+using InstanceGpuData = EditorRenderInstanceData;
+static_assert(sizeof(InstanceGpuData) == 160, "per-instance stride");
 struct OverlayVertex { XMFLOAT3 position; XMFLOAT4 color; };
 struct ScreenVertex { XMFLOAT2 position; XMFLOAT2 uv; };
 
@@ -135,25 +191,6 @@ XMFLOAT4 OverlayColor(EditorRenderOverlayStyle style)
     }
 }
 
-XMMATRIX WorldMatrix(const EditorTransform& transform)
-{
-    return XMMatrixScaling(transform.sx, transform.sy, transform.sz) *
-        XMMatrixRotationZ(transform.roll) *
-        XMMatrixRotationX(transform.pitch) *
-        XMMatrixRotationY(transform.yaw) *
-        XMMatrixTranslation(transform.x, transform.y, transform.z);
-}
-
-XMMATRIX ViewMatrix(const EditorViewportCamera& camera)
-{
-    const float yaw = camera.yaw * Pi / 180.0f;
-    const float pitch = -camera.pitch * Pi / 180.0f;
-    const XMVECTOR direction = XMVectorSet(std::cos(pitch) * std::sin(yaw),
-        std::sin(pitch), std::cos(pitch) * std::cos(yaw), 0.0f);
-    return XMMatrixLookToLH(XMVectorSet(camera.x, camera.y, camera.z, 1.0f),
-        direction, XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
-}
-
 bool Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& bytecode,
     std::string& reason)
 {
@@ -166,6 +203,48 @@ bool Compile(const char* entry, const char* target, ComPtr<ID3DBlob>& bytecode,
         "D3DCompile failed.";
     return false;
 }
+
+struct FrameSignature
+{
+    std::size_t recordGeneration = 0;
+    std::size_t deviceGeneration = 0;
+    int width = 0;
+    int height = 0;
+    bool filledMeshes = false;
+    bool shadedMeshes = false;
+    bool shadows = false;
+    bool wireframeOverlay = false;
+    bool backfaceCulling = false;
+    bool isolateSelected = false;
+    bool smallObjectCulling = false;
+    bool keyLightFollowsCamera = false;
+    int shadingMode = 0;
+    int debugMode = 0;
+    int submissionMode = 0;
+    float smallObjectPixels = 0.0f;
+    float shadowCasterDistance = 0.0f;
+    float shadowSmallObjectWorldSize = 0.0f;
+    std::size_t maximumShadowCasterInstances = 0;
+    bool operator==(const FrameSignature& other) const
+    {
+        return recordGeneration == other.recordGeneration &&
+            deviceGeneration == other.deviceGeneration &&
+            width == other.width && height == other.height &&
+            filledMeshes == other.filledMeshes &&
+            shadedMeshes == other.shadedMeshes && shadows == other.shadows &&
+            wireframeOverlay == other.wireframeOverlay &&
+            backfaceCulling == other.backfaceCulling &&
+            isolateSelected == other.isolateSelected &&
+            smallObjectCulling == other.smallObjectCulling &&
+            keyLightFollowsCamera == other.keyLightFollowsCamera &&
+            shadingMode == other.shadingMode && debugMode == other.debugMode &&
+            submissionMode == other.submissionMode &&
+            smallObjectPixels == other.smallObjectPixels &&
+            shadowCasterDistance == other.shadowCasterDistance &&
+            shadowSmallObjectWorldSize == other.shadowSmallObjectWorldSize &&
+            maximumShadowCasterInstances == other.maximumShadowCasterInstances;
+    }
+};
 }
 
 class EditorD3D11Renderer::Impl
@@ -177,9 +256,23 @@ public:
         ComPtr<ID3D11Buffer> indices;
         UINT indexCount = 0;
         std::size_t bytes = 0;
+        EditorGeometryNormal normalMinimum{};
+        EditorGeometryNormal normalMaximum{};
+        EditorGeometryNormal normalAverage{};
+        std::size_t normalCount = 0;
+        std::size_t distinctNormalDirections = 0;
+        std::size_t zeroLengthNormals = 0;
+        bool normalStatisticsReady = false;
     };
 
-    bool Initialize(void* window, int width, int height, std::string* reason)
+    struct GpuTimer
+    {
+        ComPtr<ID3D11Query> disjoint, begin, shadow, main, end;
+        bool pending = false;
+    };
+
+    bool Initialize(void* window, int width, int height, std::string* reason,
+        bool forceWarp)
     {
         Shutdown();
         if (!window) return Fail("Viewport HWND is unavailable.", reason);
@@ -199,38 +292,83 @@ public:
 #if defined(_DEBUG)
         flags |= D3D11_CREATE_DEVICE_DEBUG;
 #endif
-        HRESULT result = D3D11CreateDeviceAndSwapChain(nullptr,
-            D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
-            static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
-            &descriptor, &swapChain, &device, &level, &context);
-#if defined(_DEBUG)
-        if (FAILED(result))
+        const auto deviceStarted = Clock::now();
+        HRESULT result = E_FAIL;
+        if (!forceWarp)
         {
-            flags &= ~D3D11_CREATE_DEVICE_DEBUG;
             result = D3D11CreateDeviceAndSwapChain(nullptr,
                 D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
                 static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
                 &descriptor, &swapChain, &device, &level, &context);
-        }
+#if defined(_DEBUG)
+            if (FAILED(result))
+            {
+                flags &= ~D3D11_CREATE_DEVICE_DEBUG;
+                result = D3D11CreateDeviceAndSwapChain(nullptr,
+                    D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels,
+                    static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                    &descriptor, &swapChain, &device, &level, &context);
+            }
 #endif
+        }
         if (FAILED(result))
         {
-            diagnostics.usingWarp = true;
+            usingWarp = true;
             result = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP,
                 nullptr, flags, levels, static_cast<UINT>(std::size(levels)),
                 D3D11_SDK_VERSION, &descriptor, &swapChain, &device, &level,
                 &context);
         }
         if (FAILED(result)) return Fail("D3D11 device creation failed.", reason);
+        GetEditorStartupTimeline().RecordOnce(EditorStartupPhase::D3D11DeviceCreation,
+            Milliseconds(deviceStarted, Clock::now()));
+        return FinishInitialization(width, height, reason);
+    }
+
+    bool InitializeOffscreen(int width, int height, bool forceWarp,
+        std::string* reason)
+    {
+        Shutdown();
+        const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
+        D3D_FEATURE_LEVEL level{};
+        const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        HRESULT result = E_FAIL;
+        if (!forceWarp)
+            result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                flags, levels, static_cast<UINT>(std::size(levels)),
+                D3D11_SDK_VERSION, &device, &level, &context);
+        if (FAILED(result))
+        {
+            usingWarp = true;
+            result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr,
+                flags, levels, static_cast<UINT>(std::size(levels)),
+                D3D11_SDK_VERSION, &device, &level, &context);
+        }
+        if (FAILED(result))
+            return Fail("D3D11 offscreen device creation failed.", reason);
+        offscreen = true;
+        return FinishInitialization(width, height, reason);
+    }
+
+    bool FinishInitialization(int width, int height, std::string* reason)
+    {
         if (!CreatePipeline(reason) || !Resize(width, height, reason))
         { Shutdown(); return false; }
+        ++deviceGeneration;
+        diagnostics = {};
         diagnostics.initialized = true;
-        diagnostics.status = diagnostics.usingWarp ? "D3D11 WARP" : "D3D11 hardware";
+        diagnostics.usingWarp = usingWarp;
+        diagnostics.offscreen = offscreen;
+        status = std::string(usingWarp ? "D3D11 WARP" : "D3D11 hardware") +
+            (offscreen ? " offscreen" : "");
+        diagnostics.status = status;
         return true;
     }
 
     bool CreatePipeline(std::string* reason)
     {
+        const auto shaderStarted = Clock::now();
         std::string compileReason;
         ComPtr<ID3DBlob> vs, ps, flatPs, shadowVs, overlayVs, overlayPs,
             screenVs, screenPs;
@@ -263,14 +401,33 @@ public:
             FAILED(device->CreatePixelShader(screenPs->GetBufferPointer(),
                 screenPs->GetBufferSize(),nullptr,&screenPixelShader)))
             return Fail("D3D11 label shader creation failed.",reason);
+        GetEditorStartupTimeline().RecordOnce(
+            EditorStartupPhase::ShaderCreationCompilation,
+            Milliseconds(shaderStarted, Clock::now()));
+        // Slot 0: shared mesh geometry.  Slot 1: one InstanceGpuData per
+        // instance (world rows, normal-matrix rows, semantic color, flags).
         const D3D11_INPUT_ELEMENT_DESC input[] = {{"POSITION", 0,
             DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
             D3D11_INPUT_PER_VERTEX_DATA, 0}, {"NORMAL", 0,
             DXGI_FORMAT_R32G32B32_FLOAT, 0, 12,
-            D3D11_INPUT_PER_VERTEX_DATA, 0}};
-        if (FAILED(device->CreateInputLayout(input, 2, vs->GetBufferPointer(),
-                vs->GetBufferSize(), &inputLayout)))
+            D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"INSTANCEWORLD",0,DXGI_FORMAT_R32G32B32A32_FLOAT,1,0,D3D11_INPUT_PER_INSTANCE_DATA,1},
+            {"INSTANCEWORLD",1,DXGI_FORMAT_R32G32B32A32_FLOAT,1,16,D3D11_INPUT_PER_INSTANCE_DATA,1},
+            {"INSTANCEWORLD",2,DXGI_FORMAT_R32G32B32A32_FLOAT,1,32,D3D11_INPUT_PER_INSTANCE_DATA,1},
+            {"INSTANCEWORLD",3,DXGI_FORMAT_R32G32B32A32_FLOAT,1,48,D3D11_INPUT_PER_INSTANCE_DATA,1},
+            {"INSTANCENORMAL",0,DXGI_FORMAT_R32G32B32A32_FLOAT,1,64,D3D11_INPUT_PER_INSTANCE_DATA,1},
+            {"INSTANCENORMAL",1,DXGI_FORMAT_R32G32B32A32_FLOAT,1,80,D3D11_INPUT_PER_INSTANCE_DATA,1},
+            {"INSTANCENORMAL",2,DXGI_FORMAT_R32G32B32A32_FLOAT,1,96,D3D11_INPUT_PER_INSTANCE_DATA,1},
+            {"INSTANCENORMAL",3,DXGI_FORMAT_R32G32B32A32_FLOAT,1,112,D3D11_INPUT_PER_INSTANCE_DATA,1},
+            {"INSTANCECOLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,1,128,D3D11_INPUT_PER_INSTANCE_DATA,1},
+            {"INSTANCEFLAGS",0,DXGI_FORMAT_R32_UINT,1,144,D3D11_INPUT_PER_INSTANCE_DATA,1}};
+        if (FAILED(device->CreateInputLayout(input, static_cast<UINT>(std::size(input)),
+                vs->GetBufferPointer(), vs->GetBufferSize(), &inputLayout)))
             return Fail("D3D11 input-layout creation failed.", reason);
+        if (FAILED(device->CreateInputLayout(input, static_cast<UINT>(std::size(input)),
+                shadowVs->GetBufferPointer(), shadowVs->GetBufferSize(),
+                &shadowInputLayout)))
+            return Fail("D3D11 shadow input-layout creation failed.", reason);
         const D3D11_INPUT_ELEMENT_DESC overlayInput[] = {
             {"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0,
                 D3D11_INPUT_PER_VERTEX_DATA,0},
@@ -295,11 +452,13 @@ public:
         buffer.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         if (FAILED(device->CreateBuffer(&buffer, nullptr, &frameConstants)))
             return Fail("D3D11 frame constant-buffer creation failed.", reason);
-        buffer.ByteWidth = sizeof(ObjectConstants);
-        if (FAILED(device->CreateBuffer(&buffer, nullptr, &objectConstants)))
-            return Fail("D3D11 object constant-buffer creation failed.", reason);
-        buffer.ByteWidth=static_cast<UINT>(MaximumOverlayVertices*sizeof(OverlayVertex));
+        // The fixed-size chunk buffer guarantees instanced drawing still works
+        // (in several maps) when the bulk instance buffer cannot grow or map.
+        buffer.ByteWidth=static_cast<UINT>(FallbackChunkInstances*sizeof(InstanceGpuData));
         buffer.BindFlags=D3D11_BIND_VERTEX_BUFFER;
+        if(FAILED(device->CreateBuffer(&buffer,nullptr,&chunkInstanceBuffer)))
+            return Fail("D3D11 fallback instance-buffer creation failed.",reason);
+        buffer.ByteWidth=static_cast<UINT>(MaximumOverlayVertices*sizeof(OverlayVertex));
         if(FAILED(device->CreateBuffer(&buffer,nullptr,&overlayVertices)))
             return Fail("D3D11 overlay vertex-buffer creation failed.",reason);
         const ScreenVertex quad[]={{{-1,1},{0,0}},{{1,1},{1,0}},{{-1,-1},{0,1}},
@@ -310,6 +469,16 @@ public:
         D3D11_SUBRESOURCE_DATA quadData{quad,0,0};
         if(FAILED(device->CreateBuffer(&buffer,&quadData,&screenVertices)))
             return Fail("D3D11 label quad creation failed.",reason);
+        const PassConstants solidPass{{0.0f,0.0f,0.0f,0.0f}};
+        const PassConstants wirePass{{0.18f,0.75f,0.82f,1.0f}};
+        buffer.ByteWidth=sizeof(PassConstants);
+        buffer.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+        D3D11_SUBRESOURCE_DATA passData{&solidPass,0,0};
+        if(FAILED(device->CreateBuffer(&buffer,&passData,&solidPassConstants)))
+            return Fail("D3D11 pass constant-buffer creation failed.",reason);
+        passData.pSysMem=&wirePass;
+        if(FAILED(device->CreateBuffer(&buffer,&passData,&wirePassConstants)))
+            return Fail("D3D11 wireframe pass constant-buffer creation failed.",reason);
         D3D11_DEPTH_STENCIL_DESC depth{};
         depth.DepthEnable = TRUE; depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
         depth.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
@@ -349,20 +518,22 @@ public:
         if (FAILED(device->CreateSamplerState(&shadowSamplerDescriptor,
                 &shadowSampler)))
             return Fail("D3D11 shadow sampler creation failed.", reason);
-        if (!CreateRasterizer(D3D11_FILL_SOLID, D3D11_CULL_BACK, solidCull) ||
-            !CreateRasterizer(D3D11_FILL_SOLID, D3D11_CULL_NONE, solidNoCull) ||
-            !CreateRasterizer(D3D11_FILL_WIREFRAME, D3D11_CULL_NONE, wireNoCull))
+        if (!CreateRasterizer(D3D11_FILL_SOLID, D3D11_CULL_BACK, FALSE, solidCull) ||
+            !CreateRasterizer(D3D11_FILL_SOLID, D3D11_CULL_BACK, TRUE, solidCullMirrored) ||
+            !CreateRasterizer(D3D11_FILL_SOLID, D3D11_CULL_NONE, FALSE, solidNoCull) ||
+            !CreateRasterizer(D3D11_FILL_WIREFRAME, D3D11_CULL_NONE, FALSE, wireNoCull))
             return Fail("D3D11 rasterizer-state creation failed.", reason);
         D3D11_RASTERIZER_DESC shadowRasterizerDescriptor{};
         shadowRasterizerDescriptor.FillMode = D3D11_FILL_SOLID;
-        shadowRasterizerDescriptor.CullMode = D3D11_CULL_BACK;
+        shadowRasterizerDescriptor.CullMode = D3D11_CULL_NONE;
         shadowRasterizerDescriptor.DepthClipEnable = TRUE;
-        shadowRasterizerDescriptor.DepthBias = 1200;
-        shadowRasterizerDescriptor.SlopeScaledDepthBias = 1.5f;
-        shadowRasterizerDescriptor.DepthBiasClamp = 0.01f;
+        shadowRasterizerDescriptor.DepthBias = 64;
+        shadowRasterizerDescriptor.SlopeScaledDepthBias = 1.0f;
+        shadowRasterizerDescriptor.DepthBiasClamp = 0.002f;
         if (FAILED(device->CreateRasterizerState(&shadowRasterizerDescriptor,
                 &shadowRasterizer)))
             return Fail("D3D11 shadow rasterizer creation failed.", reason);
+        const auto shadowStarted = Clock::now();
         D3D11_TEXTURE2D_DESC shadowTextureDescriptor{};
         shadowTextureDescriptor.Width = ShadowMapSize;
         shadowTextureDescriptor.Height = ShadowMapSize;
@@ -387,15 +558,33 @@ public:
         if (FAILED(device->CreateShaderResourceView(shadowTexture.Get(),
                 &shadowResourceDescriptor, &shadowResourceView)))
             return Fail("D3D11 shadow resource view creation failed.", reason);
+        GetEditorStartupTimeline().RecordOnce(
+            EditorStartupPhase::ShadowResourceCreation,
+            Milliseconds(shadowStarted, Clock::now()));
+        // GPU timing is diagnostic only; a missing query leaves it disabled.
+        gpuTimingAvailable = true;
+        for (GpuTimer& timer : gpuTimers)
+        {
+            D3D11_QUERY_DESC query{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+            gpuTimingAvailable = gpuTimingAvailable &&
+                SUCCEEDED(device->CreateQuery(&query, &timer.disjoint));
+            query.Query = D3D11_QUERY_TIMESTAMP;
+            for (ID3D11Query** stamp : {timer.begin.ReleaseAndGetAddressOf(),
+                    timer.shadow.ReleaseAndGetAddressOf(),
+                    timer.main.ReleaseAndGetAddressOf(),
+                    timer.end.ReleaseAndGetAddressOf()})
+                gpuTimingAvailable = gpuTimingAvailable &&
+                    SUCCEEDED(device->CreateQuery(&query, stamp));
+        }
         return true;
     }
 
     bool CreateRasterizer(D3D11_FILL_MODE fill, D3D11_CULL_MODE cull,
-        ComPtr<ID3D11RasterizerState>& state)
+        BOOL frontCounterClockwise, ComPtr<ID3D11RasterizerState>& state)
     {
         D3D11_RASTERIZER_DESC descriptor{};
         descriptor.FillMode = fill; descriptor.CullMode = cull;
-        descriptor.FrontCounterClockwise = FALSE;
+        descriptor.FrontCounterClockwise = frontCounterClockwise;
         descriptor.DepthClipEnable = TRUE;
         return SUCCEEDED(device->CreateRasterizerState(&descriptor, &state));
     }
@@ -406,16 +595,35 @@ public:
         viewportHeight = (std::max)(0, height);
         renderTarget.Reset(); depthView.Reset(); depthTexture.Reset();
         labelView.Reset(); labelTexture.Reset();
-        if (!swapChain || viewportWidth == 0 || viewportHeight == 0) return true;
+        offscreenTarget.Reset(); readbackTexture.Reset();
+        if (!device || viewportWidth == 0 || viewportHeight == 0) return true;
         context->OMSetRenderTargets(0, nullptr, nullptr);
-        if (FAILED(swapChain->ResizeBuffers(0, static_cast<UINT>(viewportWidth),
-                static_cast<UINT>(viewportHeight), DXGI_FORMAT_UNKNOWN, 0)))
-            return Fail("D3D11 swap-chain resize failed.", reason);
-        ComPtr<ID3D11Texture2D> backBuffer;
-        if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) ||
-            FAILED(device->CreateRenderTargetView(backBuffer.Get(), nullptr,
-                &renderTarget)))
-            return Fail("D3D11 back-buffer view creation failed.", reason);
+        if (offscreen)
+        {
+            D3D11_TEXTURE2D_DESC target{};
+            target.Width = static_cast<UINT>(viewportWidth);
+            target.Height = static_cast<UINT>(viewportHeight);
+            target.MipLevels = target.ArraySize = 1;
+            target.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            target.SampleDesc.Count = 1;
+            target.BindFlags = D3D11_BIND_RENDER_TARGET;
+            if (FAILED(device->CreateTexture2D(&target, nullptr, &offscreenTarget)) ||
+                FAILED(device->CreateRenderTargetView(offscreenTarget.Get(), nullptr,
+                    &renderTarget)))
+                return Fail("D3D11 offscreen target creation failed.", reason);
+        }
+        else
+        {
+            if (!swapChain) return true;
+            if (FAILED(swapChain->ResizeBuffers(0, static_cast<UINT>(viewportWidth),
+                    static_cast<UINT>(viewportHeight), DXGI_FORMAT_UNKNOWN, 0)))
+                return Fail("D3D11 swap-chain resize failed.", reason);
+            ComPtr<ID3D11Texture2D> backBuffer;
+            if (FAILED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) ||
+                FAILED(device->CreateRenderTargetView(backBuffer.Get(), nullptr,
+                    &renderTarget)))
+                return Fail("D3D11 back-buffer view creation failed.", reason);
+        }
         D3D11_TEXTURE2D_DESC depth{};
         depth.Width = static_cast<UINT>(viewportWidth);
         depth.Height = static_cast<UINT>(viewportHeight);
@@ -446,26 +654,37 @@ public:
     {
         geometry.clear(); gpuBytes = 0;
         if (context) context->ClearState();
+        for (GpuTimer& timer : gpuTimers) timer = {};
+        gpuTimingAvailable = false; gpuTimerIndex = 0; lastGpu = {};
         shadowResourceView.Reset(); shadowDepthView.Reset(); shadowTexture.Reset();
         shadowSampler.Reset(); shadowRasterizer.Reset();
         wireNoCull.Reset(); solidNoCull.Reset(); solidCull.Reset();
+        solidCullMirrored.Reset();
         labelView.Reset(); labelTexture.Reset(); labelSampler.Reset();
         alphaBlend.Reset(); depthOffState.Reset(); depthReadState.Reset(); depthState.Reset();
-        screenVertices.Reset(); overlayVertices.Reset(); objectConstants.Reset(); frameConstants.Reset();
+        screenVertices.Reset(); overlayVertices.Reset(); instanceBuffer.Reset();
+        chunkInstanceBuffer.Reset(); instanceCapacity=0; instanceBufferGrowths=0;
+        solidPassConstants.Reset(); wirePassConstants.Reset(); frameConstants.Reset();
         screenInputLayout.Reset(); overlayInputLayout.Reset(); inputLayout.Reset();
+        shadowInputLayout.Reset();
         screenPixelShader.Reset();screenVertexShader.Reset();
         overlayPixelShader.Reset(); overlayVertexShader.Reset();
         flatPixelShader.Reset(); shadowVertexShader.Reset();
         pixelShader.Reset(); vertexShader.Reset();
+        offscreenTarget.Reset(); readbackTexture.Reset();
         depthView.Reset(); depthTexture.Reset(); renderTarget.Reset();
         swapChain.Reset(); context.Reset(); device.Reset();
         hwnd = nullptr; viewportWidth = viewportHeight = 0;
-        diagnostics = {};
+        offscreen = false; usingWarp = false; haveLastFrame = false;
+        diagnostics = {}; status.clear();
     }
 
     void SetScene(const EditorRenderScene& value)
     {
         scene = value;
+        const auto started = Clock::now();
+        records.Build(scene);
+        recordBuildMilliseconds = Milliseconds(started, Clock::now());
         if (assets) workingSet.Rebuild(scene, *assets); else workingSet.Clear();
     }
 
@@ -481,6 +700,7 @@ public:
 
     bool Upload(const std::string& assetId, const EditorStaticAssetGeometry& source)
     {
+        const auto uploadStarted = Clock::now();
         if (source.normalsGeneratedMeshes != 0)
             ++diagnostics.generatedNormalAssets;
         if (source.normalGenerationFailures != 0)
@@ -492,71 +712,229 @@ public:
         for (const auto& mesh : source.meshes)
         {
             const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
-            for (std::size_t i = 0; i < mesh.buffer.positions.size(); ++i)
+            if (!mesh.buffer.renderVertices.empty())
+            {
+                for (const auto& vertex : mesh.buffer.renderVertices)
+                    vertices.push_back({vertex.position, vertex.normal});
+            }
+            else for (std::size_t i = 0; i < mesh.buffer.positions.size(); ++i)
             {
                 const EditorGeometryNormal normal = i < mesh.buffer.normals.size()
                     ? mesh.buffer.normals[i] : EditorGeometryNormal{0.0f, 1.0f, 0.0f};
                 vertices.push_back({mesh.buffer.positions[i], normal});
             }
-            for (const auto& triangle : mesh.buffer.triangles)
+            const auto& triangles = mesh.buffer.renderTriangles.empty()
+                ? mesh.buffer.triangles : mesh.buffer.renderTriangles;
+            for (const auto& triangle : triangles)
             {
                 indices.push_back(base + triangle.a);
                 indices.push_back(base + triangle.b);
                 indices.push_back(base + triangle.c);
             }
         }
-        const std::size_t bytes = vertices.size() * sizeof(vertices[0]) +
-            indices.size() * sizeof(indices[0]);
+        const std::size_t bytes = vertices.size() * sizeof(MeshVertex) +
+            indices.size() * sizeof(std::uint32_t);
         if (vertices.empty() || indices.empty() || bytes > MaximumAssetBytes ||
             bytes > MaximumGpuBytes - gpuBytes) return false;
         Geometry resource; resource.bytes = bytes;
         resource.indexCount = static_cast<UINT>(indices.size());
         D3D11_BUFFER_DESC descriptor{};
         descriptor.Usage = D3D11_USAGE_IMMUTABLE;
-        descriptor.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(vertices[0]));
+        descriptor.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(MeshVertex));
         descriptor.BindFlags = D3D11_BIND_VERTEX_BUFFER;
         D3D11_SUBRESOURCE_DATA data{vertices.data(), 0, 0};
         if (FAILED(device->CreateBuffer(&descriptor, &data, &resource.vertices)))
             return false;
-        descriptor.ByteWidth = static_cast<UINT>(indices.size() * sizeof(indices[0]));
+        descriptor.ByteWidth = static_cast<UINT>(indices.size() * sizeof(std::uint32_t));
         descriptor.BindFlags = D3D11_BIND_INDEX_BUFFER;
         data.pSysMem = indices.data();
         if (FAILED(device->CreateBuffer(&descriptor, &data, &resource.indices)))
             return false;
         gpuBytes += bytes;
         geometry.emplace(assetId, std::move(resource));
+        GetEditorStartupTimeline().RecordOnce(EditorStartupPhase::GpuBufferUpload,
+            Milliseconds(uploadStarted, Clock::now()));
         return true;
     }
 
-    bool IsVisible(const EditorRenderInstance& instance,
-        const EditorViewportState& state, float& distance) const
+    // Selected-object normal diagnostics, computed once per asset on demand
+    // from the CPU geometry (the same vertices Upload() sends) instead of for
+    // every uploaded asset; hashing every vertex made large uploads hitch.
+    void ComputeNormalStatistics(Geometry& resource, const std::string& assetId)
     {
-        const EditorWireframeWorldBounds bounds =
-            ComputeEditorWireframeWorldBounds(instance);
-        if (!bounds.valid) return false;
-        EditorWireframeCamera camera = MakeEditorWireframeCamera(state);
-        const EditorWireframeCameraBasis basis = ComputeEditorWireframeCameraBasis(camera);
-        const float dx = bounds.center.x - camera.x;
-        const float dy = bounds.center.y - camera.y;
-        const float dz = bounds.center.z - camera.z;
-        const float x = dx*basis.right.x + dy*basis.right.y + dz*basis.right.z;
-        const float y = dx*basis.up.x + dy*basis.up.y + dz*basis.up.z;
-        const float z = dx*basis.forward.x + dy*basis.forward.y + dz*basis.forward.z;
-        distance = z;
-        if (z + bounds.radius < camera.nearPlane ||
-            z - bounds.radius > camera.farPlane) return false;
-        const float tanY = std::tan(camera.verticalFovDegrees * Pi / 360.0f);
-        const float tanX = tanY * static_cast<float>(state.width) /
-            static_cast<float>((std::max)(1, state.height));
-        const float depth = (std::max)(z, camera.nearPlane);
-        return std::fabs(x) <= depth*tanX + bounds.radius &&
-            std::fabs(y) <= depth*tanY + bounds.radius;
+        resource.normalStatisticsReady = true;
+        const auto* cpu = cpuCache ? cpuCache->Find(assetId) : nullptr;
+        if (!cpu) return;
+        std::vector<std::uint32_t> keys;
+        bool first = true;
+        const auto add = [&](const EditorGeometryNormal& normal)
+        {
+            if (first) { resource.normalMinimum = resource.normalMaximum = normal; first = false; }
+            resource.normalMinimum.x=(std::min)(resource.normalMinimum.x,normal.x);
+            resource.normalMinimum.y=(std::min)(resource.normalMinimum.y,normal.y);
+            resource.normalMinimum.z=(std::min)(resource.normalMinimum.z,normal.z);
+            resource.normalMaximum.x=(std::max)(resource.normalMaximum.x,normal.x);
+            resource.normalMaximum.y=(std::max)(resource.normalMaximum.y,normal.y);
+            resource.normalMaximum.z=(std::max)(resource.normalMaximum.z,normal.z);
+            resource.normalAverage.x+=normal.x;resource.normalAverage.y+=normal.y;
+            resource.normalAverage.z+=normal.z;
+            const float lengthSquared=normal.x*normal.x+normal.y*normal.y+normal.z*normal.z;
+            if(!std::isfinite(lengthSquared)||lengthSquared<=1.0e-10f)
+                ++resource.zeroLengthNormals;
+            const auto quantize=[](float value){return static_cast<std::uint32_t>(
+                static_cast<std::uint32_t>(static_cast<int>(value*511.0f)+512)&1023u);};
+            keys.push_back(quantize(normal.x)|(quantize(normal.y)<<10)|
+                (quantize(normal.z)<<20));
+        };
+        for (const auto& mesh : cpu->meshes)
+        {
+            if (!mesh.buffer.renderVertices.empty())
+                for (const auto& vertex : mesh.buffer.renderVertices) add(vertex.normal);
+            else for (std::size_t i = 0; i < mesh.buffer.positions.size(); ++i)
+                add(i < mesh.buffer.normals.size() ? mesh.buffer.normals[i] :
+                    EditorGeometryNormal{0.0f, 1.0f, 0.0f});
+        }
+        if (keys.empty()) return;
+        resource.normalCount = keys.size();
+        const float inverse = 1.0f / static_cast<float>(keys.size());
+        resource.normalAverage.x*=inverse;resource.normalAverage.y*=inverse;
+        resource.normalAverage.z*=inverse;
+        std::sort(keys.begin(), keys.end());
+        resource.distinctNormalDirections = static_cast<std::size_t>(
+            std::unique(keys.begin(), keys.end()) - keys.begin());
+    }
+
+    // The first upload of a frame always proceeds; further ones only while
+    // the frame's upload time stays under budget.
+    bool UploadBudgetAvailable() const
+    {
+        if (!cpuCache || diagnostics.uploadsThisFrame >= MaximumUploadsPerFrame) return false;
+        return diagnostics.uploadsThisFrame == 0 ||
+            Milliseconds(uploadPhaseStarted, Clock::now()) < UploadMillisecondsBudget;
+    }
+
+    void UploadIfNeeded(const std::string& assetId)
+    {
+        if (!UploadBudgetAvailable() || geometry.find(assetId) != geometry.end()) return;
+        const auto* cpu = cpuCache->Find(assetId);
+        if (cpu && Upload(assetId, *cpu)) ++diagnostics.uploadsThisFrame;
+    }
+
+    std::size_t InstanceCapacityLimit() const
+    {
+        return testHooks.maximumInstanceCapacity != 0 ?
+            (std::min)(testHooks.maximumInstanceCapacity, MaximumInstanceCapacity) :
+            MaximumInstanceCapacity;
+    }
+
+    bool EnsureInstanceCapacity(std::size_t count)
+    {
+        const std::size_t limit = InstanceCapacityLimit();
+        if (count > limit) return false;
+        if (count <= instanceCapacity && instanceBuffer) return true;
+        std::size_t capacity = (std::max)(instanceCapacity, InitialInstanceCapacity);
+        while (capacity < count) capacity *= 2;
+        capacity = (std::min)(capacity, limit);
+        if (testHooks.failInstanceBufferCreation) return false;
+        D3D11_BUFFER_DESC descriptor{};
+        descriptor.ByteWidth = static_cast<UINT>(capacity * sizeof(InstanceGpuData));
+        descriptor.Usage = D3D11_USAGE_DYNAMIC;
+        descriptor.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+        descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        ComPtr<ID3D11Buffer> replacement;
+        if (FAILED(device->CreateBuffer(&descriptor, nullptr, &replacement)))
+            return false;
+        instanceBuffer = std::move(replacement);
+        instanceCapacity = capacity;
+        ++instanceBufferGrowths;
+        return true;
+    }
+
+    void WriteInstances(InstanceGpuData* output,
+        const EditorRenderBatchCollection& collection, const EditorRenderBatch& batch,
+        std::size_t first, std::size_t count) const
+    {
+        for (std::size_t index = 0; index < count; ++index)
+            output[index] = records.Instance(
+                collection.records[batch.firstInstance + first + index]);
+    }
+
+    // One WRITE_DISCARD map per frame: main instances at [0, main), shadow
+    // instances at [main, main + shadow).  Returns false when the caller must
+    // use the chunked fallback path instead.
+    bool UploadFrameInstances()
+    {
+        const std::size_t mainCount = mainBatches.records.size();
+        const std::size_t total = mainCount + shadowBatches.records.size();
+        shadowInstanceBase = static_cast<UINT>(mainCount);
+        if (total == 0) return true;
+        if (!EnsureInstanceCapacity(total))
+        { ++diagnostics.instanceBufferFailures; return false; }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (testHooks.failInstanceMap || FAILED(context->Map(instanceBuffer.Get(), 0,
+                D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+        { ++diagnostics.instanceBufferFailures; return false; }
+        auto* output = static_cast<InstanceGpuData*>(mapped.pData);
+        for (std::size_t index = 0; index < mainCount; ++index)
+            output[index] = records.Instance(mainBatches.records[index]);
+        for (std::size_t index = 0; index < shadowBatches.records.size(); ++index)
+            output[mainCount + index] = records.Instance(shadowBatches.records[index]);
+        context->Unmap(instanceBuffer.Get(), 0);
+        ++diagnostics.instanceMaps;
+        diagnostics.instanceBufferBytesUpdated += total * sizeof(InstanceGpuData);
+        return true;
+    }
+
+    // Draws `count` instances of `batch` starting at `first`.  The bulk path
+    // offsets StartInstanceLocation; the fallback path maps the fixed chunk
+    // buffer once per chunk (chunk size 1 reproduces per-object submission).
+    // `draws` receives the number of API draw calls issued.
+    bool DrawBatchInstances(const Geometry& resource,
+        const EditorRenderBatchCollection& collection, const EditorRenderBatch& batch,
+        std::size_t count, UINT bulkBase, bool bulk, std::size_t chunkSize,
+        std::size_t& draws)
+    {
+        draws = 0;
+        const UINT strides[] = {sizeof(MeshVertex), sizeof(InstanceGpuData)};
+        const UINT offsets[] = {0, 0};
+        if (bulk)
+        {
+            ID3D11Buffer* buffers[] = {resource.vertices.Get(), instanceBuffer.Get()};
+            context->IASetVertexBuffers(0, 2, buffers, strides, offsets);
+            context->IASetIndexBuffer(resource.indices.Get(), DXGI_FORMAT_R32_UINT, 0);
+            context->DrawIndexedInstanced(resource.indexCount, static_cast<UINT>(count),
+                0, 0, bulkBase + batch.firstInstance);
+            draws = 1;
+            return true;
+        }
+        ID3D11Buffer* buffers[] = {resource.vertices.Get(), chunkInstanceBuffer.Get()};
+        context->IASetVertexBuffers(0, 2, buffers, strides, offsets);
+        context->IASetIndexBuffer(resource.indices.Get(), DXGI_FORMAT_R32_UINT, 0);
+        for (std::size_t first = 0; first < count; first += chunkSize)
+        {
+            const std::size_t chunk = (std::min)(chunkSize, count - first);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(context->Map(chunkInstanceBuffer.Get(), 0,
+                    D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+                return false;
+            WriteInstances(static_cast<InstanceGpuData*>(mapped.pData), collection,
+                batch, first, chunk);
+            context->Unmap(chunkInstanceBuffer.Get(), 0);
+            ++diagnostics.instanceMaps;
+            ++diagnostics.instanceFallbackChunks;
+            diagnostics.instanceBufferBytesUpdated += chunk * sizeof(InstanceGpuData);
+            context->DrawIndexedInstanced(resource.indexCount, static_cast<UINT>(chunk),
+                0, 0, 0);
+            ++draws;
+        }
+        return true;
     }
 
     void DrawOverlayLines(const EditorRenderOverlayBatch& overlay,
         bool depthTest)
     {
-        std::vector<OverlayVertex> vertices;
+        std::vector<OverlayVertex>& vertices = overlayScratch;
+        vertices.clear();
         vertices.reserve((std::min)(overlay.lines.size()*2,
             MaximumOverlayVertices));
         for(const auto& line:overlay.lines)
@@ -661,19 +1039,77 @@ public:
         DeleteDC(dc);
     }
 
+    // Reads the oldest timer set.  Windowed frames never block; offscreen
+    // frames wait so CPU submission cannot run unboundedly ahead of the GPU.
+    void CollectGpuTimer(GpuTimer& timer)
+    {
+        if (!timer.pending) return;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint{};
+        HRESULT result = S_FALSE;
+        for (;;)
+        {
+            result = context->GetData(timer.disjoint.Get(), &disjoint,
+                sizeof(disjoint), offscreen ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (result != S_FALSE || !offscreen) break;
+            Sleep(0);
+        }
+        if (result != S_OK) return;
+        timer.pending = false;
+        UINT64 stamps[4]{};
+        ID3D11Query* queries[] = {timer.begin.Get(), timer.shadow.Get(),
+            timer.main.Get(), timer.end.Get()};
+        for (int index = 0; index < 4; ++index)
+            if (context->GetData(queries[index], &stamps[index], sizeof(UINT64),
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+                return;
+        if (disjoint.Disjoint || disjoint.Frequency == 0) return;
+        const double scale = 1000.0 / static_cast<double>(disjoint.Frequency);
+        lastGpu.valid = true;
+        lastGpu.shadow = static_cast<double>(stamps[1] - stamps[0]) * scale;
+        lastGpu.main = static_cast<double>(stamps[2] - stamps[1]) * scale;
+        lastGpu.overlay = static_cast<double>(stamps[3] - stamps[2]) * scale;
+        lastGpu.total = static_cast<double>(stamps[3] - stamps[0]) * scale;
+    }
+
     bool Render(const EditorViewportState& state,
         const EditorD3D11RenderOptions& options,
         const EditorRenderOverlayBatch& overlay)
     {
-        const auto start = std::chrono::steady_clock::now();
-        const bool wasWarp = diagnostics.usingWarp;
-        const std::string deviceStatus = diagnostics.status;
-        diagnostics = {}; diagnostics.initialized = device != nullptr;
-        diagnostics.usingWarp = wasWarp; diagnostics.status = deviceStatus;
+        const auto start = Clock::now();
+        diagnostics = {};
+        diagnostics.initialized = device != nullptr;
+        diagnostics.usingWarp = usingWarp; diagnostics.offscreen = offscreen;
+        diagnostics.status = status;
+        diagnostics.submissionMode = options.submissionMode;
         diagnostics.workingSetAssets = workingSet.Statistics().uniqueAssets;
+        diagnostics.normalInputLayout="stride=24 POSITION@0 NORMAL@12; instance stride=160 @slot1";
         diagnostics.residentAssets = geometry.size(); diagnostics.gpuBytes = gpuBytes;
+        const auto& recordStatistics = records.Statistics();
+        diagnostics.totalSceneInstances = recordStatistics.sceneInstances;
+        diagnostics.meshRecords = recordStatistics.meshRecords;
+        diagnostics.recordAssets = recordStatistics.uniqueAssets;
+        diagnostics.excludedHidden = recordStatistics.hidden;
+        diagnostics.excludedWithoutAsset = recordStatistics.withoutAsset;
+        diagnostics.excludedSkeletal = recordStatistics.skeletalDeferred;
+        diagnostics.excludedUnsupported = recordStatistics.nonStaticOrUnsupported;
+        diagnostics.excludedInvalid = recordStatistics.invalidBounds +
+            recordStatistics.invalidTransform;
+        diagnostics.mirroredInstances = recordStatistics.mirrored;
+        diagnostics.recordBuildMilliseconds = recordBuildMilliseconds;
+        diagnostics.instanceCapacity = instanceCapacity;
         if (!device || !renderTarget || state.width <= 0 || state.height <= 0)
             return false;
+
+        GpuTimer* timer = nullptr;
+        if (gpuTimingAvailable)
+        {
+            timer = &gpuTimers[gpuTimerIndex];
+            gpuTimerIndex = (gpuTimerIndex + 1) % gpuTimers.size();
+            CollectGpuTimer(*timer);
+            context->Begin(timer->disjoint.Get());
+            context->End(timer->begin.Get());
+        }
+
         const float clear[] = {0.055f, 0.065f, 0.075f, 1.0f};
         context->OMSetRenderTargets(1, renderTarget.GetAddressOf(), depthView.Get());
         context->ClearRenderTargetView(renderTarget.Get(), clear);
@@ -683,107 +1119,130 @@ public:
         context->RSSetViewports(1, &viewport);
         context->OMSetDepthStencilState(depthState.Get(), 0);
         ID3D11Buffer* frameBuffers[] = {frameConstants.Get()};
-        ID3D11Buffer* objectBuffers[] = {objectConstants.Get()};
         context->VSSetConstantBuffers(0, 1, frameBuffers);
-        context->VSSetConstantBuffers(1, 1, objectBuffers);
-        context->PSSetConstantBuffers(1, 1, objectBuffers);
+        context->PSSetConstantBuffers(0, 1, frameBuffers);
         FrameConstants frameData;
         const auto matrix=BuildEditorViewProjectionMatrix(
             MakeEditorRenderFrameContext(state));
         std::memcpy(&frameData.viewProjection,matrix.data(),sizeof(matrix));
-        EditorRenderPoint3D boundsMinimum{}, boundsMaximum{};
-        bool haveShadowBounds = false;
-        for (const auto& instance : scene.Instances())
+
+        const EditorSolidShadingMode effectiveMode=options.shadedMeshes?
+            options.shadingMode:EditorSolidShadingMode::Unlit;
+        const bool wantShadows = options.shadows && options.filledMeshes &&
+            effectiveMode==EditorSolidShadingMode::SmoothSolidShadows;
+
+        // Main pass: frustum and projected-size culling over cached records.
+        EditorRenderBatchOptions mainOptions;
+        mainOptions.pass=EditorRenderBatchPass::Main;
+        mainOptions.backfaceCulling=options.backfaceCulling;
+        mainOptions.isolateSelected=options.isolateSelected;
+        mainOptions.smallObjectCulling=options.smallObjectCulling;
+        mainOptions.smallObjectPixels=options.smallObjectPixels;
+        mainOptions.maximumInstances=MaximumMainInstances;
+        BuildEditorRenderBatches(records, state, mainOptions, mainBatches);
+        const auto& mainStatistics = mainBatches.statistics;
+        diagnostics.mainCullMilliseconds = mainStatistics.cullMilliseconds;
+        diagnostics.mainBatchMilliseconds = mainStatistics.batchMilliseconds;
+        diagnostics.culledFrustum = mainStatistics.culledFrustum;
+        diagnostics.smallObjectsCulled = mainStatistics.culledSmall;
+        diagnostics.culledIsolated = mainStatistics.culledIsolated;
+        diagnostics.culledInstances = mainStatistics.culledFrustum +
+            mainStatistics.culledSmall;
+        diagnostics.mainTruncated = mainStatistics.truncatedByBudget;
+        diagnostics.mainBatches = mainStatistics.batches;
+        diagnostics.largestMainBatch = mainStatistics.largestBatch;
+
+        // The shadow volume always uses the same key direction as lighting.
+        const auto& lighting=options.studioLighting;
+        const EditorWireframeVector3 lightDirection = ComputeEditorKeyLightDirection(
+            state, lighting.keyDirection, options.keyLightFollowsCamera);
+        frameData.lightDirectionKey = {lightDirection.x, lightDirection.y,
+            lightDirection.z, lighting.keyIntensity};
+        XMStoreFloat4x4(&frameData.lightViewProjection, XMMatrixIdentity());
+        shadowBatches.Clear();
+        if (wantShadows)
         {
-            if (!instance.visible) continue;
-            const EditorWireframeWorldBounds bounds =
-                ComputeEditorWireframeWorldBounds(instance);
-            if (!bounds.valid || !std::isfinite(bounds.radius) ||
-                bounds.radius <= 0.0f || bounds.radius > 4096.0f) continue;
-            const EditorRenderPoint3D minimum{bounds.center.x - bounds.radius,
-                bounds.center.y - bounds.radius, bounds.center.z - bounds.radius};
-            const EditorRenderPoint3D maximum{bounds.center.x + bounds.radius,
-                bounds.center.y + bounds.radius, bounds.center.z + bounds.radius};
-            if (!haveShadowBounds)
+            const auto selectionStarted = Clock::now();
+            const EditorShadowVolume volume = ComputeEditorShadowVolume(state,
+                lightDirection, ShadowFocusDistance, ShadowCasterDistance,
+                ShadowMapSize);
+            EditorRenderBatchOptions shadowOptions;
+            shadowOptions.pass=EditorRenderBatchPass::Shadow;
+            shadowOptions.isolateSelected=options.isolateSelected;
+            shadowOptions.shadowCasterDistance=options.shadowCasterDistance;
+            shadowOptions.shadowSmallObjectWorldSize=options.shadowSmallObjectWorldSize;
+            shadowOptions.maximumInstances=(std::clamp)(
+                options.maximumShadowCasterInstances, std::size_t{1},
+                MaximumShadowCasterInstances);
+            shadowOptions.shadowVolume=&volume;
+            if (volume.valid)
             {
-                boundsMinimum = minimum; boundsMaximum = maximum;
-                haveShadowBounds = true;
+                BuildEditorRenderBatches(records, state, shadowOptions, shadowBatches);
+                std::memcpy(&frameData.lightViewProjection, volume.viewProjection.data(),
+                    sizeof(volume.viewProjection));
+                diagnostics.shadowWorldSize = volume.halfWidth * 2.0f;
+                diagnostics.shadowTexelWorldSize = volume.texelWorldSize;
             }
-            else
-            {
-                boundsMinimum.x = (std::min)(boundsMinimum.x, minimum.x);
-                boundsMinimum.y = (std::min)(boundsMinimum.y, minimum.y);
-                boundsMinimum.z = (std::min)(boundsMinimum.z, minimum.z);
-                boundsMaximum.x = (std::max)(boundsMaximum.x, maximum.x);
-                boundsMaximum.y = (std::max)(boundsMaximum.y, maximum.y);
-                boundsMaximum.z = (std::max)(boundsMaximum.z, maximum.z);
-            }
+            const auto& shadowStatistics = shadowBatches.statistics;
+            diagnostics.shadowSelectionMilliseconds =
+                Milliseconds(selectionStarted, Clock::now()) -
+                shadowStatistics.batchMilliseconds;
+            diagnostics.shadowBatchMilliseconds = shadowStatistics.batchMilliseconds;
+            diagnostics.shadowCandidates = shadowStatistics.acceptedInstances;
+            diagnostics.shadowCulledVolume = shadowStatistics.culledShadowVolume;
+            diagnostics.shadowCulledDistance = shadowStatistics.culledShadowDistance;
+            diagnostics.shadowCulledSmall = shadowStatistics.culledShadowSmall;
+            diagnostics.shadowTruncated = shadowStatistics.truncatedByBudget;
+            diagnostics.shadowBatches = shadowStatistics.batches;
+            diagnostics.largestShadowBatch = shadowStatistics.largestBatch;
         }
-        const XMVECTOR lightDirection = XMVector3Normalize(
-            XMVectorSet(0.35f, -1.0f, 0.25f, 0.0f));
-        XMMATRIX lightViewProjection = XMMatrixIdentity();
-        if (haveShadowBounds)
-        {
-            XMFLOAT3 lightDirectionValue;
-            XMStoreFloat3(&lightDirectionValue, lightDirection);
-            XMFLOAT3 center{
-                (boundsMinimum.x + boundsMaximum.x) * 0.5f,
-                (boundsMinimum.y + boundsMaximum.y) * 0.5f,
-                (boundsMinimum.z + boundsMaximum.z) * 0.5f};
-            const float extent = (std::min)(4096.0f, (std::max)(8.0f,
-                (std::max)({boundsMaximum.x - boundsMinimum.x,
-                    boundsMaximum.y - boundsMinimum.y,
-                    boundsMaximum.z - boundsMinimum.z}) * 0.6f));
-            const float texel = (extent * 2.0f) / static_cast<float>(ShadowMapSize);
-            center.x = std::floor(center.x / texel + 0.5f) * texel;
-            center.z = std::floor(center.z / texel + 0.5f) * texel;
-            const XMVECTOR target = XMLoadFloat3(&center);
-            const XMVECTOR eye = XMVectorSubtract(target,
-                XMVectorScale(lightDirection, extent * 2.0f));
-            const XMMATRIX lightView = XMMatrixLookAtLH(eye, target,
-                XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f));
-            lightViewProjection = lightView * XMMatrixOrthographicLH(
-                extent * 2.0f, extent * 2.0f, 0.1f, extent * 4.0f);
-            frameData.lightDirectionAmbient = {lightDirectionValue.x,
-                lightDirectionValue.y, lightDirectionValue.z, 0.32f};
-        }
-        else
-            frameData.lightDirectionAmbient = {0.321f, -0.918f, 0.229f, 0.32f};
-        XMStoreFloat4x4(&frameData.lightViewProjection, lightViewProjection);
-        frameData.lightingAndShadow = {0.82f,
-            options.shadows && haveShadowBounds ? 1.0f : 0.0f,
-            1.0f / static_cast<float>(ShadowMapSize), 0.0015f};
+        const bool useShadows = wantShadows && !shadowBatches.records.empty() &&
+            shadowDepthView;
+        diagnostics.shadowsEnabled=useShadows;
+        frameData.hemisphereAndWrap={lighting.hemisphereSky,
+            lighting.hemisphereGround,lighting.wrappedDiffuse,
+            lighting.specularStrength};
+        frameData.specularAndMode={lighting.specularPower,
+            lighting.specularEnabled?1.0f:0.0f,
+            static_cast<float>(effectiveMode),static_cast<float>(options.debugMode)};
+        frameData.cameraAndShadow={state.camera.x,state.camera.y,state.camera.z,
+            useShadows?1.0f:0.0f};
+        frameData.shadowParameters={1.0f/static_cast<float>(ShadowMapSize),
+            0.0005f,lighting.cameraFill,0.0f};
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context->Map(frameConstants.Get(), 0,
                 D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
         *static_cast<FrameConstants*>(mapped.pData) = frameData;
         context->Unmap(frameConstants.Get(), 0);
 
-        struct Item { const EditorRenderInstance* instance; float distance; };
-        std::vector<Item> visible;
-        for (const auto& instance : scene.Instances())
+        // Geometry upload budget: visible batches (selected, then nearest),
+        // then shadow casters, then the rest of the active working set.  The
+        // CPU cache is only queried; nothing is decoded here.
+        uploadPhaseStarted = Clock::now();
+        for (const EditorRenderBatch& batch : mainBatches.batches)
+            UploadIfNeeded(records.AssetId(batch.key.assetSlot));
+        if (useShadows)
+            for (const EditorRenderBatch& batch : shadowBatches.batches)
+                UploadIfNeeded(records.AssetId(batch.key.assetSlot));
+        for (const auto& entry : workingSet.Entries())
         {
-            if (!instance.visible || (options.isolateSelected && !instance.selected))
-                continue;
-            float distance = 0.0f;
-            if (!instance.selected && !IsVisible(instance, state, distance))
-            { ++diagnostics.culledInstances; continue; }
-            visible.push_back({&instance, distance});
+            if (!UploadBudgetAvailable()) break;
+            if (entry.staticGeometry) UploadIfNeeded(entry.assetId);
         }
-        std::stable_sort(visible.begin(), visible.end(), [](const Item& a, const Item& b)
-        { if (a.instance->selected != b.instance->selected) return a.instance->selected;
-          return a.distance < b.distance; });
+        diagnostics.geometryUploadMilliseconds = Milliseconds(uploadPhaseStarted, Clock::now());
 
-        for (const Item& item : visible)
-        {
-            if (diagnostics.uploadsThisFrame >= MaximumUploadsPerFrame) break;
-            if (geometry.find(item.instance->assetId) != geometry.end()) continue;
-            const auto* cpu = cpuCache ? cpuCache->Find(item.instance->assetId) : nullptr;
-            if (cpu && Upload(item.instance->assetId, *cpu))
-                ++diagnostics.uploadsThisFrame;
-        }
+        const bool perObject =
+            options.submissionMode == EditorD3D11SubmissionMode::PerObjectDiagnostic;
+        const auto instanceStarted = Clock::now();
+        if (!useShadows) shadowBatches.Clear();
+        const bool bulk = !perObject && UploadFrameInstances();
+        diagnostics.usingFallbackInstancing = !perObject && !bulk;
+        const std::size_t chunkSize = perObject ? 1 : FallbackChunkInstances;
+        diagnostics.instanceUploadMilliseconds = Milliseconds(instanceStarted, Clock::now());
+        diagnostics.instanceCapacity = instanceCapacity;
+        diagnostics.instanceBufferGrowths = instanceBufferGrowths;
 
-        if (options.shadows && haveShadowBounds && shadowDepthView)
+        if (useShadows)
         {
             ID3D11ShaderResourceView* nullShadow = nullptr;
             context->PSSetShaderResources(1, 1, &nullShadow);
@@ -796,35 +1255,48 @@ public:
             context->RSSetViewports(1, &shadowViewport);
             context->RSSetState(shadowRasterizer.Get());
             context->OMSetDepthStencilState(depthState.Get(), 0);
-            context->IASetInputLayout(inputLayout.Get());
+            context->IASetInputLayout(shadowInputLayout.Get());
             context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context->VSSetShader(shadowVertexShader.Get(), nullptr, 0);
             context->PSSetShader(nullptr, nullptr, 0);
-            for (const Item& item : visible)
+            diagnostics.shadowReceivers=mainBatches.records.size();
+            const auto shadowSubmitStarted=Clock::now();
+            std::size_t shadowBatchesDrawn=0;
+            for (const EditorRenderBatch& batch : shadowBatches.batches)
             {
-                const auto found = geometry.find(item.instance->assetId);
+                if(shadowBatchesDrawn>=MaximumShadowBatches)
+                {
+                    ++diagnostics.shadowBatchesSkipped;
+                    diagnostics.shadowInstancesSkipped+=batch.instanceCount;
+                    continue;
+                }
+                const auto found = geometry.find(records.AssetId(batch.key.assetSlot));
                 if (found == geometry.end()) continue;
                 const Geometry& resource = found->second;
-                const UINT stride = sizeof(MeshVertex), offset = 0;
-                ID3D11Buffer* vertex = resource.vertices.Get();
-                context->IASetVertexBuffers(0, 1, &vertex, &stride, &offset);
-                context->IASetIndexBuffer(resource.indices.Get(),
-                    DXGI_FORMAT_R32_UINT, 0);
-                ObjectConstants objectData{};
-                const XMMATRIX world = WorldMatrix(item.instance->transform);
-                XMStoreFloat4x4(&objectData.world, world);
-                XMStoreFloat4x4(&objectData.normalMatrix,
-                    XMMatrixTranspose(XMMatrixInverse(nullptr, world)));
-                if (FAILED(context->Map(objectConstants.Get(), 0,
-                        D3D11_MAP_WRITE_DISCARD, 0, &mapped))) continue;
-                *static_cast<ObjectConstants*>(mapped.pData) = objectData;
-                context->Unmap(objectConstants.Get(), 0);
-                context->DrawIndexed(resource.indexCount, 0, 0);
-                ++diagnostics.shadowDrawCalls;
-                ++diagnostics.shadowCasters;
+                // Batches are priority ordered and instances inside a batch
+                // are nearest-first, so the triangle budget trims far casters.
+                const std::size_t triangles=(std::max)(std::size_t{1},
+                    static_cast<std::size_t>(resource.indexCount/3));
+                const std::size_t remaining=MaximumShadowTriangles-
+                    diagnostics.shadowTrianglesSubmitted;
+                const std::size_t count=(std::min)(
+                    static_cast<std::size_t>(batch.instanceCount),remaining/triangles);
+                diagnostics.shadowInstancesSkipped+=batch.instanceCount-count;
+                if(count==0){++diagnostics.shadowBatchesSkipped;continue;}
+                std::size_t draws=0;
+                const bool drawn=DrawBatchInstances(resource,shadowBatches,batch,count,
+                    shadowInstanceBase,bulk,chunkSize,draws);
+                diagnostics.shadowDrawCalls+=draws;
+                if(!drawn) { ++diagnostics.instanceBufferFailures; continue; }
+                ++shadowBatchesDrawn;
+                diagnostics.shadowCasters+=count;
+                diagnostics.shadowTrianglesSubmitted+=triangles*count;
             }
+            diagnostics.shadowSubmissionMilliseconds=
+                Milliseconds(shadowSubmitStarted, Clock::now());
             diagnostics.shadowMapSize = ShadowMapSize;
         }
+        if (timer) context->End(timer->shadow.Get());
 
         context->OMSetRenderTargets(1, renderTarget.GetAddressOf(), depthView.Get());
         context->RSSetViewports(1, &viewport);
@@ -832,8 +1304,7 @@ public:
         context->IASetInputLayout(inputLayout.Get());
         context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         context->VSSetShader(vertexShader.Get(), nullptr, 0);
-        context->PSSetShader(options.shadedMeshes ? pixelShader.Get() :
-            flatPixelShader.Get(), nullptr, 0);
+        context->PSSetShader(pixelShader.Get(), nullptr, 0);
         ID3D11ShaderResourceView* shadowView = shadowResourceView.Get();
         ID3D11SamplerState* shadowState = shadowSampler.Get();
         context->PSSetShaderResources(1, 1, &shadowView);
@@ -841,84 +1312,199 @@ public:
 
         auto drawPass = [&](bool wireframe)
         {
-            context->RSSetState(wireframe ? wireNoCull.Get() :
-                (options.backfaceCulling ? solidCull.Get() : solidNoCull.Get()));
-            for (const Item& item : visible)
+            ID3D11Buffer* pass[] = {wireframe ? wirePassConstants.Get() :
+                solidPassConstants.Get()};
+            context->VSSetConstantBuffers(1, 1, pass);
+            ID3D11RasterizerState* boundState = nullptr;
+            const auto submitStarted=Clock::now();
+            std::size_t batchesDrawn = 0;
+            for (const EditorRenderBatch& batch : mainBatches.batches)
             {
-                if (diagnostics.drawCalls >= MaximumDrawCalls) break;
-                const auto* asset = assets ? assets->Find(item.instance->assetId) : nullptr;
-                const auto* cpu = cpuCache ? cpuCache->Find(item.instance->assetId) : nullptr;
-                if (!asset || !cpu) { if (!wireframe) ++diagnostics.fallbackBounds; continue; }
-                auto found = geometry.find(item.instance->assetId);
+                if (batchesDrawn >= MaximumDrawCalls) break;
+                const std::string& assetId = records.AssetId(batch.key.assetSlot);
+                const auto found = geometry.find(assetId);
                 if (found == geometry.end())
                 {
-                    ++diagnostics.cacheMisses;
-                    if (wireframe || diagnostics.uploadsThisFrame >= MaximumUploadsPerFrame ||
-                        !Upload(item.instance->assetId, *cpu))
-                    { if (!wireframe) ++diagnostics.fallbackBounds; continue; }
-                    ++diagnostics.uploadsThisFrame;
-                    found = geometry.find(item.instance->assetId);
+                    if (!wireframe)
+                    {
+                        ++diagnostics.cacheMisses;
+                        diagnostics.fallbackBounds += batch.instanceCount;
+                        diagnostics.pendingGeometryInstances += batch.instanceCount;
+                    }
+                    continue;
                 }
-                else ++diagnostics.cacheHits;
-                const Geometry& resource = found->second;
-                const UINT stride = sizeof(MeshVertex), offset = 0;
-                ID3D11Buffer* vertex = resource.vertices.Get();
-                context->IASetVertexBuffers(0, 1, &vertex, &stride, &offset);
-                context->IASetIndexBuffer(resource.indices.Get(),
-                    DXGI_FORMAT_R32_UINT, 0);
-                ObjectConstants objectData{};
-                const XMMATRIX world = WorldMatrix(item.instance->transform);
-                XMStoreFloat4x4(&objectData.world, world);
-                XMStoreFloat4x4(&objectData.normalMatrix,
-                    XMMatrixTranspose(XMMatrixInverse(nullptr, world)));
-                objectData.color = item.instance->selected
-                    ? XMFLOAT4(1.0f, 0.42f, 0.08f, 1.0f)
-                    : (wireframe ? XMFLOAT4(0.18f,0.75f,0.82f,1.0f)
-                        : XMFLOAT4(0.38f,0.48f,0.52f,1.0f));
-                if (FAILED(context->Map(objectConstants.Get(), 0,
-                        D3D11_MAP_WRITE_DISCARD, 0, &mapped))) continue;
-                *static_cast<ObjectConstants*>(mapped.pData) = objectData;
-                context->Unmap(objectConstants.Get(), 0);
-                context->DrawIndexed(resource.indexCount, 0, 0);
-                ++diagnostics.drawCalls;
+                if (!wireframe) ++diagnostics.cacheHits;
+                Geometry& resource = found->second;
+                if(!wireframe&&batch.containsSelected)
+                {
+                    if(!resource.normalStatisticsReady)
+                        ComputeNormalStatistics(resource, assetId);
+                    diagnostics.selectedNormalCount=resource.normalCount;
+                    diagnostics.selectedDistinctNormalDirections=
+                        resource.distinctNormalDirections;
+                    diagnostics.selectedZeroLengthNormals=resource.zeroLengthNormals;
+                    diagnostics.selectedNormalMinimum=resource.normalMinimum;
+                    diagnostics.selectedNormalMaximum=resource.normalMaximum;
+                    diagnostics.selectedNormalAverage=resource.normalAverage;
+                }
+                ID3D11RasterizerState* wanted = wireframe ? wireNoCull.Get() :
+                    batch.key.cullMode == EditorRenderCullMode::None ? solidNoCull.Get() :
+                    batch.key.cullMode == EditorRenderCullMode::BackMirrored ?
+                        solidCullMirrored.Get() : solidCull.Get();
+                if (wanted != boundState)
+                { context->RSSetState(wanted); boundState = wanted; }
+                std::size_t draws = 0;
+                const bool drawn = DrawBatchInstances(resource, mainBatches, batch,
+                    batch.instanceCount, 0, bulk, chunkSize, draws);
+                diagnostics.drawCalls += draws;
+                if (!wireframe) diagnostics.mainInstancedDrawCalls += draws;
+                if (!drawn)
+                {
+                    ++diagnostics.instanceBufferFailures;
+                    if (!wireframe) diagnostics.fallbackBounds += batch.instanceCount;
+                    continue;
+                }
+                ++batchesDrawn;
                 if (!wireframe)
                 {
-                    ++diagnostics.instancesDrawn;
-                    if (options.shadedMeshes) ++diagnostics.shadedInstances;
-                    diagnostics.trianglesSubmitted += resource.indexCount / 3;
+                    diagnostics.instancesDrawn += batch.instanceCount;
+                    if (effectiveMode!=EditorSolidShadingMode::Unlit)
+                        diagnostics.shadedInstances += batch.instanceCount;
+                    diagnostics.trianglesSubmitted += static_cast<std::size_t>(
+                        resource.indexCount / 3) * batch.instanceCount;
                 }
             }
+            const double elapsed = Milliseconds(submitStarted, Clock::now());
+            if (wireframe) diagnostics.wireframeSubmissionMilliseconds = elapsed;
+            else diagnostics.mainSubmissionMilliseconds = elapsed;
         };
         if (options.filledMeshes) drawPass(false);
         if (options.wireframeOverlay) drawPass(true);
+        if (timer) context->End(timer->main.Get());
+        const auto overlayStarted = Clock::now();
         DrawOverlayLines(overlay,true);
         DrawOverlayLines(overlay,false);
+        const auto labelsStarted = Clock::now();
         DrawLabels(overlay);
+        const auto labelsFinished = Clock::now();
+        diagnostics.overlayLineMilliseconds = Milliseconds(overlayStarted, labelsStarted);
+        diagnostics.labelMilliseconds = Milliseconds(labelsStarted, labelsFinished);
         ID3D11ShaderResourceView* nullShadow = nullptr;
         context->PSSetShaderResources(1, 1, &nullShadow);
         diagnostics.labelsDrawn=overlay.labels.size();
-        const HRESULT present = swapChain->Present(1, 0);
+        if (timer)
+        {
+            context->End(timer->end.Get());
+            context->End(timer->disjoint.Get());
+            timer->pending = true;
+        }
+        diagnostics.gpuTimingValid = lastGpu.valid;
+        diagnostics.gpuShadowMilliseconds = lastGpu.shadow;
+        diagnostics.gpuMainMilliseconds = lastGpu.main;
+        diagnostics.gpuOverlayMilliseconds = lastGpu.overlay;
+        diagnostics.gpuFrameMilliseconds = lastGpu.total;
+
+        const auto presentStarted = Clock::now();
+        HRESULT present = S_OK;
+        if (offscreen) context->Flush();
+        else present = swapChain->Present(1, 0);
+        diagnostics.presentMilliseconds=Milliseconds(presentStarted, Clock::now());
         diagnostics.presentSucceeded = SUCCEEDED(present);
+        diagnostics.presentOccluded = present == DXGI_STATUS_OCCLUDED;
+        if (SUCCEEDED(present) && !offscreen)
+            GetEditorStartupTimeline().RecordOnce(
+                EditorStartupPhase::FirstSuccessfulPresent,
+                Milliseconds(presentStarted, Clock::now()));
         diagnostics.residentAssets = geometry.size(); diagnostics.gpuBytes = gpuBytes;
-        diagnostics.cpuFrameMilliseconds = std::chrono::duration<double,std::milli>(
-            std::chrono::steady_clock::now()-start).count();
+
+        FrameSignature signature;
+        signature.recordGeneration = records.Generation();
+        signature.deviceGeneration = deviceGeneration;
+        signature.width = state.width; signature.height = state.height;
+        signature.filledMeshes = options.filledMeshes;
+        signature.shadedMeshes = options.shadedMeshes;
+        signature.shadows = options.shadows;
+        signature.wireframeOverlay = options.wireframeOverlay;
+        signature.backfaceCulling = options.backfaceCulling;
+        signature.isolateSelected = options.isolateSelected;
+        signature.smallObjectCulling = options.smallObjectCulling;
+        signature.keyLightFollowsCamera = options.keyLightFollowsCamera;
+        signature.shadingMode = static_cast<int>(options.shadingMode);
+        signature.debugMode = static_cast<int>(options.debugMode);
+        signature.submissionMode = static_cast<int>(options.submissionMode);
+        signature.smallObjectPixels = options.smallObjectPixels;
+        signature.shadowCasterDistance = options.shadowCasterDistance;
+        signature.shadowSmallObjectWorldSize = options.shadowSmallObjectWorldSize;
+        signature.maximumShadowCasterInstances = options.maximumShadowCasterInstances;
+        const bool cameraChanged = !haveLastFrame ||
+            state.camera.x != lastCamera.x || state.camera.y != lastCamera.y ||
+            state.camera.z != lastCamera.z || state.camera.yaw != lastCamera.yaw ||
+            state.camera.pitch != lastCamera.pitch;
+        diagnostics.recordsRebuilt = !haveLastFrame ||
+            lastSignature.recordGeneration != signature.recordGeneration;
+        diagnostics.cameraOnlyFrame = haveLastFrame && cameraChanged &&
+            signature == lastSignature && diagnostics.uploadsThisFrame == 0;
+        lastCamera = state.camera; lastSignature = signature; haveLastFrame = true;
+        diagnostics.cpuFrameMilliseconds = Milliseconds(start, Clock::now());
         if (FAILED(present)) diagnostics.status = "D3D11 present/device failure";
         return SUCCEEDED(present);
     }
 
+    bool ReadPixels(std::vector<std::uint32_t>& pixels, int& width, int& height)
+    {
+        if (!offscreen || !offscreenTarget) return false;
+        if (!readbackTexture)
+        {
+            D3D11_TEXTURE2D_DESC descriptor{};
+            offscreenTarget->GetDesc(&descriptor);
+            descriptor.BindFlags = 0; descriptor.MiscFlags = 0;
+            descriptor.Usage = D3D11_USAGE_STAGING;
+            descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(device->CreateTexture2D(&descriptor, nullptr, &readbackTexture)))
+                return false;
+        }
+        context->CopyResource(readbackTexture.Get(), offscreenTarget.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(readbackTexture.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return false;
+        width = viewportWidth; height = viewportHeight;
+        pixels.resize(static_cast<std::size_t>(width) * height);
+        for (int y = 0; y < height; ++y)
+            std::memcpy(pixels.data() + static_cast<std::size_t>(y) * width,
+                static_cast<const std::uint8_t*>(mapped.pData) +
+                    static_cast<std::size_t>(y) * mapped.RowPitch,
+                static_cast<std::size_t>(width) * 4);
+        context->Unmap(readbackTexture.Get(), 0);
+        return true;
+    }
+
     bool Fail(const std::string& message, std::string* reason)
-    { diagnostics.status = message; if (reason) *reason = message; return false; }
+    { diagnostics.status = message; status = message; if (reason) *reason = message; return false; }
+
+    struct GpuTimes { bool valid = false; double shadow = 0, main = 0, overlay = 0, total = 0; };
 
     HWND hwnd = nullptr; int viewportWidth = 0, viewportHeight = 0;
+    bool offscreen = false, usingWarp = false;
+    std::string status;
     ComPtr<ID3D11Device> device; ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDXGISwapChain> swapChain; ComPtr<ID3D11RenderTargetView> renderTarget;
+    ComPtr<ID3D11Texture2D> offscreenTarget, readbackTexture;
     ComPtr<ID3D11Texture2D> depthTexture; ComPtr<ID3D11DepthStencilView> depthView;
     ComPtr<ID3D11VertexShader> vertexShader,shadowVertexShader,
         overlayVertexShader,screenVertexShader;
     ComPtr<ID3D11PixelShader> pixelShader,flatPixelShader,
         overlayPixelShader,screenPixelShader;
-    ComPtr<ID3D11InputLayout> inputLayout,overlayInputLayout,screenInputLayout;
-    ComPtr<ID3D11Buffer> frameConstants, objectConstants,overlayVertices,screenVertices;
+    ComPtr<ID3D11InputLayout> inputLayout,shadowInputLayout,overlayInputLayout,
+        screenInputLayout;
+    ComPtr<ID3D11Buffer> frameConstants,solidPassConstants,wirePassConstants,
+        instanceBuffer,chunkInstanceBuffer,overlayVertices,screenVertices;
+    std::size_t instanceCapacity=0, instanceBufferGrowths=0;
+    UINT shadowInstanceBase=0;
+    Clock::time_point uploadPhaseStarted;
+    std::size_t deviceGeneration=0;
+    EditorViewportCamera lastCamera;
+    FrameSignature lastSignature;
+    bool haveLastFrame=false;
     ComPtr<ID3D11DepthStencilState> depthState,depthReadState,depthOffState;
     ComPtr<ID3D11BlendState> alphaBlend;
     ComPtr<ID3D11SamplerState> labelSampler;
@@ -928,24 +1514,36 @@ public:
     ComPtr<ID3D11Texture2D> shadowTexture;
     ComPtr<ID3D11DepthStencilView> shadowDepthView;
     ComPtr<ID3D11ShaderResourceView> shadowResourceView;
-    ComPtr<ID3D11RasterizerState> solidCull, solidNoCull, wireNoCull,
-        shadowRasterizer;
+    ComPtr<ID3D11RasterizerState> solidCull, solidCullMirrored, solidNoCull,
+        wireNoCull, shadowRasterizer;
+    std::array<GpuTimer, 4> gpuTimers;
+    std::size_t gpuTimerIndex = 0;
+    bool gpuTimingAvailable = false;
+    GpuTimes lastGpu;
+    EditorD3D11TestHooks testHooks;
     EditorRenderAssetRegistry* assets = nullptr;
     EditorRenderGeometryCache* cpuCache = nullptr;
     EditorRenderScene scene; EditorRenderAssetWorkingSet workingSet;
+    EditorRenderSceneRecords records;
+    double recordBuildMilliseconds = 0.0;
+    EditorRenderBatchCollection mainBatches, shadowBatches;
+    std::vector<OverlayVertex> overlayScratch;
     std::unordered_map<std::string, Geometry> geometry;
     std::size_t gpuBytes = 0; EditorD3D11Diagnostics diagnostics;
 };
 
 EditorD3D11Renderer::EditorD3D11Renderer() : impl_(std::make_unique<Impl>()) {}
 EditorD3D11Renderer::~EditorD3D11Renderer() = default;
-bool EditorD3D11Renderer::Initialize(void* h,int w,int v,std::string* r){return impl_->Initialize(h,w,v,r);}
+bool EditorD3D11Renderer::Initialize(void* h,int w,int v,std::string* r,bool warp){return impl_->Initialize(h,w,v,r,warp);}
+bool EditorD3D11Renderer::InitializeOffscreen(int w,int h,bool warp,std::string* r){return impl_->InitializeOffscreen(w,h,warp,r);}
 void EditorD3D11Renderer::Shutdown(){impl_->Shutdown();}
 bool EditorD3D11Renderer::Resize(int w,int h,std::string* r){return impl_->Resize(w,h,r);}
 void EditorD3D11Renderer::Bind(EditorRenderAssetRegistry* a,EditorRenderGeometryCache* c){impl_->Bind(a,c);}
 void EditorD3D11Renderer::SetScene(const EditorRenderScene& s){impl_->SetScene(s);}
 void EditorD3D11Renderer::ClearGeometryCache(){impl_->ClearGeometry();}
 bool EditorD3D11Renderer::Render(const EditorViewportState& s,const EditorD3D11RenderOptions& o,const EditorRenderOverlayBatch& v){return impl_->Render(s,o,v);}
+bool EditorD3D11Renderer::ReadPixels(std::vector<std::uint32_t>& p,int& w,int& h){return impl_->ReadPixels(p,w,h);}
+void EditorD3D11Renderer::SetTestHooks(const EditorD3D11TestHooks& hooks){impl_->testHooks=hooks;}
 bool EditorD3D11Renderer::IsInitialized() const{return impl_->device!=nullptr;}
 const EditorD3D11Diagnostics& EditorD3D11Renderer::Diagnostics() const{return impl_->diagnostics;}
 const EditorRenderAssetWorkingSet& EditorD3D11Renderer::WorkingSet() const{return impl_->workingSet;}

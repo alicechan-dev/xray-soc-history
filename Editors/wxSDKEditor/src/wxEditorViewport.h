@@ -8,10 +8,14 @@
 #include "editor_app/EditorToolMode.h"
 #include "editor_assets/EditorAssetDescriptor.h"
 #include "editor_render/EditorRenderScene.h"
+#include "editor_render/EditorAssetWorkQueue.h"
+#include "editor_render/EditorFrameStatistics.h"
+#include "editor_render/EditorGeometryDecodeWorker.h"
 #include "editor_render/EditorRenderOverlay.h"
 #include "editor_render/EditorSoftwareWireframeRenderer.h"
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 
+#include <chrono>
 #include <memory>
 #include <functional>
 #include <string>
@@ -28,6 +32,14 @@ enum class EditorViewportBackend
     Direct3D11
 };
 
+struct EditorViewportAssetProgress
+{
+    std::size_t sceneGeneration = 0;
+    std::size_t geometryQueued = 0;
+    std::size_t geometryDecoded = 0;
+    std::size_t gpuResident = 0;
+};
+
 class wxEditorViewport final : public wxPanel
 {
 public:
@@ -42,6 +54,9 @@ public:
     { controller_.SetMouseLookSettings(settings); }
     const EditorMouseLookSettings& MouseLookSettings() const
     { return controller_.MouseLookSettings(); }
+    void SetCameraMovementSpeed(float speed)
+    { controller_.SetMovementSpeed(speed); }
+    float CameraMovementSpeed() const { return controller_.MovementSpeed(); }
     void RebuildPreview(const EditorTreeModel& model,
         const std::string& selectedPath);
     void SetPreviewScene(EditorPreviewScene scene);
@@ -77,12 +92,57 @@ public:
     bool AreFilledMeshesVisible() const { return d3dOptions_.filledMeshes; }
     void ToggleShadedMeshes();
     bool AreShadedMeshesEnabled() const { return d3dOptions_.shadedMeshes; }
+    void SetShadingMode(EditorSolidShadingMode mode)
+    { d3dOptions_.shadingMode=mode; d3dOptions_.shadedMeshes=true; Refresh(false); }
+    EditorSolidShadingMode ShadingMode() const { return d3dOptions_.shadingMode; }
+    void SetShadingDebugMode(EditorShadingDebugMode mode)
+    { d3dOptions_.debugMode=mode; Refresh(false); }
+    EditorShadingDebugMode ShadingDebugMode() const { return d3dOptions_.debugMode; }
+    void ToggleSpecular()
+    { d3dOptions_.studioLighting.specularEnabled=
+        !d3dOptions_.studioLighting.specularEnabled; Refresh(false); }
+    bool IsSpecularEnabled() const
+    { return d3dOptions_.studioLighting.specularEnabled; }
+    void SetKeyLightFollowsCamera(bool value)
+    { d3dOptions_.keyLightFollowsCamera=value; Refresh(false); }
+    bool KeyLightFollowsCamera() const { return d3dOptions_.keyLightFollowsCamera; }
+    void ToggleSelectedVertexNormals()
+    { d3dOptions_.showSelectedVertexNormals=
+        !d3dOptions_.showSelectedVertexNormals; Refresh(false); }
+    bool AreSelectedVertexNormalsVisible() const
+    { return d3dOptions_.showSelectedVertexNormals; }
     void ToggleShadows();
     bool AreShadowsEnabled() const { return d3dOptions_.shadows; }
     void ToggleWireframeOverlay();
     bool IsWireframeOverlayVisible() const { return d3dOptions_.wireframeOverlay; }
     void ToggleIsolateSelected();
     bool IsolateSelected() const { return d3dOptions_.isolateSelected; }
+    void ToggleSmallObjectCulling()
+    { d3dOptions_.smallObjectCulling=!d3dOptions_.smallObjectCulling;Refresh(false); }
+    bool IsSmallObjectCullingEnabled() const
+    { return d3dOptions_.smallObjectCulling; }
+    float ShadowCasterDistance() const { return d3dOptions_.shadowCasterDistance; }
+    void SetShadowCasterDistance(float value)
+    { d3dOptions_.shadowCasterDistance=value;Refresh(false); }
+    float ShadowSmallObjectThreshold() const
+    { return d3dOptions_.shadowSmallObjectWorldSize; }
+    void SetShadowSmallObjectThreshold(float value)
+    { d3dOptions_.shadowSmallObjectWorldSize=value;Refresh(false); }
+    std::size_t MaximumShadowCasterInstances() const
+    { return d3dOptions_.maximumShadowCasterInstances; }
+    void SetMaximumShadowCasterInstances(std::size_t value)
+    { d3dOptions_.maximumShadowCasterInstances=value;Refresh(false); }
+    void TogglePerObjectSubmission();
+    bool IsPerObjectSubmissionEnabled() const
+    { return d3dOptions_.submissionMode==EditorD3D11SubmissionMode::PerObjectDiagnostic; }
+    // Captures frame statistics for a fixed window and reports one summary
+    // line through the performance-report handler.  The sweep variant also
+    // rotates the camera one full turn at the current pitch.
+    void StartFrameCapture(double seconds);
+    void StartCameraSweep(double seconds);
+    bool IsFrameCaptureActive() const { return frameCapture_.Active(); }
+    void SetPerformanceReportHandler(std::function<void(const std::string&)> handler)
+    { performanceReportHandler_ = std::move(handler); }
     bool FrameSelected();
     void ToggleMoveSnap();
     bool IsMoveSnapEnabled() const { return moveSnapEnabled_; }
@@ -100,6 +160,9 @@ public:
     { placementHandler_ = std::move(handler); }
     void SetCancelToolHandler(std::function<void()> handler)
     { cancelToolHandler_ = std::move(handler); }
+    void SetAssetProgressHandler(std::function<void(
+        const EditorViewportAssetProgress&)> handler)
+    { assetProgressHandler_ = std::move(handler); }
 
 private:
     void OnPaint(wxPaintEvent& event);
@@ -113,10 +176,18 @@ private:
     void OnKeyDown(wxKeyEvent& event);
     void OnKeyUp(wxKeyEvent& event);
     void OnTimer(wxTimerEvent& event);
+    void OnIdle(wxIdleEvent& event);
+    void AdvanceCamera();
     void OnEraseBackground(wxEraseEvent& event);
     void OnDestroy(wxWindowDestroyEvent& event);
     bool EnsureD3D11();
+    std::string CaptureLabel(const char* kind) const;
+    void RecordFrameSample(std::chrono::steady_clock::time_point paintStarted,
+        double previewMilliseconds, double overlayBuildMilliseconds);
+    void AppendPerformanceLabels(EditorRenderOverlayBatch& overlay) const;
     void PrepareActiveSceneGeometry();
+    void ProcessGeometryDecodeBatch();
+    void ReportAssetProgress();
 
     EditorPreviewScene previewScene_;
     EditorRenderScene renderScene_;
@@ -128,14 +199,31 @@ private:
     EditorWireframeFrame wireframeFrame_;
     EditorRenderAssetRegistry* renderAssets_ = nullptr;
     EditorRenderGeometryCache* geometryCache_ = nullptr;
+    EditorAssetWorkQueue geometryWorkQueue_;
+    std::size_t geometryWorkGeneration_ = 0;
+    EditorGeometryDecodeWorker decodeWorker_;
+    double assetWorkMilliseconds_ = 0.0;
     EditorViewportController controller_;
     wxTimer timer_;
+    std::chrono::steady_clock::time_point lastTimerTick_;
+    std::chrono::steady_clock::time_point lastPaint_;
+    double controllerUpdateMilliseconds_ = 0.0;
+    EditorFrameHistory frameHistory_;
+    EditorFrameStatisticsCapture frameCapture_;
+    bool cameraSweepActive_ = false;
+    double cameraSweepStartSeconds_ = 0.0;
+    double cameraSweepSeconds_ = 0.0;
+    float cameraSweepStartYaw_ = 0.0f;
+    float cameraSweepPitch_ = 0.0f;
+    std::function<void(const std::string&)> performanceReportHandler_;
     std::function<void(const std::string&)> selectionHandler_;
     std::function<bool(const std::string&, const EditorTransform&)>
         transformHandler_;
     std::function<bool(EditorToolMode, const EditorTransform&)>
         placementHandler_;
     std::function<void()> cancelToolHandler_;
+    std::function<void(const EditorViewportAssetProgress&)>
+        assetProgressHandler_;
     EditorMoveGizmo moveGizmo_;
     EditorToolMode toolMode_ = EditorToolMode::Select;
     EditorPreviewWorldPoint placementPreview_;
@@ -144,7 +232,7 @@ private:
     EditorTransform placementDefaults_;
     EditorPreviewKind placementPreviewKind_ = EditorPreviewKind::Marker;
     bool moveSnapEnabled_ = false;
-    bool wireframeVisible_ = true;
+    bool wireframeVisible_ = false;
     bool backfaceCulling_ = true;
     EditorViewportBackend backend_ = EditorViewportBackend::Direct3D11;
     bool d3dAttempted_ = false;

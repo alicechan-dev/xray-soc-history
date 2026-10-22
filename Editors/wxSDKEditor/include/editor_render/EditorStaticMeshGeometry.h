@@ -24,6 +24,12 @@ struct EditorStaticMeshGeometry
     std::size_t degenerateTriangles = 0;
     std::size_t zeroAreaTriangles = 0;
     bool boundsMismatch = false;
+    bool smoothingGroupsPresent = false;
+    bool smoothingGroupsAreMasks = false;
+    std::size_t sourceVertexCount = 0;
+    std::size_t renderVertexCount = 0;
+    std::size_t zeroSmoothingGroupFaces = 0;
+    std::size_t distinctSmoothingGroups = 0;
 };
 
 struct EditorStaticAssetGeometry
@@ -34,6 +40,7 @@ struct EditorStaticAssetGeometry
         EditorStaticGeometryDecodeStatus::Unsupported;
     std::vector<EditorStaticMeshGeometry> meshes;
     std::size_t totalVertices = 0;
+    std::size_t totalRenderVertices = 0;
     std::size_t totalTriangles = 0;
     std::size_t degenerateTriangles = 0;
     std::size_t zeroAreaTriangles = 0;
@@ -41,6 +48,8 @@ struct EditorStaticAssetGeometry
     std::size_t normalsAvailableMeshes = 0;
     std::size_t normalsGeneratedMeshes = 0;
     std::size_t normalGenerationFailures = 0;
+    std::size_t smoothingGroupMeshes = 0;
+    std::size_t hardEdgeSplitMeshes = 0;
     std::vector<std::string> diagnostics;
 
     std::size_t MemoryBytes() const;

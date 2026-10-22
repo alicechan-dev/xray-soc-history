@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -37,7 +38,15 @@ struct EditorObjectLibraryLoadStatistics
     std::size_t duplicateReferences = 0;
     std::uintmax_t sourceBytes = 0;
     std::uintmax_t bytesRead = 0;
+    double traversalMilliseconds = 0.0;
+    double metadataParseMilliseconds = 0.0;
     std::vector<std::string> diagnostics;
+};
+
+struct EditorObjectLibraryLoadControl
+{
+    std::function<bool()> cancelled;
+    std::function<void(std::size_t processed, std::size_t total)> progress;
 };
 
 class EditorObjectLibraryLoader
@@ -48,7 +57,8 @@ public:
 
     bool Load(const std::filesystem::path& root, EditorObjectLibrary& library,
         EditorObjectLibraryLoadStatistics& statistics,
-        std::string* reason = nullptr) const;
+        std::string* reason = nullptr,
+        const EditorObjectLibraryLoadControl* control = nullptr) const;
 
 private:
     EditorObjectLibraryLimits limits_;

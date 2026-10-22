@@ -35,7 +35,7 @@ private:
     const EditorPreviewScene* scene_ = nullptr;
     EditorViewportDrawList drawList_;
     bool labelsVisible_ = true;
-    bool objectBoundsVisible_ = true;
+    bool objectBoundsVisible_ = false;
     bool assetDiagnosticsVisible_ = false;
     int width_ = 0;
     int height_ = 0;

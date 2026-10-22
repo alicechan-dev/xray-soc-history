@@ -1,4 +1,5 @@
 #include "editor_assets/EditorObjectLibraryLoader.h"
+#include "editor_assets/EditorObjectLibraryIndexer.h"
 #include "editor_assets/EditorObjectLibraryResolver.h"
 #include "editor_scene/EditorHistoricalSceneProbe.h"
 #include "editor_scene/EditorHistoricalSceneDocument.h"
@@ -9,18 +10,21 @@
 #include "editor_render/EditorRenderScene.h"
 #include "editor_assets/EditorStaticMeshDecoder.h"
 #include "editor_render/EditorRenderGeometryCache.h"
+#include "editor_render/EditorAssetWorkQueue.h"
 #include "editor_render/EditorSoftwareWireframeRenderer.h"
 #include "editor_view/EditorTreePreviewAdapter.h"
 #include "editor_view/EditorViewportController.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <unordered_set>
+#include <thread>
 #include <vector>
 
 namespace
@@ -208,6 +212,71 @@ int RunEditorObjectLibraryTests()
     EditorObjectLibraryLoader limited(limits);
     failures += Check(!limited.Load(root, library, statistics, &reason), "file limit");
     failures += Check(library.Entries().size() == previous.Entries().size(), "atomic replacement");
+
+    EditorRenderGeometryCache startupCache;
+    EditorRenderAssetRegistry startupRegistry;
+    failures += Check(startupRegistry.Build(previous, &reason),
+        "startup registry metadata build");
+    startupCache.Bind(previous.Root(), &startupRegistry);
+    failures += Check(startupCache.Statistics().requests == 0 &&
+        startupCache.Statistics().decoded == 0,
+        "startup does not decode geometry without an active scene");
+
+    EditorAssetWorkQueue workQueue;
+    const std::size_t sceneGeneration = workQueue.Replace({
+        {"far", false, true,100.0f}, {"selected", true, true,200.0f},
+        {"hidden", false, false,1.0f}, {"near",false,true,5.0f},
+        {"far", false, true,100.0f}});
+    failures += Check(workQueue.Statistics().queued == 4 &&
+        workQueue.Statistics().discardedDuplicates == 1,
+        "active-scene queue coalesces duplicate references");
+    const auto selectedBatch = workQueue.Pop(1, sceneGeneration);
+    failures += Check(selectedBatch.size() == 1 &&
+        selectedBatch.front() == "selected",
+        "selected asset has decode priority");
+    const auto boundedBatch = workQueue.Pop(1, sceneGeneration);
+    failures += Check(boundedBatch == std::vector<std::string>{"near"} &&
+        workQueue.Statistics().completed == 2,
+        "decode queue enforces bounded nearest-visible batches");
+    const std::size_t switchedGeneration = workQueue.Replace({{"new", false, true}});
+    failures += Check(workQueue.Pop(8, sceneGeneration).empty() &&
+        workQueue.Pop(8, switchedGeneration) == std::vector<std::string>{"new"},
+        "scene switch invalidates stale decode queue");
+    workQueue.Cancel();
+    failures += Check(workQueue.Empty() && workQueue.Statistics().queued == 0,
+        "decode queue cancellation");
+
+    EditorObjectLibraryIndexer indexer;
+    failures += Check(indexer.Request(root), "incremental index request");
+    failures += Check(!indexer.Request(root), "duplicate index request coalesced");
+    EditorObjectLibrary indexed;
+    EditorObjectLibraryLoadStatistics indexedStatistics;
+    std::string indexedReason;
+    std::size_t indexedGeneration = 0;
+    for (int wait = 0; wait < 200 &&
+        !indexer.TakeCompleted(indexed, indexedStatistics, indexedReason,
+            indexedGeneration); ++wait)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto indexedSnapshot = indexer.Snapshot();
+    failures += Check(indexedSnapshot.state ==
+            EditorObjectLibraryIndexState::Ready && indexed.IsLoaded() &&
+            indexedSnapshot.filesIndexed == indexedSnapshot.totalEstimate,
+        "metadata indexing completes incrementally with bounded progress");
+    const auto missingRoot = root / "missing-root";
+    failures += Check(indexer.Request(missingRoot), "root change starts new generation");
+    EditorObjectLibrary failedLibrary;
+    for (int wait = 0; wait < 200 &&
+        !indexer.TakeCompleted(failedLibrary, indexedStatistics, indexedReason,
+            indexedGeneration); ++wait)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    failures += Check(indexer.Snapshot().state ==
+            EditorObjectLibraryIndexState::Failed && indexed.IsLoaded(),
+        "invalid replacement root leaves installed library usable");
+    indexer.Request(root);
+    indexer.Cancel();
+    failures += Check(indexer.Snapshot().state ==
+            EditorObjectLibraryIndexState::Cancelled,
+        "index cancellation and clean worker join");
     std::error_code ignored; std::filesystem::remove_all(root,ignored);
     return failures;
 }
@@ -228,6 +297,11 @@ int AuditEditorObjectLibrary(const std::filesystem::path& libraryRoot,
     std::size_t decodedVertices=0,decodedTriangles=0,degenerateTriangles=0;
     std::size_t zeroAreaTriangles=0,boundsMismatches=0,invalidIndices=0;
     std::size_t nonFinitePositions=0,totalGeometryBytes=0,peakAssetBytes=0;
+    std::size_t generatedNormalAssets=0,zeroLengthNormals=0,nonFiniteNormals=0;
+    std::size_t hardEdgeSplitAssets=0,totalRenderVertices=0;
+    std::size_t decodedSmoothingMeshes=0,zeroSmoothingFaces=0;
+    std::size_t maximumDistinctSmoothingGroups=0;
+    std::vector<std::string> representativeCurvedAssets;
     EditorStaticMeshDecoderLimits auditLimits;
     auditLimits.maximumDecodedBytes=512ull*1024ull*1024ull;
     EditorStaticMeshDecoder geometryDecoder(auditLimits);
@@ -239,7 +313,24 @@ int AuditEditorObjectLibrary(const std::filesystem::path& libraryRoot,
             decodedVertices+=geometry.totalVertices;decodedTriangles+=geometry.totalTriangles;
             degenerateTriangles+=geometry.degenerateTriangles;zeroAreaTriangles+=geometry.zeroAreaTriangles;
             boundsMismatches+=geometry.boundsMismatches;totalGeometryBytes+=geometry.MemoryBytes();
-            peakAssetBytes=(std::max)(peakAssetBytes,geometry.MemoryBytes());}
+            peakAssetBytes=(std::max)(peakAssetBytes,geometry.MemoryBytes());
+            generatedNormalAssets+=geometry.normalsGeneratedMeshes!=0;
+            hardEdgeSplitAssets+=geometry.hardEdgeSplitMeshes!=0;
+            totalRenderVertices+=geometry.totalRenderVertices;
+            std::unordered_set<std::uint64_t> assetDirections;
+            for(const auto& mesh:geometry.meshes){decodedSmoothingMeshes+=mesh.smoothingGroupsPresent;
+                zeroSmoothingFaces+=mesh.zeroSmoothingGroupFaces;
+                maximumDistinctSmoothingGroups=(std::max)(maximumDistinctSmoothingGroups,
+                    mesh.distinctSmoothingGroups);
+                for(const auto& vertex:mesh.buffer.renderVertices){const auto& n=vertex.normal;
+                    const float lengthSquared=n.x*n.x+n.y*n.y+n.z*n.z;
+                    zeroLengthNormals+=std::isfinite(lengthSquared)&&lengthSquared<=1.0e-10f;
+                    nonFiniteNormals+=!std::isfinite(lengthSquared);
+                    const auto q=[](float v){return static_cast<std::uint64_t>(
+                        static_cast<std::uint32_t>(static_cast<int>(v*127.0f)+128)&255u);};
+                    assetDirections.insert(q(n.x)|(q(n.y)<<8)|(q(n.z)<<16));}}
+            if(assetDirections.size()>32&&representativeCurvedAssets.size()<8)
+                representativeCurvedAssets.push_back(asset.assetId);}
         else if(status==EditorStaticGeometryDecodeStatus::Unsupported)++geometryUnsupported;
         else{++geometryMalformed;invalidIndices+=decodeReason.find("out-of-range")!=std::string::npos;
             nonFinitePositions+=decodeReason.find("non-finite")!=std::string::npos;}}
@@ -294,7 +385,19 @@ int AuditEditorObjectLibrary(const std::filesystem::path& libraryRoot,
         <<"\ninvalid_indices="<<invalidIndices<<"\nnon_finite_positions="<<nonFinitePositions
         <<"\ndegenerate_triangles="<<degenerateTriangles<<"\nzero_area_triangles="<<zeroAreaTriangles
         <<"\nbounds_mismatches="<<boundsMismatches<<"\ndecoded_memory_bytes="<<totalGeometryBytes
-        <<"\npeak_asset_geometry_bytes="<<peakAssetBytes<<'\n';
+        <<"\npeak_asset_geometry_bytes="<<peakAssetBytes
+        <<"\ngenerated_normal_assets="<<generatedNormalAssets
+        <<"\nzero_length_normals="<<zeroLengthNormals
+        <<"\nnon_finite_normals="<<nonFiniteNormals
+        <<"\nhard_edge_split_assets="<<hardEdgeSplitAssets
+        <<"\nsource_vertices="<<decodedVertices
+        <<"\nrender_vertices="<<totalRenderVertices
+        <<"\nrender_vertex_expansion="<<(decodedVertices?static_cast<double>(totalRenderVertices)/decodedVertices:0.0)
+        <<"\ndecoded_smoothing_group_meshes="<<decodedSmoothingMeshes
+        <<"\nzero_smoothing_group_faces="<<zeroSmoothingFaces
+        <<"\nmaximum_distinct_smoothing_groups="<<maximumDistinctSmoothingGroups<<'\n';
+    for(const auto& id:representativeCurvedAssets)
+        std::cout<<"representative_curved_asset="<<id<<'\n';
     std::size_t boundsInstances=0,fallbackInstances=0,partialReferences=0;
     std::size_t sampleVisible=0,sampleDecoded=0,sampleTriangles=0,sampleLines=0;
     std::size_t sampleCulled=0,sampleFallback=0,sampleBudgetSkipped=0,sampleFailures=0;

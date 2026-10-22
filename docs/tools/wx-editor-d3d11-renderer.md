@@ -1,5 +1,9 @@
 # wxSDKEditor Direct3D 11 Renderer
 
+Smooth Solid now uses smoothing-aware corner normals, an explicit validated
+inverse-transpose normal matrix, studio lighting, independent shadows, and
+bounded selected-normal diagnostics.
+
 The wx-only backend now consumes position-plus-generated-normal streams,
 renders neutral directional shading, and optionally performs one directional
 shadow-map pass before the main pass. It remains independent of every
@@ -9,15 +13,25 @@ The opt-in Win32 `wxSDKEditor` now owns a standalone Direct3D 11 viewport
 backend. It uses Windows SDK `d3d11`, `dxgi`, and `d3dcompiler` only; it does
 not link or instantiate `xrRender_R1`, `xrRender_R2`, `XR_3DA`, or `xrGame`.
 
-The CPU still builds renderer-neutral instances, performs coarse bounds
-culling, and manages decoded geometry. D3D11 performs vertex transformation,
-triangle rasterization, depth testing, and presentation. Camera changes update
-a small constant buffer and reuse resident immutable geometry.
+The CPU caches renderer-neutral scene records (bounding spheres and GPU-ready
+instance payloads) per scene, culls them per frame with exact sphere-plane
+tests, and groups repeated assets into deterministic batches (see
+[Render Batching](wx-editor-render-batching.md)). D3D11 draws each batch with
+one `DrawIndexedInstanced` from a single per-frame instance-buffer upload (see
+[D3D11 Instancing](wx-editor-d3d11-instancing.md)). Camera-only frames update
+visibility, the compacted instance list, frame constants and draws; resident
+immutable geometry is reused.
 
-Current rendering is deliberately flat: opaque static triangles, semantic
-selection color, optional wireframe overlay, and configurable backface
-culling. Historical textures, materials, shaders, skeletal meshes, animation,
-and triangle picking are not implemented.
+Rendering is opaque static triangles with semantic selection color, optional
+wireframe overlay, configurable back-face culling (mirrored instances keep
+correct winding), and direct static-mesh triangle picking for selection.
+Historical textures, materials, shaders, skeletal meshes and animation are not
+implemented.
+
+`InitializeOffscreen`/`ReadPixels` render the same pipeline into a texture for
+the WARP integration tests and the headless `wxSDKEditorRenderBenchmark`.
+GPU timestamp queries (shadow, main, overlay) are reported a few frames late
+and never block a windowed frame.
 
 The software diagnostic renderer remains selectable under **View > Renderer
 Backend** and is the automatic fallback when D3D11 initialization or present

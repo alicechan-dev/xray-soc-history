@@ -8,6 +8,8 @@ add_executable(wxSDKEditorModelTests
   EditorMetadataTests.cpp
   EditorObjectLibraryTests.cpp
   EditorStaticMeshTests.cpp
+  EditorRenderBatchTests.cpp
+  EditorTestObjectFiles.h
   EditorSceneProbeTests.cpp
   EditorSceneCompressionTests.cpp
   EditorHistoricalSceneDocumentTests.cpp
@@ -45,18 +47,41 @@ if(MSVC)
 endif()
 
 if(BUILD_XR_WX_SDK_EDITOR AND WIN32)
+  # The production D3D11 renderer plus the wx-free model it consumes.  Shared
+  # by the offscreen WARP integration tests and the headless benchmark so both
+  # exercise exactly the shaders, input layout and instancing the editor uses.
+  add_library(wxSDKEditorRenderTestSupport STATIC
+    ${XR_WX_SDK_EDITOR_MODEL_SOURCES}
+    ${XR_WX_SDK_EDITOR_MODEL_HEADERS}
+    "${CMAKE_CURRENT_SOURCE_DIR}/../src/editor_render/d3d11/EditorD3D11Renderer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include/editor_render/d3d11/EditorD3D11Renderer.h")
+  target_include_directories(wxSDKEditorRenderTestSupport PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+  target_link_libraries(wxSDKEditorRenderTestSupport PUBLIC d3d11 dxgi d3dcompiler)
+  set_target_properties(wxSDKEditorRenderTestSupport PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+
   add_executable(wxSDKEditorD3D11Tests
-    EditorD3D11IntegrationTests.cpp)
-  target_link_libraries(wxSDKEditorD3D11Tests PRIVATE d3d11 dxgi d3dcompiler)
-  set_target_properties(wxSDKEditorD3D11Tests PROPERTIES
-    CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
-    RUNTIME_OUTPUT_DIRECTORY "${XRAY_RUNTIME_DIR}")
-  foreach(config IN ITEMS Debug Release RelWithDebInfo MinSizeRel Mixed)
-    string(TOUPPER "${config}" config_upper)
-    set_target_properties(wxSDKEditorD3D11Tests PROPERTIES
-      RUNTIME_OUTPUT_DIRECTORY_${config_upper} "${XRAY_RUNTIME_DIR}")
+    EditorD3D11IntegrationTests.cpp
+    EditorTestObjectFiles.h)
+  target_link_libraries(wxSDKEditorD3D11Tests PRIVATE wxSDKEditorRenderTestSupport)
+  add_executable(wxSDKEditorRenderBenchmark
+    EditorRenderBenchmark.cpp)
+  target_link_libraries(wxSDKEditorRenderBenchmark PRIVATE wxSDKEditorRenderTestSupport)
+  foreach(target IN ITEMS wxSDKEditorD3D11Tests wxSDKEditorRenderBenchmark)
+    set_target_properties(${target} PROPERTIES
+      CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
+      RUNTIME_OUTPUT_DIRECTORY "${XRAY_RUNTIME_DIR}")
+    foreach(config IN ITEMS Debug Release RelWithDebInfo MinSizeRel Mixed)
+      string(TOUPPER "${config}" config_upper)
+      set_target_properties(${target} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY_${config_upper} "${XRAY_RUNTIME_DIR}")
+    endforeach()
   endforeach()
   if(MSVC)
-    target_compile_options(wxSDKEditorD3D11Tests PRIVATE /W4 /permissive- /EHsc)
+    foreach(target IN ITEMS wxSDKEditorRenderTestSupport wxSDKEditorD3D11Tests
+        wxSDKEditorRenderBenchmark)
+      target_compile_options(${target} PRIVATE /W4 /permissive- /EHsc /GR)
+    endforeach()
   endif()
 endif()

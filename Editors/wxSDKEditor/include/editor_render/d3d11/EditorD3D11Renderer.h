@@ -3,53 +3,173 @@
 
 #include "editor_render/EditorRenderAssetWorkingSet.h"
 #include "editor_render/EditorRenderOverlay.h"
+#include "editor_render/EditorSolidShading.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 class EditorRenderAssetRegistry;
 class EditorRenderGeometryCache;
 class EditorRenderScene;
 struct EditorViewportState;
 
+// Instanced is the production path.  PerObjectDiagnostic maps and draws one
+// instance at a time through the fallback buffer; it exists only to measure
+// the pre-instancing submission cost on the same scene and camera.
+enum class EditorD3D11SubmissionMode
+{
+    Instanced,
+    PerObjectDiagnostic
+};
+
 struct EditorD3D11RenderOptions
 {
     bool filledMeshes = true;
     bool shadedMeshes = true;
     bool shadows = true;
+    EditorSolidShadingMode shadingMode =
+        EditorSolidShadingMode::SmoothSolidShadows;
+    EditorShadingDebugMode debugMode = EditorShadingDebugMode::Off;
+    EditorStudioLightingSettings studioLighting;
+    // false: world-fixed sun (shadows stay put while the camera turns);
+    // true: the key light orbits with the camera like a studio light.
+    bool keyLightFollowsCamera = false;
+    bool showSelectedVertexNormals = false;
     bool wireframeOverlay = false;
     bool backfaceCulling = true;
     bool isolateSelected = false;
+    bool smallObjectCulling = true;
+    float smallObjectPixels = 1.5f;
+    float shadowCasterDistance = 360.0f;
+    float shadowSmallObjectWorldSize = 0.20f;
+    std::size_t maximumShadowCasterInstances = 4096;
+    EditorD3D11SubmissionMode submissionMode = EditorD3D11SubmissionMode::Instanced;
 };
 
 struct EditorD3D11Diagnostics
 {
     bool initialized = false;
     bool usingWarp = false;
+    bool offscreen = false;
     bool presentSucceeded = false;
+    // Present returned DXGI_STATUS_OCCLUDED (window hidden); no vsync wait.
+    bool presentOccluded = false;
     std::size_t workingSetAssets = 0;
     std::size_t residentAssets = 0;
     std::size_t uploadsThisFrame = 0;
     std::size_t cacheHits = 0;
     std::size_t cacheMisses = 0;
+
+    // Cached scene records (rebuilt only when the render scene changes).
+    std::size_t totalSceneInstances = 0;
+    std::size_t meshRecords = 0;
+    std::size_t recordAssets = 0;
+    std::size_t excludedHidden = 0;
+    std::size_t excludedWithoutAsset = 0;
+    std::size_t excludedSkeletal = 0;
+    std::size_t excludedUnsupported = 0;
+    std::size_t excludedInvalid = 0;
+    std::size_t mirroredInstances = 0;
+    bool recordsRebuilt = false;
+    double recordBuildMilliseconds = 0.0;
+
+    // Main pass.
+    std::size_t culledInstances = 0;
+    std::size_t culledFrustum = 0;
+    std::size_t smallObjectsCulled = 0;
+    std::size_t culledIsolated = 0;
+    std::size_t mainTruncated = 0;
+    std::size_t mainBatches = 0;
+    std::size_t largestMainBatch = 0;
+    // Draw counters count API draw calls: one per batch when instanced,
+    // one per instance in per-object mode, one per chunk in the fallback.
+    std::size_t mainInstancedDrawCalls = 0;
     std::size_t instancesDrawn = 0;
     std::size_t trianglesSubmitted = 0;
     std::size_t drawCalls = 0;
-    std::size_t fallbackBounds = 0;
     std::size_t shadedInstances = 0;
+    std::size_t fallbackBounds = 0;
+    std::size_t pendingGeometryInstances = 0;
+
+    // Shadow pass (independent instance, batch and triangle limits).
+    bool shadowsEnabled = false;
     std::size_t shadowCasters = 0;
+    std::size_t shadowCandidates = 0;
+    std::size_t shadowCulledVolume = 0;
+    std::size_t shadowCulledDistance = 0;
+    std::size_t shadowCulledSmall = 0;
+    std::size_t shadowTruncated = 0;
+    std::size_t shadowBatches = 0;
+    std::size_t largestShadowBatch = 0;
     std::size_t shadowDrawCalls = 0;
+    std::size_t shadowBatchesSkipped = 0;
+    std::size_t shadowInstancesSkipped = 0;
+    std::size_t shadowTrianglesSubmitted = 0;
     std::size_t shadowMapSize = 0;
+    std::size_t shadowReceivers = 0;
+    float shadowWorldSize = 0.0f;
+    float shadowTexelWorldSize = 0.0f;
+
+    // Instance buffer.
+    std::size_t instanceCapacity = 0;
+    std::size_t instanceBufferGrowths = 0;
+    std::size_t instanceMaps = 0;
+    std::size_t instanceFallbackChunks = 0;
+    std::size_t instanceBufferFailures = 0;
+    std::size_t instanceBufferBytesUpdated = 0;
+    bool usingFallbackInstancing = false;
+    EditorD3D11SubmissionMode submissionMode = EditorD3D11SubmissionMode::Instanced;
+
+    // A frame whose only changes since the previous frame are camera motion.
+    bool cameraOnlyFrame = false;
+
+    // CPU stage timings (milliseconds, this frame).
+    double mainCullMilliseconds = 0.0;
+    double mainBatchMilliseconds = 0.0;
+    double shadowSelectionMilliseconds = 0.0;
+    double shadowBatchMilliseconds = 0.0;
+    double geometryUploadMilliseconds = 0.0;
+    double instanceUploadMilliseconds = 0.0;
+    double shadowSubmissionMilliseconds = 0.0;
+    double mainSubmissionMilliseconds = 0.0;
+    double wireframeSubmissionMilliseconds = 0.0;
+    double overlayLineMilliseconds = 0.0;
+    double labelMilliseconds = 0.0;
+    double presentMilliseconds = 0.0;
+    double cpuFrameMilliseconds = 0.0;
+
+    // GPU timestamps; values lag a few frames behind the CPU frame.
+    bool gpuTimingValid = false;
+    double gpuShadowMilliseconds = 0.0;
+    double gpuMainMilliseconds = 0.0;
+    double gpuOverlayMilliseconds = 0.0;
+    double gpuFrameMilliseconds = 0.0;
+
     std::size_t generatedNormalAssets = 0;
     std::size_t failedNormalAssets = 0;
-    std::size_t culledInstances = 0;
+    std::size_t selectedNormalCount = 0;
+    std::size_t selectedDistinctNormalDirections = 0;
+    std::size_t selectedZeroLengthNormals = 0;
+    EditorGeometryNormal selectedNormalMinimum;
+    EditorGeometryNormal selectedNormalMaximum;
+    EditorGeometryNormal selectedNormalAverage;
+    std::string normalInputLayout;
     std::size_t overlayPrimitives = 0;
     std::size_t labelsDrawn = 0;
     std::size_t overlayDrawCalls = 0;
     std::size_t gpuBytes = 0;
-    double cpuFrameMilliseconds = 0.0;
     std::string status;
+};
+
+// Deterministic failure injection for the offscreen integration tests.
+struct EditorD3D11TestHooks
+{
+    std::size_t maximumInstanceCapacity = 0;
+    bool failInstanceBufferCreation = false;
+    bool failInstanceMap = false;
 };
 
 class EditorD3D11Renderer
@@ -61,6 +181,11 @@ public:
     EditorD3D11Renderer& operator=(const EditorD3D11Renderer&) = delete;
 
     bool Initialize(void* nativeWindow, int width, int height,
+        std::string* reason = nullptr, bool forceWarp = false);
+    // Renders into an internal texture instead of a swap chain; used by the
+    // integration tests and the headless benchmark.  Frames are flushed, not
+    // presented.
+    bool InitializeOffscreen(int width, int height, bool forceWarp,
         std::string* reason = nullptr);
     void Shutdown();
     bool Resize(int width, int height, std::string* reason = nullptr);
@@ -71,6 +196,9 @@ public:
     bool Render(const EditorViewportState& state,
         const EditorD3D11RenderOptions& options,
         const EditorRenderOverlayBatch& overlay = {});
+    // Offscreen only: RGBA8 pixels of the last rendered frame, row-major.
+    bool ReadPixels(std::vector<std::uint32_t>& pixels, int& width, int& height);
+    void SetTestHooks(const EditorD3D11TestHooks& hooks);
 
     bool IsInitialized() const;
     const EditorD3D11Diagnostics& Diagnostics() const;

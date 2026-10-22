@@ -40,11 +40,26 @@ public:
     const EditorStaticAssetGeometry* Request(
         const EditorRenderObjectAsset& asset,
         std::string* reason = nullptr);
+    // Records a decode produced elsewhere (for example on a worker thread
+    // through EditorStaticMeshDecoder with DecoderLimits() and Root()).  The
+    // bookkeeping, budgets and readiness transitions match Request().
+    const EditorStaticAssetGeometry* Store(const EditorRenderObjectAsset& asset,
+        EditorStaticGeometryDecodeStatus status, EditorStaticAssetGeometry geometry,
+        std::string decodeReason, std::string* reason = nullptr);
     const EditorStaticAssetGeometry* Find(std::string_view assetId) const;
+    bool Contains(std::string_view assetId) const;
     EditorRenderGeometryCacheStatistics Statistics() const { return statistics_; }
     bool IsBound() const { return registry_ != nullptr && !root_.empty(); }
+    const std::filesystem::path& Root() const { return root_; }
+    EditorStaticMeshDecoderLimits DecoderLimits() const;
 
 private:
+    bool Admit(const std::string& assetId, std::string* reason,
+        const EditorStaticAssetGeometry*& existing);
+    const EditorStaticAssetGeometry* Insert(const EditorRenderObjectAsset& asset,
+        EditorStaticGeometryDecodeStatus status, EditorStaticAssetGeometry geometry,
+        std::string decodeReason, std::string* reason);
+
     struct Entry
     {
         EditorStaticGeometryDecodeStatus status =

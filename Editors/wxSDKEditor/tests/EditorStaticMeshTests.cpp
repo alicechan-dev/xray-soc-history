@@ -2,12 +2,18 @@
 #include "editor_assets/EditorStaticMeshDecoder.h"
 #include "editor_model/EditorTreeModel.h"
 #include "editor_model/EditorTreeSnapshot.h"
+#include "editor_render/EditorGeometryDecodeWorker.h"
 #include "editor_render/EditorRenderAssetRegistry.h"
 #include "editor_render/EditorRenderAssetWorkingSet.h"
 #include "editor_render/EditorRenderGeometryCache.h"
+#include "editor_render/EditorRenderProjection.h"
+#include "editor_render/EditorSolidShading.h"
+#include "editor_render/EditorStaticMeshPicking.h"
 #include "editor_render/EditorRenderScene.h"
 #include "editor_render/EditorSoftwareWireframeRenderer.h"
 #include "editor_view/EditorViewportController.h"
+
+#include "EditorTestObjectFiles.h"
 
 #include <chrono>
 #include <cmath>
@@ -16,101 +22,15 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <thread>
 #include <vector>
 
 namespace
 {
-using Bytes = std::vector<unsigned char>;
-struct Position { float x, y, z; };
-struct Triangle { std::uint32_t a, b, c; };
-struct MeshSpec
-{
-    std::vector<Position> positions;
-    std::vector<Triangle> triangles;
-};
-
-void U16(Bytes& out, std::uint16_t value)
-{ out.push_back(value & 255); out.push_back(value >> 8); }
-void U32(Bytes& out, std::uint32_t value)
-{ for (int i = 0; i < 4; ++i) out.push_back((value >> (i * 8)) & 255); }
-void F32(Bytes& out, float value)
-{ std::uint32_t bits = 0; std::memcpy(&bits, &value, 4); U32(out, bits); }
-void Z(Bytes& out, const char* value)
-{ while (*value) out.push_back(*value++); out.push_back(0); }
-void Chunk(Bytes& out, std::uint32_t id, const Bytes& payload)
-{ U32(out, id); U32(out, static_cast<std::uint32_t>(payload.size())); out.insert(out.end(), payload.begin(), payload.end()); }
-
-Bytes BuildObject(const std::vector<MeshSpec>& specs, bool skeletal = false,
-    std::uint16_t meshVersion = 0x0011)
-{
-    Bytes body, payload;
-    U16(payload, 0x0010); Chunk(body, 0x0900, payload); payload.clear();
-    U32(payload, skeletal ? 1u : 0u); Chunk(body, 0x0903, payload); payload.clear();
-    U32(payload, 1); U32(payload, 0); Chunk(body, 0x0911, payload); payload.clear();
-    U32(payload, 1); Z(payload, "surface"); Z(payload, "default");
-    Z(payload, "default"); Z(payload, "materials\\default");
-    Z(payload, "textures\\default"); Z(payload, "Texture");
-    U32(payload, 0); U32(payload, 0); U32(payload, 1);
-    Chunk(body, 0x0907, payload); payload.clear();
-
-    Bytes meshContainer;
-    for (std::size_t meshIndex = 0; meshIndex < specs.size(); ++meshIndex)
-    {
-        const auto& spec = specs[meshIndex];
-        Bytes mesh, value;
-        U16(value, meshVersion); Chunk(mesh, 0x1000, value); value.clear();
-        Z(value, ("mesh" + std::to_string(meshIndex)).c_str());
-        Chunk(mesh, 0x1001, value); value.clear();
-        Position minimum{}, maximum{};
-        if (!spec.positions.empty()) minimum = maximum = spec.positions.front();
-        for (const auto& p : spec.positions)
-        {
-            minimum.x = (std::min)(minimum.x, p.x); minimum.y = (std::min)(minimum.y, p.y); minimum.z = (std::min)(minimum.z, p.z);
-            maximum.x = (std::max)(maximum.x, p.x); maximum.y = (std::max)(maximum.y, p.y); maximum.z = (std::max)(maximum.z, p.z);
-        }
-        F32(value, minimum.x); F32(value, minimum.y); F32(value, minimum.z);
-        F32(value, maximum.x); F32(value, maximum.y); F32(value, maximum.z);
-        Chunk(mesh, 0x1004, value); value.clear();
-        U32(value, static_cast<std::uint32_t>(spec.positions.size()));
-        for (const auto& p : spec.positions) { F32(value, p.x); F32(value, p.y); F32(value, p.z); }
-        for (std::size_t i = 0; i < spec.positions.size(); ++i) value.push_back(0);
-        Chunk(mesh, 0x1005, value); value.clear();
-        U32(value, static_cast<std::uint32_t>(spec.triangles.size()));
-        for (const auto& face : spec.triangles)
-        {
-            U32(value, face.a); U32(value, 0); U32(value, face.b);
-            U32(value, 0); U32(value, face.c); U32(value, 0);
-        }
-        Chunk(mesh, 0x1006, value); value.clear();
-        U32(value, static_cast<std::uint32_t>(spec.positions.size()));
-        for (std::size_t i = 0; i < spec.positions.size(); ++i) value.push_back(0);
-        Chunk(mesh, 0x1008, value); value.clear();
-        U16(value, 1); Z(value, "surface");
-        U32(value, static_cast<std::uint32_t>(spec.triangles.size()));
-        for (std::uint32_t i = 0; i < spec.triangles.size(); ++i) U32(value, i);
-        Chunk(mesh, 0x1009, value); value.clear();
-        U32(value, 1); Z(value, "Texture"); value.push_back(2);
-        value.push_back(0); value.push_back(0);
-        U32(value, static_cast<std::uint32_t>(spec.positions.size()));
-        for (std::size_t i = 0; i < spec.positions.size() * 2; ++i) F32(value, 0.0f);
-        for (std::uint32_t i = 0; i < spec.positions.size(); ++i) U32(value, i);
-        Chunk(mesh, 0x1012, value);
-        Bytes wrapper; Chunk(wrapper, static_cast<std::uint32_t>(meshIndex), mesh);
-        meshContainer.insert(meshContainer.end(), wrapper.begin(), wrapper.end());
-    }
-    Chunk(body, 0x0910, meshContainer);
-    if (skeletal) { Bytes bone; Chunk(body, 0x0921, bone); }
-    Bytes file; Chunk(file, 0x7777, body); return file;
-}
-
-bool Write(const std::filesystem::path& path, const Bytes& bytes)
-{
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream stream(path, std::ios::binary);
-    stream.write(reinterpret_cast<const char*>(bytes.data()),
-        static_cast<std::streamsize>(bytes.size()));
-    return static_cast<bool>(stream);
-}
+using editor_test_objects::Bytes;
+using editor_test_objects::MeshSpec;
+using editor_test_objects::BuildObject;
+using editor_test_objects::Write;
 
 int Check(bool condition, const char* message)
 {
@@ -193,9 +113,9 @@ int RunEditorStaticMeshTests()
     failures += Check(geometry.normalsGeneratedMeshes == 1 &&
         geometry.meshes[0].buffer.normalStatus ==
             EditorGeometryNormalStatus::NormalsGenerated &&
-        geometry.meshes[0].buffer.normals.size() == 3 &&
-        geometry.meshes[0].buffer.normals[0].z > 0.99f,
-        "single triangle receives deterministic generated normals");
+        geometry.meshes[0].buffer.renderVertices.size() == 3 &&
+        geometry.meshes[0].buffer.renderVertices[0].normal.z > 0.99f,
+        "single triangle receives deterministic generated corner normals");
     EditorGeometryBuffer flatQuad;
     flatQuad.positions = {{0,0,0},{1,0,0},{1,1,0},{0,1,0}};
     flatQuad.triangles = {{0,1,2},{0,2,3}};
@@ -215,6 +135,84 @@ int RunEditorStaticMeshTests()
     invalidNormals.triangles = {{0,1,2}};
     failures += Check(!GenerateEditorGeometryNormals(invalidNormals),
         "normal generation rejects invalid indices");
+    EditorGeometryBuffer crease;
+    crease.positions={{0,0,0},{1,0,0},{0,1,0},{0,0,1}};
+    crease.triangles={{0,1,2},{0,3,1}};
+    failures += Check(GenerateEditorGeometryCornerNormals(crease,{1,2},true)&&
+        crease.renderVertices.size()==6,
+        "incompatible smoothing masks split shared hard-edge corners");
+    EditorGeometryBuffer smoothCrease=crease;
+    smoothCrease.renderVertices.clear();smoothCrease.renderTriangles.clear();
+    failures += Check(GenerateEditorGeometryCornerNormals(smoothCrease,{1,1},true)&&
+        smoothCrease.renderVertices.size()==4,
+        "shared smoothing mask interpolates compatible corners");
+    EditorGeometryBuffer zeroMask=crease;
+    zeroMask.renderVertices.clear();zeroMask.renderTriangles.clear();
+    failures += Check(GenerateEditorGeometryCornerNormals(zeroMask,{0,0},true)&&
+        zeroMask.renderVertices.size()==6,
+        "zero smoothing mask remains face-hard as build-1935 defines");
+    EditorGeometryBuffer legacySmooth=crease;
+    legacySmooth.renderVertices.clear();legacySmooth.renderTriangles.clear();
+    failures += Check(GenerateEditorGeometryCornerNormals(legacySmooth,
+        {0xffffffffu,0xffffffffu},false)&&legacySmooth.renderVertices.size()==4,
+        "legacy all-smooth group follows build-1935 semantics");
+    EditorGeometryBuffer deterministic=crease;
+    deterministic.renderVertices.clear();deterministic.renderTriangles.clear();
+    GenerateEditorGeometryCornerNormals(deterministic,{1,2},true);
+    failures += Check(deterministic.renderVertices.size()==crease.renderVertices.size()&&
+        deterministic.renderTriangles.size()==crease.renderTriangles.size()&&
+        deterministic.renderVertices[0].normal.z==crease.renderVertices[0].normal.z,
+        "corner-normal splitting is deterministic");
+
+    std::array<float,9> normalMatrix{};
+    EditorTransform normalTransform;
+    EditorGeometryNormal transformedNormal;
+    failures += Check(ComputeEditorNormalMatrix(normalTransform,normalMatrix)&&
+        TransformEditorNormal(normalMatrix,{0,1,0},transformedNormal)&&
+        transformedNormal.y>0.999f,"identity normal matrix preserves normals");
+    normalTransform.yaw=1.57079632679f;
+    failures += Check(ComputeEditorNormalMatrix(normalTransform,normalMatrix)&&
+        TransformEditorNormal(normalMatrix,{0,0,1},transformedNormal)&&
+        transformedNormal.x>0.999f,"rotation normal matrix rotates normals");
+    normalTransform={};normalTransform.sx=2.0f;
+    failures += Check(ComputeEditorNormalMatrix(normalTransform,normalMatrix)&&
+        TransformEditorNormal(normalMatrix,{0.7071067f,0.7071067f,0},transformedNormal)&&
+        transformedNormal.y>transformedNormal.x,
+        "inverse-transpose handles nonuniform scale");
+    normalTransform.sx=-1.0f;
+    failures += Check(ComputeEditorNormalMatrix(normalTransform,normalMatrix)&&
+        TransformEditorNormal(normalMatrix,{1,0,0},transformedNormal)&&
+        transformedNormal.x< -0.999f,"normal matrix supports negative scale");
+    normalTransform.sx=0.0f;
+    failures += Check(!ComputeEditorNormalMatrix(normalTransform,normalMatrix),
+        "singular transform is rejected");
+
+    EditorStudioLightingSettings studio;
+    EditorGeometryNormal toward{-studio.keyDirection.x,-studio.keyDirection.y,
+        -studio.keyDirection.z};
+    const auto lit=EvaluateEditorStudioLight(toward,{0,0,1},false,1.0f,studio);
+    const auto away=EvaluateEditorStudioLight(studio.keyDirection,{0,0,1},false,1.0f,studio);
+    const auto up=EvaluateEditorStudioLight({0,1,0},{0,0,1},false,1.0f,studio);
+    const auto down=EvaluateEditorStudioLight({0,-1,0},{0,0,1},false,1.0f,studio);
+    failures += Check(lit.diffuse>away.diffuse&&up.ambient>down.ambient,
+        "studio key and hemisphere distinguish toward/away and sky/ground");
+    EditorStudioLightingSettings fillOnly=studio;
+    fillOnly.keyIntensity=0.0f;fillOnly.specularEnabled=false;
+    const auto facingFill=EvaluateEditorStudioLight({0,0,1},{0,0,1},false,1.0f,
+        fillOnly);
+    const auto sideFill=EvaluateEditorStudioLight({1,0,0},{0,0,1},false,1.0f,
+        fillOnly);
+    failures += Check(facingFill.ambient>sideFill.ambient+0.1f,
+        "camera-facing studio fill preserves readable form");
+    EditorStudioLightingSettings noSpecular=studio;noSpecular.specularEnabled=false;
+    failures += Check(EvaluateEditorStudioLight(toward,toward,false,1.0f,
+        noSpecular).specular==0.0f,"studio specular toggle disables highlight");
+    const auto selectedLit=EvaluateEditorStudioLight(toward,{0,0,1},true,1.0f,studio);
+    const auto selectedAway=EvaluateEditorStudioLight(studio.keyDirection,
+        {0,0,1},true,1.0f,studio);
+    failures += Check(selectedLit.red-selectedAway.red>0.05f&&
+        selectedLit.red>selectedLit.green,
+        "selected tint remains orange while preserving a light gradient");
     auto multipleAsset = Asset("multiple", "multiple.object", {triangle, second});
     failures += Check(decoder.Decode(root, multipleAsset, geometry, &reason) ==
         EditorStaticGeometryDecodeStatus::Decoded && geometry.meshes.size() == 2 &&
@@ -265,6 +263,54 @@ int RunEditorStaticMeshTests()
         registeredTriangle->readiness == EditorRenderAssetReadiness::StaticGeometryDecoded,
         "cache decodes once and transitions readiness");
 
+    {
+        // Background decode: the worker decodes copies; the owning thread
+        // stores results with the same bookkeeping as a synchronous Request.
+        EditorRenderAssetRegistry workerRegistry;
+        workerRegistry.Build(library, &reason);
+        EditorRenderGeometryCache workerCache;
+        workerCache.Bind(library.Root(), &workerRegistry);
+        EditorGeometryDecodeWorker worker;
+        const auto* quadAsset = workerRegistry.Find("quad");
+        const auto* skinnedAsset = workerRegistry.Find("skeletal");
+        worker.Submit(7, workerCache.Root(), *quadAsset, workerCache.DecoderLimits());
+        worker.Submit(7, workerCache.Root(), *skinnedAsset, workerCache.DecoderLimits());
+        std::vector<EditorGeometryDecodeResult> finished;
+        for (int wait = 0; wait < 500 && finished.size() < 2; ++wait)
+        {
+            for (auto& result : worker.Collect()) finished.push_back(std::move(result));
+            if (finished.size() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        bool storedQuad = false, rejectedSkinned = false;
+        for (auto& result : finished)
+        {
+            const auto* stored = workerCache.Store(result.asset, result.status,
+                std::move(result.geometry), std::move(result.reason), &reason);
+            if (result.asset.assetId == "quad")
+                storedQuad = stored && stored->totalTriangles == 2 &&
+                    workerRegistry.Find("quad")->readiness ==
+                        EditorRenderAssetReadiness::StaticGeometryDecoded;
+            if (result.asset.assetId == "skeletal") rejectedSkinned = stored == nullptr;
+        }
+        failures += Check(finished.size() == 2 && storedQuad && rejectedSkinned &&
+            worker.InFlight() == 0 && workerCache.Find("quad") &&
+            workerCache.Statistics().decoded == 1,
+            "worker decodes off-thread and Store matches Request bookkeeping");
+        failures += Check(workerCache.Store(*quadAsset,
+                EditorStaticGeometryDecodeStatus::Decoded, {}, {}, &reason) ==
+                workerCache.Find("quad") && workerCache.Statistics().hits == 1,
+            "storing an already cached asset keeps the first result");
+        worker.Submit(8, workerCache.Root(), *quadAsset, workerCache.DecoderLimits());
+        worker.Cancel(9);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        failures += Check(worker.Collect().empty() && worker.InFlight() == 0,
+            "cancelled generations never return results");
+        worker.Stop();
+        worker.Submit(10, workerCache.Root(), *quadAsset, workerCache.DecoderLimits());
+        failures += Check(worker.InFlight() == 0 && worker.Collect().empty(),
+            "a stopped worker accepts no work");
+    }
+
     EditorTreeModel model;
     auto& modelRoot = model.CreateRoot("Scene");
     model.AddChild(modelRoot, "node", "object", EditorItemKind::Object);
@@ -302,11 +348,41 @@ int RunEditorStaticMeshTests()
     failures += Check(frame.validCamera && frame.statistics.trianglesSubmitted == 1 &&
         frame.lines.size() == 3 && frame.lines[0].selected,
         "triangle emits three selected semantic segments");
+    EditorViewportState pickState;
+    pickState.width=800;pickState.height=600;pickState.camera.y=0.0f;
+    instance.logicalPath="triangle-node";
+    EditorRenderScene pickScene;pickScene.Add(instance);
+    const EditorStaticMeshPickResult centerPick=PickEditorStaticMesh(
+        pickScene,cache,pickState,400.0f,300.0f);
+    const EditorStaticMeshPickResult emptyPick=PickEditorStaticMesh(
+        pickScene,cache,pickState,799.0f,0.0f);
+    failures += Check(centerPick.hit&&centerPick.logicalPath=="triangle-node"&&
+        centerPick.assetId=="triangle"&&!emptyPick.hit,
+        "solid static mesh picking returns the nearest triangle object");
     const EditorWireframeCameraBasis zeroYawBasis =
         ComputeEditorWireframeCameraBasis(Camera());
     failures += Check(zeroYawBasis.right.x == 1.0f &&
         zeroYawBasis.up.y == 1.0f && zeroYawBasis.forward.z == 1.0f,
         "X-Ray editor mapping is Y-up with yaw zero looking along positive Z");
+
+    EditorViewportState pitchedState;
+    pitchedState.width = 800;
+    pitchedState.height = 600;
+    pitchedState.camera.pitch = 28.0f;
+    const EditorWireframeCamera pitchedCamera =
+        MakeEditorWireframeCamera(pitchedState);
+    const EditorWireframeCameraBasis pitchedBasis =
+        ComputeEditorWireframeCameraBasis(pitchedCamera);
+    const EditorProjectedPoint pitchedForward = ProjectEditorWorldPoint(
+        {pitchedState.camera.x + pitchedBasis.forward.x * 10.0f,
+         pitchedState.camera.y + pitchedBasis.forward.y * 10.0f,
+         pitchedState.camera.z + pitchedBasis.forward.z * 10.0f},
+        MakeEditorRenderFrameContext(pitchedState));
+    failures += Check(pitchedCamera.pitchDegrees == pitchedState.camera.pitch &&
+        pitchedForward.insideViewport &&
+        std::fabs(pitchedForward.screenX - 400.0f) < 0.01f &&
+        std::fabs(pitchedForward.screenY - 300.0f) < 0.01f,
+        "pitched visibility camera agrees with the D3D projection frustum");
 
     const EditorWireframeWorldBounds framedBounds =
         ComputeEditorWireframeWorldBounds(instance);

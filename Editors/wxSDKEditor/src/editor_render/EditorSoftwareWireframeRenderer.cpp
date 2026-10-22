@@ -306,7 +306,7 @@ EditorWireframeCamera MakeEditorWireframeCamera(
     camera.y = state.camera.y;
     camera.z = state.camera.z;
     camera.yawDegrees = state.camera.yaw;
-    camera.pitchDegrees = -state.camera.pitch;
+    camera.pitchDegrees = state.camera.pitch;
     camera.viewportWidth = state.width;
     camera.viewportHeight = state.height;
     return camera;
@@ -315,7 +315,8 @@ EditorWireframeCamera MakeEditorWireframeCamera(
 EditorWireframeFrame EditorSoftwareWireframeRenderer::Render(
     const EditorRenderScene& scene, EditorRenderAssetRegistry& assets,
     EditorRenderGeometryCache& cache, const EditorWireframeCamera& camera,
-    bool backfaceCulling, const EditorWireframeBudget& budget) const
+    bool backfaceCulling, const EditorWireframeBudget& budget,
+    bool allowSynchronousDecode) const
 {
     EditorWireframeFrame frame;
     frame.validCamera = camera.IsValid();
@@ -374,8 +375,11 @@ EditorWireframeFrame EditorSoftwareWireframeRenderer::Render(
             continue;
         }
         std::string decodeReason;
-        const EditorStaticAssetGeometry* geometry =
-            cache.Request(*asset, &decodeReason);
+        const EditorStaticAssetGeometry* geometry = cache.Find(asset->assetId);
+        if (!geometry && allowSynchronousDecode)
+            geometry = cache.Request(*asset, &decodeReason);
+        else if (!geometry)
+            decodeReason = "Geometry is queued for incremental decode.";
         if (instance->selected)
             frame.selectedDiagnostic.readiness = asset->readiness;
         if (!geometry)

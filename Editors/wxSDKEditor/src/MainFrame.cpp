@@ -11,10 +11,12 @@
 #include "wxObjectLibraryBrowser.h"
 #include "wxEditorViewport.h"
 #include "editor_render/EditorRenderScene.h"
+#include "editor_app/EditorStartupTimeline.h"
 #include "wxPropertyPanel.h"
 #include "wxSceneInspector.h"
 
 #include <filesystem>
+#include <chrono>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -79,6 +81,18 @@ enum
     IdToggleFilledMeshes,
     IdToggleShadedMeshes,
     IdToggleShadows,
+    IdShadingUnlit,
+    IdShadingFlat,
+    IdShadingSmooth,
+    IdShadingSmoothShadows,
+    IdDebugShowNormals,
+    IdDebugNormalRgb,
+    IdDebugFlatNormals,
+    IdDebugSmoothNormals,
+    IdDebugLightOnly,
+    IdDebugAmbientOnly,
+    IdDebugShadowFactor,
+    IdToggleStudioSpecular,
     IdToggleWireframeOverlay,
     IdToggleIsolateSelected,
     IdFrameSelected,
@@ -91,6 +105,15 @@ enum
     ,IdInvertHorizontalLook
     ,IdInvertVerticalLook
     ,IdMouseLookSensitivity
+    ,IdCameraMovementSpeed
+    ,IdSmallObjectCulling
+    ,IdShadowCasterDistance
+    ,IdShadowSmallObjectThreshold
+    ,IdMaximumShadowCasters
+    ,IdPerObjectSubmission
+    ,IdCaptureFrameStatistics
+    ,IdCameraSweepBenchmark
+    ,IdKeyLightFollowsCamera
 };
 
 const char* SceneTreePane = "scene_tree";
@@ -105,6 +128,9 @@ const char* InvertHorizontalKey = "/camera/invert_horizontal";
 const char* InvertVerticalKey = "/camera/invert_vertical";
 const char* MouseSensitivityKey = "/camera/mouse_sensitivity";
 const char* SdkDataRootKey = "/object_library/sdk_data_root";
+const char* ShadingModeKey = "/viewport/shading_mode";
+const char* StudioSpecularKey = "/viewport/studio_specular";
+const char* KeyLightFollowsCameraKey = "/viewport/key_light_follows_camera";
 
 const char* SnapshotWildcard =
     "wxSDKEditor snapshots (*.wx_tree_snapshot)|*.wx_tree_snapshot|All files (*.*)|*.*";
@@ -115,7 +141,7 @@ const char* PathListWildcard =
 
 wxSDKEditorFrame::wxSDKEditorFrame() :
     wxFrame(nullptr, wxID_ANY, "wxSDKEditor", wxDefaultPosition, wxSize(1280, 850)),
-    dialogService_(this)
+    dialogService_(this), backgroundTimer_(this)
 {
     CreateMenus();
     CreateEditorToolbar();
@@ -128,6 +154,11 @@ wxSDKEditorFrame::wxSDKEditorFrame() :
     CreateStatusBar();
     SetStatusText("wxSDKEditor experimental shell");
     Centre();
+    Bind(wxEVT_TIMER, &wxSDKEditorFrame::OnBackgroundTimer, this,
+        backgroundTimer_.GetId());
+    Bind(wxEVT_IDLE, &wxSDKEditorFrame::OnFirstIdle, this);
+    backgroundTimer_.Start(100);
+    CallAfter([this]() { RestoreObjectLibraryConfiguration(); });
 }
 
 void wxSDKEditorFrame::CreateMenus()
@@ -175,7 +206,22 @@ void wxSDKEditorFrame::CreateMenus()
     cameraMenu->AppendCheckItem(IdInvertVerticalLook,
         "Invert &Vertical Look");
     cameraMenu->Append(IdMouseLookSensitivity, "Mouse Look &Sensitivity...");
+    cameraMenu->Append(IdCameraMovementSpeed, "Movement &Speed...");
     viewMenu->AppendSubMenu(cameraMenu, "Camera &Controls");
+    auto* performanceMenu=new wxMenu();
+    performanceMenu->AppendCheckItem(IdSmallObjectCulling,"&Small Object Culling");
+    performanceMenu->Append(IdShadowCasterDistance,"Shadow Caster &Distance...");
+    performanceMenu->Append(IdShadowSmallObjectThreshold,
+        "Shadow Small-Object &Threshold...");
+    performanceMenu->Append(IdMaximumShadowCasters,"Maximum Shadow &Casters...");
+    performanceMenu->AppendSeparator();
+    performanceMenu->AppendCheckItem(IdPerObjectSubmission,
+        "Per-Object Submission (A/B &Diagnostic)");
+    performanceMenu->Append(IdCaptureFrameStatistics,
+        "Capture &Frame Statistics (10 s)");
+    performanceMenu->Append(IdCameraSweepBenchmark,
+        "Run Camera S&weep Benchmark (10 s)");
+    viewMenu->AppendSubMenu(performanceMenu,"&Performance");
     viewMenu->AppendSeparator();
     viewMenu->Append(IdRebuildPreview, "&Rebuild Preview Scene");
     auto* labelsMenu=new wxMenu();
@@ -204,6 +250,24 @@ void wxSDKEditorFrame::CreateMenus()
     viewMenu->AppendCheckItem(IdToggleFilledMeshes, "&Filled Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadedMeshes, "&Shaded Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadows, "&Shadows");
+    auto* shadingMenu=new wxMenu();
+    shadingMenu->AppendRadioItem(IdShadingUnlit,"&Unlit");
+    shadingMenu->AppendRadioItem(IdShadingFlat,"&Flat");
+    shadingMenu->AppendRadioItem(IdShadingSmooth,"&Smooth Solid");
+    shadingMenu->AppendRadioItem(IdShadingSmoothShadows,"Smooth Solid + &Shadows");
+    shadingMenu->AppendSeparator();
+    shadingMenu->AppendCheckItem(IdToggleStudioSpecular,"Subtle &Specular");
+    shadingMenu->AppendCheckItem(IdKeyLightFollowsCamera,"Key Light Follows &Camera");
+    viewMenu->AppendSubMenu(shadingMenu,"&Shading");
+    auto* shadingDebugMenu=new wxMenu();
+    shadingDebugMenu->AppendCheckItem(IdDebugShowNormals,"Show Selected Vertex &Normals");
+    shadingDebugMenu->AppendRadioItem(IdDebugNormalRgb,"Normal as &RGB");
+    shadingDebugMenu->AppendRadioItem(IdDebugFlatNormals,"&Flat Normals");
+    shadingDebugMenu->AppendRadioItem(IdDebugSmoothNormals,"&Smooth Normals");
+    shadingDebugMenu->AppendRadioItem(IdDebugLightOnly,"&Light Only");
+    shadingDebugMenu->AppendRadioItem(IdDebugAmbientOnly,"&Ambient Only");
+    shadingDebugMenu->AppendRadioItem(IdDebugShadowFactor,"Shadow &Factor");
+    viewMenu->AppendSubMenu(shadingDebugMenu,"Shading &Debug");
     viewMenu->AppendCheckItem(IdToggleWireframeOverlay, "Wireframe &Overlay");
     viewMenu->AppendCheckItem(IdToggleIsolateSelected, "&Isolate Selected");
     viewMenu->Append(IdFrameSelected, "Frame &Selected");
@@ -370,6 +434,53 @@ void wxSDKEditorFrame::CreateMenus()
             ? viewport_->AreShadedMeshesEnabled() : viewport_->AreShadowsEnabled());
     },IdToggleShadedMeshes,IdToggleShadows);
     Bind(wxEVT_MENU,[this](wxCommandEvent& event){
+        const auto mode=event.GetId()==IdShadingUnlit?EditorSolidShadingMode::Unlit:
+            event.GetId()==IdShadingFlat?EditorSolidShadingMode::Flat:
+            event.GetId()==IdShadingSmooth?EditorSolidShadingMode::SmoothSolid:
+                EditorSolidShadingMode::SmoothSolidShadows;
+        viewport_->SetShadingMode(mode);
+        wxConfig config("wxSDKEditor");
+        config.Write(ShadingModeKey,static_cast<long>(mode));config.Flush();
+    },IdShadingUnlit,IdShadingSmoothShadows);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        const int first=IdShadingUnlit;
+        event.Check(event.GetId()-first==static_cast<int>(viewport_->ShadingMode()));
+    },IdShadingUnlit,IdShadingSmoothShadows);
+    Bind(wxEVT_MENU,[this](wxCommandEvent& event){
+        const auto debug=event.GetId()==IdDebugNormalRgb?EditorShadingDebugMode::NormalRgb:
+            event.GetId()==IdDebugFlatNormals?EditorShadingDebugMode::FlatNormals:
+            event.GetId()==IdDebugSmoothNormals?EditorShadingDebugMode::SmoothNormals:
+            event.GetId()==IdDebugLightOnly?EditorShadingDebugMode::LightOnly:
+            event.GetId()==IdDebugAmbientOnly?EditorShadingDebugMode::AmbientOnly:
+                EditorShadingDebugMode::ShadowFactor;
+        viewport_->SetShadingDebugMode(viewport_->ShadingDebugMode()==debug?
+            EditorShadingDebugMode::Off:debug);
+    },IdDebugNormalRgb,IdDebugShadowFactor);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        const int offset=event.GetId()-IdDebugNormalRgb+1;
+        event.Check(static_cast<int>(viewport_->ShadingDebugMode())==offset);
+    },IdDebugNormalRgb,IdDebugShadowFactor);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){viewport_->ToggleSelectedVertexNormals();},
+        IdDebugShowNormals);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(viewport_->AreSelectedVertexNormalsVisible());
+    },IdDebugShowNormals);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        viewport_->ToggleSpecular();wxConfig config("wxSDKEditor");
+        config.Write(StudioSpecularKey,viewport_->IsSpecularEnabled());config.Flush();
+    },IdToggleStudioSpecular);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(viewport_->IsSpecularEnabled());
+    },IdToggleStudioSpecular);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        viewport_->SetKeyLightFollowsCamera(!viewport_->KeyLightFollowsCamera());
+        wxConfig config("wxSDKEditor");
+        config.Write(KeyLightFollowsCameraKey,viewport_->KeyLightFollowsCamera());config.Flush();
+    },IdKeyLightFollowsCamera);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(viewport_->KeyLightFollowsCamera());
+    },IdKeyLightFollowsCamera);
+    Bind(wxEVT_MENU,[this](wxCommandEvent& event){
         EditorMouseLookSettings settings=viewport_->MouseLookSettings();
         if(event.GetId()==IdInvertHorizontalLook)
             settings.invertHorizontal=!settings.invertHorizontal;
@@ -398,6 +509,56 @@ void wxSDKEditorFrame::CreateMenus()
         viewport_->SetMouseLookSettings(settings);
         wxConfig config("wxSDKEditor");config.Write(MouseSensitivityKey,value);config.Flush();
     },IdMouseLookSensitivity);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        wxTextEntryDialog dialog(this,"Movement speed in world units per second (0.5 to 50):",
+            "Camera Movement Speed",wxString::Format("%.2f",viewport_->CameraMovementSpeed()));
+        if(dialog.ShowModal()!=wxID_OK) return;
+        double value=0.0;
+        if(!dialog.GetValue().ToDouble(&value)||value<0.5||value>50.0)
+        { dialogService_.Warning("Invalid movement speed","Enter a value from 0.5 through 50.");return; }
+        viewport_->SetCameraMovementSpeed(static_cast<float>(value));
+        SetStatusText(wxString::Format("Camera movement speed: %.2f units/s",value));
+    },IdCameraMovementSpeed);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){viewport_->ToggleSmallObjectCulling();},
+        IdSmallObjectCulling);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(viewport_->IsSmallObjectCullingEnabled());},IdSmallObjectCulling);
+    Bind(wxEVT_MENU,[this](wxCommandEvent& event){
+        const bool distance=event.GetId()==IdShadowCasterDistance;
+        const double current=distance?viewport_->ShadowCasterDistance():
+            viewport_->ShadowSmallObjectThreshold();
+        wxTextEntryDialog dialog(this,distance?
+            "Shadow caster distance (25 to 1000 world units):":
+            "Minimum shadow-caster radius (0 to 10 world units):",
+            "Shadow Performance",wxString::Format("%.2f",current));
+        if(dialog.ShowModal()!=wxID_OK)return;double value=0.0;
+        if(!dialog.GetValue().ToDouble(&value)||(distance?(value<25||value>1000):
+                (value<0||value>10)))
+        {dialogService_.Warning("Invalid shadow setting","Enter a value inside the displayed range.");return;}
+        if(distance)viewport_->SetShadowCasterDistance(static_cast<float>(value));
+        else viewport_->SetShadowSmallObjectThreshold(static_cast<float>(value));
+    },IdShadowCasterDistance,IdShadowSmallObjectThreshold);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        wxTextEntryDialog dialog(this,"Maximum shadow caster instances (64 to 4096):",
+            "Shadow Performance",wxString::Format("%zu",
+                viewport_->MaximumShadowCasterInstances()));
+        if(dialog.ShowModal()!=wxID_OK)return;long value=0;
+        if(!dialog.GetValue().ToLong(&value)||value<64||value>4096)
+        {dialogService_.Warning("Invalid shadow caster limit","Enter a value from 64 through 4096.");return;}
+        viewport_->SetMaximumShadowCasterInstances(static_cast<std::size_t>(value));
+    },IdMaximumShadowCasters);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){viewport_->TogglePerObjectSubmission();},
+        IdPerObjectSubmission);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(viewport_->IsPerObjectSubmissionEnabled());},IdPerObjectSubmission);
+    Bind(wxEVT_MENU,[this](wxCommandEvent& event){
+        if(event.GetId()==IdCameraSweepBenchmark) viewport_->StartCameraSweep(10.0);
+        else viewport_->StartFrameCapture(10.0);
+        SetStatusText("Capturing viewport frame statistics for 10 seconds...");
+    },IdCaptureFrameStatistics,IdCameraSweepBenchmark);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Enable(!viewport_->IsFrameCaptureActive());},
+        IdCaptureFrameStatistics,IdCameraSweepBenchmark);
     Bind(wxEVT_MENU, &wxSDKEditorFrame::OnToggleMoveSnap,
         this, IdToggleMoveSnap);
     Bind(wxEVT_UPDATE_UI, &wxSDKEditorFrame::OnUpdateMoveSnap,
@@ -491,6 +652,7 @@ void wxSDKEditorFrame::SetToolMode(EditorToolMode mode)
 
 void wxSDKEditorFrame::CreateWorkspace()
 {
+    EditorStartupPhaseScope auiTiming(EditorStartupPhase::AuiPaneCreation);
     auiManager_.SetManagedWindow(this);
 
     auto* treePanel = new wxPanel(this);
@@ -518,6 +680,17 @@ void wxSDKEditorFrame::CreateWorkspace()
             static_cast<double>(settings.sensitivity));
         settings.sensitivity = static_cast<float>(sensitivity);
         viewport_->SetMouseLookSettings(settings);
+        long shadingMode=static_cast<long>(EditorSolidShadingMode::SmoothSolidShadows);
+        config.Read(ShadingModeKey,&shadingMode,shadingMode);
+        if(shadingMode<static_cast<long>(EditorSolidShadingMode::Unlit)||
+            shadingMode>static_cast<long>(EditorSolidShadingMode::SmoothSolidShadows))
+            shadingMode=static_cast<long>(EditorSolidShadingMode::SmoothSolidShadows);
+        viewport_->SetShadingMode(static_cast<EditorSolidShadingMode>(shadingMode));
+        bool specular=true;config.Read(StudioSpecularKey,&specular,true);
+        if(viewport_->IsSpecularEnabled()!=specular) viewport_->ToggleSpecular();
+        bool followCamera=false;
+        config.Read(KeyLightFollowsCameraKey,&followCamera,false);
+        viewport_->SetKeyLightFollowsCamera(followCamera);
     }
     viewport_->SetSelectionHandler([this](const std::string& logicalPath) {
         treePresenter_->SelectLogicalPath(logicalPath);
@@ -612,12 +785,24 @@ void wxSDKEditorFrame::CreateWorkspace()
         output_->AppendText("\n" + wxString::FromUTF8(message) + "\n");
     });
     treePresenter_->InitializeDemo();
-    RestoreObjectLibraryConfiguration();
+    viewport_->SetAssetProgressHandler([this](
+        const EditorViewportAssetProgress& progress) {
+        geometryQueued_ = progress.geometryQueued;
+        geometryDecoded_ = progress.geometryDecoded;
+        gpuResident_ = progress.gpuResident;
+    });
+    viewport_->SetPerformanceReportHandler([this](const std::string& summary) {
+        SetStatusText("Viewport frame statistics captured (see Output).");
+        output_->AppendText("\n" + wxString::FromUTF8(summary) + "\n");
+    });
     SetToolMode(EditorToolMode::Select);
 }
 
 wxSDKEditorFrame::~wxSDKEditorFrame()
 {
+    closing_ = true;
+    backgroundTimer_.Stop();
+    objectLibraryIndexer_.Cancel();
     SaveLayout();
     if (editorTree_)
     {
@@ -683,7 +868,12 @@ void wxSDKEditorFrame::OnExit(wxCommandEvent&)
 void wxSDKEditorFrame::OnClose(wxCloseEvent& event)
 {
     if (ConfirmSaveChanges())
+    {
+        closing_ = true;
+        backgroundTimer_.Stop();
+        objectLibraryIndexer_.Cancel();
         event.Skip();
+    }
     else
         event.Veto();
 }
@@ -858,6 +1048,7 @@ void wxSDKEditorFrame::OnLoadObjectLibrary()
 bool wxSDKEditorFrame::ConfigureObjectLibraryRoot(
     const std::filesystem::path& dataRoot, bool persist, bool reportErrors)
 {
+    EditorStartupPhaseScope validationTiming(EditorStartupPhase::SdkRootValidation);
     std::error_code error;
     const std::filesystem::path canonical =
         std::filesystem::weakly_canonical(dataRoot, error);
@@ -881,32 +1072,24 @@ bool wxSDKEditorFrame::ConfigureObjectLibraryRoot(
             "No canonical _objects_ directory was found under the selected root.");
         return false;
     }
-    EditorObjectLibraryLoadStatistics statistics;
-    std::string reason;
-    if (!treePresenter_->LoadObjectLibrary(
-        libraryRoot, statistics, &reason)) {
-        if (reportErrors) dialogService_.Error("Object Library index failed", reason.c_str());
-        return false;
-    }
     if (persist)
     {
         wxConfig config("wxSDKEditor");
         config.Write(SdkDataRootKey, wxString(canonical.wstring()));
         config.Flush();
     }
-    objectLibraryBrowser_->SetLibrary(&treePresenter_->ObjectLibrary());
-    output_->AppendText(wxString::Format(
-        "\nObject Library: files=%zu entries=%zu supported=%zu partial=%zu malformed=%zu duplicates=%zu bytes_read=%llu\n",
-        statistics.filesScanned, statistics.entriesLoaded, statistics.supported,
-        statistics.partial, statistics.malformed, statistics.duplicateReferences,
-        static_cast<unsigned long long>(statistics.bytesRead)));
-    SetStatusText(wxString::Format("Object Library configured: %zu entries",
-        statistics.entriesLoaded));
+    const bool started = objectLibraryIndexer_.Request(libraryRoot);
+    const auto snapshot = objectLibraryIndexer_.Snapshot();
+    SetStatusText(wxString::Format("%s: %zu / %zu files",
+        EditorBackgroundStatusName(EditorBackgroundStatus::IndexingLibrary),
+        snapshot.filesIndexed, snapshot.totalEstimate));
+    if (started) output_->AppendText("\nObject Library indexing started.\n");
     return true;
 }
 
 void wxSDKEditorFrame::RestoreObjectLibraryConfiguration()
 {
+    EditorStartupPhaseScope configTiming(EditorStartupPhase::WxConfigRestore);
     wxConfig config("wxSDKEditor");
     wxString root;
     if (!config.Read(SdkDataRootKey, &root) || root.empty() ||
@@ -920,6 +1103,15 @@ void wxSDKEditorFrame::EnsureObjectLibraryForScene(
 {
     if (treePresenter_->ObjectLibrary().IsLoaded())
         return;
+    const auto index = objectLibraryIndexer_.Snapshot();
+    if (index.state == EditorObjectLibraryIndexState::ValidatingRoot ||
+        index.state == EditorObjectLibraryIndexState::IndexingLibrary)
+    {
+        SetStatusText("Resolving Scene: waiting for Object Library index");
+        return;
+    }
+    EditorStartupPhaseScope discoveryTiming(
+        EditorStartupPhase::ObjectLibraryRootDiscovery);
     std::vector<std::filesystem::path> candidates;
     std::error_code error;
     std::filesystem::path cursor = scenePath.parent_path();
@@ -962,8 +1154,91 @@ void wxSDKEditorFrame::EnsureObjectLibraryForScene(
 
 void wxSDKEditorFrame::OnClearObjectLibrary()
 {
+    objectLibraryIndexer_.Cancel();
     treePresenter_->ClearObjectLibrary();
     objectLibraryBrowser_->SetLibrary(nullptr);
+}
+
+void wxSDKEditorFrame::OnFirstIdle(wxIdleEvent& event)
+{
+    GetEditorStartupTimeline().RecordOnce(EditorStartupPhase::FirstEventLoopIdle,
+        0.0);
+    Unbind(wxEVT_IDLE, &wxSDKEditorFrame::OnFirstIdle, this);
+    ReportNewStartupTimings();
+    event.Skip();
+}
+
+void wxSDKEditorFrame::ReportNewStartupTimings()
+{
+    if (!output_) return;
+    const auto timings = GetEditorStartupTimeline().Snapshot();
+    while (reportedStartupTimings_ < timings.size())
+    {
+        const auto& timing = timings[reportedStartupTimings_++];
+        output_->AppendText(wxString::Format("\nStartup phase: %s = %.2f ms",
+            EditorStartupPhaseName(timing.phase), timing.milliseconds));
+    }
+}
+
+void wxSDKEditorFrame::UpdateBackgroundStatus()
+{
+    const auto index = objectLibraryIndexer_.Snapshot();
+    if (index.state == EditorObjectLibraryIndexState::ValidatingRoot)
+        SetStatusText("Validating Root");
+    else if (index.state == EditorObjectLibraryIndexState::IndexingLibrary)
+        SetStatusText(wxString::Format("Indexing Library: %zu / %zu files",
+            index.filesIndexed, index.totalEstimate));
+    else if (geometryDecoded_ < geometryQueued_)
+    {
+        SetStatusText(wxString::Format(
+            "Decoding Geometry: %zu / %zu; GPU resident: %zu",
+            geometryDecoded_, geometryQueued_, gpuResident_));
+        geometryReadyReported_ = false;
+    }
+    else if (!geometryReadyReported_ && geometryQueued_ != 0)
+    {
+        // Report completion once; the in-progress text would otherwise stay.
+        SetStatusText(wxString::Format(
+            "Geometry decoded: %zu / %zu; GPU resident: %zu",
+            geometryDecoded_, geometryQueued_, gpuResident_));
+        geometryReadyReported_ = true;
+    }
+}
+
+void wxSDKEditorFrame::OnBackgroundTimer(wxTimerEvent&)
+{
+    if (closing_) return;
+    EditorObjectLibrary library;
+    EditorObjectLibraryLoadStatistics statistics;
+    std::string reason;
+    std::size_t generation = 0;
+    if (objectLibraryIndexer_.TakeCompleted(library, statistics, reason,
+            generation))
+    {
+        const auto snapshot = objectLibraryIndexer_.Snapshot();
+        if (snapshot.state == EditorObjectLibraryIndexState::Ready &&
+            treePresenter_->InstallObjectLibrary(std::move(library),
+                statistics, &reason))
+        {
+            objectLibraryBrowser_->SetLibrary(&treePresenter_->ObjectLibrary());
+            output_->AppendText(wxString::Format(
+                "\nObject Library indexed: files=%zu entries=%zu supported=%zu partial=%zu malformed=%zu duplicates=%zu bytes_read=%llu generation=%zu\n",
+                statistics.filesScanned, statistics.entriesLoaded,
+                statistics.supported, statistics.partial, statistics.malformed,
+                statistics.duplicateReferences,
+                static_cast<unsigned long long>(statistics.bytesRead), generation));
+            SetStatusText(wxString::Format("Ready: %zu Object Library entries",
+                statistics.entriesLoaded));
+        }
+        else if (snapshot.state == EditorObjectLibraryIndexState::Failed)
+        {
+            SetStatusText("Failed: Object Library index");
+            output_->AppendText("\nObject Library indexing failed: " +
+                wxString::FromUTF8(reason) + "\n");
+        }
+    }
+    UpdateBackgroundStatus();
+    ReportNewStartupTimings();
 }
 
 void wxSDKEditorFrame::OnObjectLibrarySummary(wxCommandEvent&)

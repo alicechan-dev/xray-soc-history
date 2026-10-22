@@ -1,5 +1,9 @@
 # wxSDKEditor Static Mesh Decoder
 
+The decoder now reads mesh flags and chunk `0x1013` smoothing groups and builds
+a separate smoothing-compatible corner-normal render stream while retaining
+source positions and triangle indices for provenance.
+
 The wx-free `EditorStaticMeshDecoder` reads only build-1935 static mesh version
 `0x0011`. It follows `Editors/ECore/Editor/EditMeshIO.cpp`: object chunk
 `0x0910` contains numbered meshes, `0x1005` stores a 32-bit vertex count,

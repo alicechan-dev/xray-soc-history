@@ -42,7 +42,7 @@ struct EditorRenderOverlayOptions
     bool glowMarkers = true;
     bool lightMarkers = true;
     bool unsupportedBounds = true;
-    bool objectBounds = true;
+    bool objectBounds = false;
     bool depthTestRuntimeMarkers = true;
     bool grid = true;
     bool gizmo = false;

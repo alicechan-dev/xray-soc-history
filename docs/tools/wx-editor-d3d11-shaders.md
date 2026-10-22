@@ -1,4 +1,11 @@
-# D3D11 Flat Shaders
+# D3D11 Solid Shaders
+
+The mesh shader contract is `POSITION@0` and `NORMAL@12`, stride 24. The vertex
+shader outputs world position, normalized inverse-transpose world normal, clip
+position, and light-space shadow position. The pixel shader selects unlit,
+derivative flat, or interpolated smooth normals and applies hemisphere,
+directional, optional specular, selection tint, and optional direct-light
+shadow attenuation.
 
 The first backend embeds and compiles a small audited HLSL pair. The vertex
 format is only three `float` position values and indices remain `uint32`.

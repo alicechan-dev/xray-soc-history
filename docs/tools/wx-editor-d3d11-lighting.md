@@ -1,5 +1,10 @@
 # wxSDKEditor D3D11 lighting
 
+Lighting now uses sky/ground hemisphere fill, wrapped directional diffuse, and
+optional subtle specular. This preserves curvature with shadows disabled. The
+key light is a world-fixed sun by default; see
+[Studio Lighting](wx-editor-studio-lighting.md).
+
 The standalone wx D3D11 backend renders neutral editor colors with one fixed
 directional light, 0.32 ambient intensity, and 0.82 Lambert diffuse intensity.
 Selected objects retain an orange semantic tint. `Shaded Mesh Preview` can

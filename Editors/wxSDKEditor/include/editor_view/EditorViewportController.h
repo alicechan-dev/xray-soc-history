@@ -51,6 +51,13 @@ public:
     void ToggleGrid();
     void ResetCamera();
     void FrameCameraOn(float x, float y, float z, float radius);
+    void SetMovementSpeed(float speed);
+    float MovementSpeed() const { return state_.camera.movementSpeed; }
+    // Sets the current and target orientation together (no smoothing lag).
+    void SetCameraOrientation(float yaw, float pitch);
+    // True while held keys, smoothed rotation or decaying velocity still
+    // move the camera; the viewport renders continuously only then.
+    bool IsAnimating() const;
     void SetMouseLookSettings(EditorMouseLookSettings settings);
     const EditorMouseLookSettings& MouseLookSettings() const
     { return mouseLookSettings_; }
@@ -74,6 +81,11 @@ private:
     bool up_ = false;
     bool down_ = false;
     bool haveMousePosition_ = false;
+    float targetYaw_ = 0.0f;
+    float targetPitch_ = 0.0f;
+    float velocityX_ = 0.0f;
+    float velocityY_ = 0.0f;
+    float velocityZ_ = 0.0f;
     EditorMouseLookSettings mouseLookSettings_;
     std::function<std::string(int, int)> pickHandler_;
 };

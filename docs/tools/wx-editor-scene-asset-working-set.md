@@ -8,7 +8,8 @@ open scene.
 
 The lawful production audit found 627 catalog assets, 562 assets used across
 17 scenes, and 65 unused assets. `l01_escape.level` uses 114 unique static
-assets. The largest scene uses 125 unique assets and an estimated 23,852,952
+assets, instanced 3,263 times (see
+[Render Batching](wx-editor-render-batching.md)). The largest scene uses 125 unique assets and an estimated 23,852,952
 bytes of position/index data.
 
 The set is session-only and rebuilds whenever render-scene submission or the

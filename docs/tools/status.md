@@ -1,5 +1,18 @@
 # Tools and SDK Status
 
+The wx-only D3D11 viewport now instances repeated static meshes from cached
+scene records: on `l01_escape`, 820 visible instances take 49.5 instead of
+820 main draws, and 1,034 shadow casters take 71.8 instead of 1,034 shadow
+draws, from one instance-buffer map per frame. Geometry decodes on a
+background worker, and the camera renders at display rate while moving. The
+key light is a world-fixed sun with light-space texel snapping. The 2048x2048
+shadow map is unchanged. See
+[Camera Motion Performance](wx-editor-camera-motion-performance.md).
+
+The wx-only D3D11 viewport now supports build-1935 smoothing-group-aware Smooth
+Solid clay shading with hemisphere/key/specular studio lighting and shadows as
+an independent option. No historical material/runtime linkage was added.
+
 The standalone wxSDKEditor viewport now has conventional configurable
 mouse-look, yaw-relative movement, generated-normal Lambert shading,
 directional PCF shadows, persistent SDK data-root configuration, and automatic

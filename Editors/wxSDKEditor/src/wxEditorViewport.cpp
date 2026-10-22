@@ -4,8 +4,15 @@
 #include "editor_view/EditorTreePreviewAdapter.h"
 #include "editor_render/EditorRenderAssetRegistry.h"
 #include "editor_render/EditorRenderGeometryCache.h"
+#include "editor_render/EditorStaticMeshPicking.h"
+#include "editor_app/EditorStartupTimeline.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <unordered_map>
 #include <utility>
 #include <wx/dcbuffer.h>
 #include <wx/dcclient.h>
@@ -33,6 +40,55 @@ EditorViewportMouseButton MapButton(int button)
     if (button == wxMOUSE_BTN_MIDDLE)
         return EditorViewportMouseButton::Middle;
     return EditorViewportMouseButton::Left;
+}
+
+double Milliseconds(std::chrono::steady_clock::time_point start,
+    std::chrono::steady_clock::time_point end)
+{
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+double SecondsNow()
+{
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+EditorRenderPoint3D TransformSolidPoint(const EditorGeometryPosition& source,
+    const EditorTransform& transform)
+{
+    float x=source.x*transform.sx,y=source.y*transform.sy,z=source.z*transform.sz;
+    const float cz=std::cos(transform.roll),sz=std::sin(transform.roll);
+    const float rzX=x*cz-y*sz,rzY=x*sz+y*cz;x=rzX;y=rzY;
+    const float cx=std::cos(transform.pitch),sx=std::sin(transform.pitch);
+    const float rxY=y*cx-z*sx,rxZ=y*sx+z*cx;y=rxY;z=rxZ;
+    const float cy=std::cos(transform.yaw),sy=std::sin(transform.yaw);
+    const float ryX=x*cy+z*sy,ryZ=-x*sy+z*cy;x=ryX;z=ryZ;
+    return {x+transform.x,y+transform.y,z+transform.z};
+}
+
+bool IsSceneInstanceVisible(const EditorRenderInstance& instance,
+    const EditorViewportState& state, float& distance)
+{
+    const EditorWireframeWorldBounds bounds=
+        ComputeEditorWireframeWorldBounds(instance);
+    if(!bounds.valid||state.width<=0||state.height<=0) return false;
+    const EditorWireframeCamera camera=MakeEditorWireframeCamera(state);
+    const EditorWireframeCameraBasis basis=ComputeEditorWireframeCameraBasis(camera);
+    const float dx=bounds.center.x-camera.x,dy=bounds.center.y-camera.y,
+        dz=bounds.center.z-camera.z;
+    const float x=dx*basis.right.x+dy*basis.right.y+dz*basis.right.z;
+    const float y=dx*basis.up.x+dy*basis.up.y+dz*basis.up.z;
+    const float z=dx*basis.forward.x+dy*basis.forward.y+dz*basis.forward.z;
+    distance=z;
+    if(z+bounds.radius<camera.nearPlane||z-bounds.radius>camera.farPlane)
+        return false;
+    const float tanY=std::tan(camera.verticalFovDegrees*3.14159265358979323846f/360.0f);
+    const float tanX=tanY*static_cast<float>(state.width)/
+        static_cast<float>((std::max)(1,state.height));
+    const float depth=(std::max)(z,camera.nearPlane);
+    return std::fabs(x)<=depth*tanX+bounds.radius&&
+        std::fabs(y)<=depth*tanY+bounds.radius;
 }
 }
 
@@ -65,6 +121,7 @@ wxEditorViewport::wxEditorViewport(wxWindow* parent) :
     Bind(wxEVT_KEY_DOWN, &wxEditorViewport::OnKeyDown, this);
     Bind(wxEVT_KEY_UP, &wxEditorViewport::OnKeyUp, this);
     Bind(wxEVT_TIMER, &wxEditorViewport::OnTimer, this);
+    Bind(wxEVT_IDLE, &wxEditorViewport::OnIdle, this);
     timer_.Start(33);
 }
 
@@ -180,6 +237,8 @@ void wxEditorViewport::ToggleBackfaceCulling()
 
 void wxEditorViewport::SetBackend(EditorViewportBackend backend)
 {
+    // Frame intervals restart with the new backend instead of spanning it.
+    lastPaint_ = {};
     if (backend == EditorViewportBackend::SoftwareDiagnostic)
     {
         d3dRenderer_.Shutdown();
@@ -195,7 +254,13 @@ void wxEditorViewport::SetBackend(EditorViewportBackend backend)
 void wxEditorViewport::ToggleFilledMeshes()
 { d3dOptions_.filledMeshes = !d3dOptions_.filledMeshes; Refresh(false); }
 void wxEditorViewport::ToggleShadedMeshes()
-{ d3dOptions_.shadedMeshes = !d3dOptions_.shadedMeshes; Refresh(false); }
+{
+    d3dOptions_.shadedMeshes = !d3dOptions_.shadedMeshes;
+    if(d3dOptions_.shadedMeshes &&
+        d3dOptions_.shadingMode==EditorSolidShadingMode::Unlit)
+        d3dOptions_.shadingMode=EditorSolidShadingMode::SmoothSolidShadows;
+    Refresh(false);
+}
 void wxEditorViewport::ToggleShadows()
 { d3dOptions_.shadows = !d3dOptions_.shadows; Refresh(false); }
 void wxEditorViewport::ToggleWireframeOverlay()
@@ -220,18 +285,96 @@ bool wxEditorViewport::EnsureD3D11()
 
 void wxEditorViewport::PrepareActiveSceneGeometry()
 {
-    if (!renderAssets_ || !geometryCache_ || !geometryCache_->IsBound()) return;
+    std::vector<EditorAssetWorkRequest> requests;
+    if (!renderAssets_ || !geometryCache_ || !geometryCache_->IsBound())
+    {
+        geometryWorkQueue_.Cancel();
+        geometryWorkGeneration_ = geometryWorkQueue_.Statistics().generation;
+        decodeWorker_.Cancel(geometryWorkGeneration_);
+        ReportAssetProgress();
+        return;
+    }
+    const auto started = std::chrono::steady_clock::now();
     EditorRenderAssetWorkingSet set;
     set.Rebuild(renderScene_, *renderAssets_);
+    struct Priority { bool visible=false; float distance=std::numeric_limits<float>::max(); };
+    std::unordered_map<std::string,Priority> priorities;
+    for(const auto& instance:renderScene_.Instances())
+    {
+        if(instance.assetId.empty()||!instance.visible) continue;
+        float distance=0.0f;
+        const bool visible=IsSceneInstanceVisible(instance,controller_.State(),distance);
+        auto& priority=priorities[instance.assetId];
+        priority.visible=priority.visible||visible;
+        if(visible) priority.distance=(std::min)(priority.distance,distance);
+    }
     for (const auto& entry : set.Entries())
     {
         if (!entry.staticGeometry) continue;
-        if (const EditorRenderObjectAsset* asset = renderAssets_->Find(entry.assetId))
-        {
-            std::string ignored;
-            geometryCache_->Request(*asset, &ignored);
-        }
+        if(geometryCache_->Find(entry.assetId)) continue;
+        const auto found=priorities.find(entry.assetId);
+        const bool visible=found!=priorities.end()&&found->second.visible;
+        const float distance=visible?found->second.distance:
+            std::numeric_limits<float>::max();
+        requests.push_back({entry.assetId,entry.selected,visible,distance});
     }
+    geometryWorkGeneration_ = geometryWorkQueue_.Replace(std::move(requests));
+    decodeWorker_.Cancel(geometryWorkGeneration_);
+    GetEditorStartupTimeline().RecordOnce(
+        EditorStartupPhase::ActiveSceneWorkingSet,
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - started).count());
+    ReportAssetProgress();
+}
+
+void wxEditorViewport::ProcessGeometryDecodeBatch()
+{
+    const auto started = std::chrono::steady_clock::now();
+    if (!renderAssets_ || !geometryCache_ || !geometryCache_->IsBound()) return;
+    // Decoding (file read, parse, normal generation) runs on the worker; the
+    // UI thread only stores finished results.  The largest l01_escape assets
+    // take seconds to decode, which froze camera input when done here.
+    bool stored = false;
+    for (EditorGeometryDecodeResult& result : decodeWorker_.Collect())
+    {
+        if (result.generation != geometryWorkGeneration_ ||
+            result.libraryRoot != geometryCache_->Root() ||
+            !renderAssets_->Find(result.asset.assetId))
+            continue;
+        std::string ignored;
+        geometryCache_->Store(result.asset, result.status, std::move(result.geometry),
+            std::move(result.reason), &ignored);
+        GetEditorStartupTimeline().RecordOnce(EditorStartupPhase::GeometryDecoding,
+            result.milliseconds);
+        stored = true;
+    }
+    constexpr std::size_t MaximumDecodesInFlight = 2;
+    while (decodeWorker_.InFlight() < MaximumDecodesInFlight)
+    {
+        const std::vector<std::string> next =
+            geometryWorkQueue_.Pop(1, geometryWorkGeneration_);
+        if (next.empty()) break;
+        const EditorRenderObjectAsset* asset = renderAssets_->Find(next.front());
+        if (!asset || geometryCache_->Contains(asset->assetId)) continue;
+        decodeWorker_.Submit(geometryWorkGeneration_, geometryCache_->Root(), *asset,
+            geometryCache_->DecoderLimits());
+    }
+    assetWorkMilliseconds_ = Milliseconds(started, std::chrono::steady_clock::now());
+    if (stored) Refresh(false);
+    ReportAssetProgress();
+}
+
+void wxEditorViewport::ReportAssetProgress()
+{
+    if (!assetProgressHandler_) return;
+    const auto& queue = geometryWorkQueue_.Statistics();
+    EditorViewportAssetProgress progress;
+    progress.sceneGeneration = queue.generation;
+    progress.geometryQueued = queue.queued;
+    const std::size_t inFlight = decodeWorker_.InFlight();
+    progress.geometryDecoded = queue.completed > inFlight ? queue.completed - inFlight : 0;
+    progress.gpuResident = d3dRenderer_.Diagnostics().residentAssets;
+    assetProgressHandler_(progress);
 }
 
 bool wxEditorViewport::FrameSelected()
@@ -313,9 +456,17 @@ void wxEditorViewport::SetPlacementDescriptor(
 
 void wxEditorViewport::OnPaint(wxPaintEvent&)
 {
+    const auto firstFrameStarted = std::chrono::steady_clock::now();
     wxPaintDC dc(this);
+    // Every presented frame advances the camera to "now".  Advancing only in
+    // the timer/idle paths let mouse-move repaints present duplicate views
+    // between vsyncs, which made manual mouse-look judder.
+    AdvanceCamera();
+    const auto previewStarted = std::chrono::steady_clock::now();
     const EditorViewportState& state = controller_.State();
     controller_.Render();
+    const double previewMilliseconds = Milliseconds(previewStarted,
+        std::chrono::steady_clock::now());
     bool d3dFrame = backend_ == EditorViewportBackend::Direct3D11 &&
         EnsureD3D11();
     if (d3dFrame)
@@ -323,11 +474,53 @@ void wxEditorViewport::OnPaint(wxPaintEvent&)
         d3dOptions_.backfaceCulling = backfaceCulling_;
         overlayOptions_.grid=state.gridVisible;
         overlayOptions_.gizmo=toolMode_==EditorToolMode::Move;
-        const EditorRenderOverlayBatch overlay=BuildEditorRenderOverlay(
+        const auto overlayStarted=std::chrono::steady_clock::now();
+        EditorRenderOverlayBatch overlay=BuildEditorRenderOverlay(
             previewScene_,renderScene_,MakeEditorRenderFrameContext(state),
             overlayOptions_);
+        const double overlayBuildMilliseconds = Milliseconds(overlayStarted,
+            std::chrono::steady_clock::now());
+        if(renderer_.AssetDiagnosticsVisible())
+            AppendPerformanceLabels(overlay);
+        if(d3dOptions_.showSelectedVertexNormals && geometryCache_)
+        {
+            constexpr std::size_t MaximumNormalLines=256;
+            for(const auto& instance:renderScene_.Instances())
+            {
+                if(!instance.selected) continue;
+                const auto* geometry=geometryCache_->Find(instance.assetId);
+                std::array<float,9> normalMatrix{};
+                if(!geometry||!ComputeEditorNormalMatrix(instance.transform,normalMatrix))
+                    break;
+                std::size_t emitted=0;
+                for(const auto& mesh:geometry->meshes)
+                    for(const auto& vertex:mesh.buffer.renderVertices)
+                    {
+                        if(emitted>=MaximumNormalLines) break;
+                        EditorGeometryNormal normal;
+                        if(!TransformEditorNormal(normalMatrix,vertex.normal,normal)) continue;
+                        const auto first=TransformSolidPoint(vertex.position,instance.transform);
+                        EditorRenderLine3D line;line.first=first;
+                        line.second={first.x+normal.x*0.20f,first.y+normal.y*0.20f,
+                            first.z+normal.z*0.20f};
+                        line.style=EditorRenderOverlayStyle::Selected;
+                        line.depthTest=true;line.selected=true;
+                        overlay.lines.push_back(line);++emitted;
+                    }
+                break;
+            }
+        }
         if (d3dRenderer_.Render(state, d3dOptions_,overlay))
+        {
+            RecordFrameSample(firstFrameStarted, previewMilliseconds,
+                overlayBuildMilliseconds);
+            GetEditorStartupTimeline().RecordOnce(
+                EditorStartupPhase::FirstViewportFrame,
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - firstFrameStarted).count());
+            ReportAssetProgress();
             return;
+        }
         else
         {
             d3dRenderer_.Shutdown();
@@ -358,7 +551,7 @@ void wxEditorViewport::OnPaint(wxPaintEvent&)
     if (!d3dFrame && wireframeVisible_ && renderAssets_ && geometryCache_)
         wireframeFrame_ = wireframeRenderer_.Render(renderScene_,
             *renderAssets_, *geometryCache_,
-            MakeEditorWireframeCamera(state), backfaceCulling_);
+            MakeEditorWireframeCamera(state), backfaceCulling_, {}, false);
     else
         wireframeFrame_ = {};
     for (const EditorWireframeLine& line : wireframeFrame_.lines)
@@ -434,13 +627,25 @@ void wxEditorViewport::OnPaint(wxPaintEvent&)
     {
         const auto& value = d3dRenderer_.Diagnostics();
         dc.DrawText(wxString::Format(
-            "D3D11: %s frame=%.2fms workset=%zu resident=%zu uploads=%zu draws=%zu shaded=%zu triangles=%zu shadow=%zu/%zu@%zu fallback=%zu",
+            "D3D11: %s frame=%.2fms workset=%zu resident=%zu uploads=%zu draws=%zu shaded=%zu triangles=%zu shadow=%s casters=%zu receivers=%zu draws=%zu map=%zu world=%.0f texel=%.3f fallback=%zu",
             wxString::FromUTF8(value.status), value.cpuFrameMilliseconds,
             value.workingSetAssets, value.residentAssets,
             value.uploadsThisFrame, value.drawCalls, value.shadedInstances,
-            value.trianglesSubmitted, value.shadowCasters,
-            value.shadowDrawCalls, value.shadowMapSize,
+            value.trianglesSubmitted,value.shadowsEnabled?"on":"off",
+            value.shadowCasters,value.shadowReceivers,
+            value.shadowDrawCalls,value.shadowMapSize,value.shadowWorldSize,
+            value.shadowTexelWorldSize,
             value.fallbackBounds), 12, 114);
+        if(value.selectedNormalCount)
+            dc.DrawText(wxString::Format(
+                "Normals: count=%zu distinct=%zu zero=%zu min=(%.2f,%.2f,%.2f) max=(%.2f,%.2f,%.2f) avg=(%.2f,%.2f,%.2f) %s",
+                value.selectedNormalCount,value.selectedDistinctNormalDirections,
+                value.selectedZeroLengthNormals,value.selectedNormalMinimum.x,
+                value.selectedNormalMinimum.y,value.selectedNormalMinimum.z,
+                value.selectedNormalMaximum.x,value.selectedNormalMaximum.y,
+                value.selectedNormalMaximum.z,value.selectedNormalAverage.x,
+                value.selectedNormalAverage.y,value.selectedNormalAverage.z,
+                wxString::FromUTF8(value.normalInputLayout)),12,134);
     }
     else if (wireframeVisible_)
         dc.DrawText(wxString::Format(
@@ -506,6 +711,9 @@ void wxEditorViewport::OnSize(wxSizeEvent& event)
 {
     const wxSize size = event.GetSize();
     controller_.OnResize(size.GetWidth(), size.GetHeight());
+    // Minimized or resizing windows draw nothing; do not count that gap as
+    // a frame interval.
+    lastPaint_ = {};
     if (d3dRenderer_.IsInitialized())
     {
         std::string reason;
@@ -529,6 +737,8 @@ void wxEditorViewport::OnEraseBackground(wxEraseEvent&)
 void wxEditorViewport::OnDestroy(wxWindowDestroyEvent& event)
 {
     timer_.Stop();
+    geometryWorkQueue_.Cancel();
+    decodeWorker_.Stop();
     if (HasCapture())
         ReleaseMouse();
     d3dRenderer_.Shutdown();
@@ -653,8 +863,15 @@ void wxEditorViewport::OnMouseButton(wxMouseEvent& event)
             renderer_.SetActiveGizmoAxis(axis);
         }
         else if (selectionHandler_)
-            selectionHandler_(controller_.OnPrimaryClick(
-                event.GetX(), event.GetY()));
+        {
+            const EditorStaticMeshPickResult meshPick = geometryCache_
+                ? PickEditorStaticMesh(renderScene_,*geometryCache_,
+                    controller_.State(),static_cast<float>(event.GetX()),
+                    static_cast<float>(event.GetY()))
+                : EditorStaticMeshPickResult{};
+            selectionHandler_(meshPick.hit ? meshPick.logicalPath :
+                controller_.OnPrimaryClick(event.GetX(),event.GetY()));
+        }
         }
     }
     else if (!pressed && left && moveGizmo_.Active())
@@ -736,8 +953,204 @@ void wxEditorViewport::OnKeyUp(wxKeyEvent& event)
     event.Skip();
 }
 
+void wxEditorViewport::AdvanceCamera()
+{
+    // Camera time is wall-clock based, so the timer and the idle loop can
+    // both advance it without changing motion speed.
+    const auto now=std::chrono::steady_clock::now();
+    double delta=0.033;
+    if(lastTimerTick_.time_since_epoch().count()!=0)
+        delta=std::chrono::duration<double>(now-lastTimerTick_).count();
+    lastTimerTick_=now;
+    delta=(std::clamp)(delta,0.0,0.10);
+    controller_.Tick(delta);
+    if(cameraSweepActive_)
+    {
+        const double fraction=(std::min)(1.0,
+            (SecondsNow()-cameraSweepStartSeconds_)/cameraSweepSeconds_);
+        controller_.SetCameraOrientation(cameraSweepStartYaw_+
+            static_cast<float>(360.0*fraction),cameraSweepPitch_);
+        if(fraction>=1.0) cameraSweepActive_=false;
+    }
+    controllerUpdateMilliseconds_=Milliseconds(now,std::chrono::steady_clock::now());
+}
+
 void wxEditorViewport::OnTimer(wxTimerEvent&)
 {
-    controller_.Tick(0.033);
+    ProcessGeometryDecodeBatch();
     Refresh(false);
+}
+
+void wxEditorViewport::OnIdle(wxIdleEvent& event)
+{
+    event.Skip();
+    // While the camera moves, paint as soon as input is drained; Present
+    // waits for vertical blank, so this runs at the display refresh rate
+    // instead of the 33 ms timer.  Idle viewports fall back to the timer.
+    if(backend_!=EditorViewportBackend::Direct3D11||!d3dRenderer_.IsInitialized()||
+        !IsShownOnScreen()||d3dRenderer_.Diagnostics().presentOccluded||
+        !(controller_.IsAnimating()||cameraSweepActive_))
+        return;
+    if(lastPaint_.time_since_epoch().count()!=0&&
+        Milliseconds(lastPaint_,std::chrono::steady_clock::now())<2.0)
+    {
+        // Guard against a present that returns without waiting.
+        wxMilliSleep(1);
+        event.RequestMore();
+        return;
+    }
+    Refresh(false);
+    Update();
+    event.RequestMore();
+}
+
+void wxEditorViewport::TogglePerObjectSubmission()
+{
+    d3dOptions_.submissionMode=IsPerObjectSubmissionEnabled()?
+        EditorD3D11SubmissionMode::Instanced:
+        EditorD3D11SubmissionMode::PerObjectDiagnostic;
+    Refresh(false);
+}
+
+std::string wxEditorViewport::CaptureLabel(const char* kind) const
+{
+    return std::string(kind)+" ["+(IsPerObjectSubmissionEnabled()?
+        "per-object":"instanced")+", shadows "+
+        (d3dOptions_.shadows?"on":"off")+", small-cull "+
+        (d3dOptions_.smallObjectCulling?"on":"off")+", "+
+        std::to_string(controller_.State().width)+"x"+
+        std::to_string(controller_.State().height)+"]";
+}
+
+void wxEditorViewport::StartFrameCapture(double seconds)
+{
+    cameraSweepActive_=false;
+    // Measure the first interval from the capture start, not from whatever
+    // paint happened before it.
+    lastPaint_=std::chrono::steady_clock::now();
+    frameCapture_.Begin(CaptureLabel("Frame capture"),seconds,SecondsNow());
+    Refresh(false);
+}
+
+void wxEditorViewport::StartCameraSweep(double seconds)
+{
+    cameraSweepSeconds_=(std::max)(1.0,seconds);
+    cameraSweepStartSeconds_=SecondsNow();
+    cameraSweepStartYaw_=controller_.State().camera.yaw;
+    cameraSweepPitch_=controller_.State().camera.pitch;
+    cameraSweepActive_=true;
+    lastPaint_=std::chrono::steady_clock::now();
+    frameCapture_.Begin(CaptureLabel("Camera sweep 360 deg"),cameraSweepSeconds_,
+        cameraSweepStartSeconds_);
+    Refresh(false);
+}
+
+void wxEditorViewport::RecordFrameSample(
+    std::chrono::steady_clock::time_point paintStarted,
+    double previewMilliseconds, double overlayBuildMilliseconds)
+{
+    const auto& d=d3dRenderer_.Diagnostics();
+    EditorFrameSample sample;
+    // Unknown after a reset (resize, minimize, backend switch): excluded from
+    // the distributions, which ignore non-finite values.
+    sample.intervalMilliseconds=lastPaint_.time_since_epoch().count()!=0?
+        Milliseconds(lastPaint_,paintStarted):std::numeric_limits<double>::quiet_NaN();
+    lastPaint_=paintStarted;
+    sample.controllerMilliseconds=controllerUpdateMilliseconds_;
+    sample.assetWorkMilliseconds=assetWorkMilliseconds_;
+    sample.previewMilliseconds=previewMilliseconds;
+    sample.overlayBuildMilliseconds=overlayBuildMilliseconds;
+    sample.rendererMilliseconds=d.cpuFrameMilliseconds;
+    sample.mainCullMilliseconds=d.mainCullMilliseconds;
+    sample.mainBatchMilliseconds=d.mainBatchMilliseconds;
+    sample.shadowSelectionMilliseconds=d.shadowSelectionMilliseconds;
+    sample.shadowBatchMilliseconds=d.shadowBatchMilliseconds;
+    sample.geometryUploadMilliseconds=d.geometryUploadMilliseconds;
+    sample.instanceUploadMilliseconds=d.instanceUploadMilliseconds;
+    sample.shadowSubmissionMilliseconds=d.shadowSubmissionMilliseconds;
+    sample.mainSubmissionMilliseconds=d.mainSubmissionMilliseconds+
+        d.wireframeSubmissionMilliseconds;
+    sample.overlayDrawMilliseconds=d.overlayLineMilliseconds;
+    sample.labelMilliseconds=d.labelMilliseconds;
+    sample.presentMilliseconds=d.presentMilliseconds;
+    if(d.gpuTimingValid)
+    {
+        sample.gpuFrameMilliseconds=d.gpuFrameMilliseconds;
+        sample.gpuShadowMilliseconds=d.gpuShadowMilliseconds;
+        sample.gpuMainMilliseconds=d.gpuMainMilliseconds;
+    }
+    sample.instancesDrawn=d.instancesDrawn;
+    sample.mainDrawCalls=d.mainInstancedDrawCalls;
+    sample.shadowDrawCalls=d.shadowDrawCalls;
+    sample.shadowCasters=d.shadowCasters;
+    sample.triangles=d.trianglesSubmitted;
+    sample.shadowTriangles=d.shadowTrianglesSubmitted;
+    sample.geometryUploads=d.uploadsThisFrame;
+    sample.instanceMaps=d.instanceMaps;
+    sample.cameraOnly=d.cameraOnlyFrame;
+    sample.paintMilliseconds=Milliseconds(paintStarted,std::chrono::steady_clock::now());
+    frameHistory_.Add(sample);
+    if(frameCapture_.Add(sample,SecondsNow()))
+    {
+        cameraSweepActive_=false;
+        if(performanceReportHandler_) performanceReportHandler_(frameCapture_.Summary());
+    }
+}
+
+void wxEditorViewport::AppendPerformanceLabels(EditorRenderOverlayBatch& overlay) const
+{
+    // Values describe the previous completed frame; the label texture is part
+    // of the frame being built.  The line count is fixed and small.
+    const auto& d=d3dRenderer_.Diagnostics();
+    const auto interval=frameHistory_.Interval();
+    const auto paint=frameHistory_.Paint();
+    const auto gpu=frameHistory_.Gpu();
+    // Short lines so the overlay stays readable in a narrow docked viewport.
+    std::vector<std::string> lines;
+    const auto add=[&lines](const wxString& text){ lines.push_back(text.ToStdString()); };
+    add(wxString::Format("%s | %s | camera-only %s",wxString::FromUTF8(d.status),
+        IsPerObjectSubmissionEnabled()?"per-object A/B":
+            (d.usingFallbackInstancing?"instanced (chunk fallback)":"instanced"),
+        d.cameraOnlyFrame?"yes":"no"));
+    add(wxString::Format("Last %zu frames: interval avg %.1f p95 %.1f max %.1f ms",
+        frameHistory_.Count(),interval.average,interval.p95,interval.maximum));
+    add(wxString::Format("Paint avg %.2f p95 %.2f | GPU avg %.2f p95 %.2f ms",
+        paint.average,paint.p95,gpu.average,gpu.p95));
+    add(wxString::Format("Scene %zu -> %zu mesh records, %zu assets",
+        d.totalSceneInstances,d.meshRecords,d.recordAssets));
+    add(wxString::Format("Drawn %zu in %zu draws, largest batch %zu",
+        d.instancesDrawn,d.mainInstancedDrawCalls,d.largestMainBatch));
+    add(wxString::Format("Culled frustum %zu small %zu isolated %zu pending %zu",
+        d.culledFrustum,d.smallObjectsCulled,d.culledIsolated,d.pendingGeometryInstances));
+    add(wxString::Format("Excluded skeletal %zu unsupported %zu invalid %zu",
+        d.excludedSkeletal,d.excludedUnsupported,d.excludedInvalid));
+    add(wxString::Format("Shadows %s %zu^2 | casters %zu in %zu draws",
+        d.shadowsEnabled?"on":"off",d.shadowMapSize,d.shadowCasters,d.shadowDrawCalls));
+    add(wxString::Format("Shadow culled vol %zu dist %zu small %zu budget %zu",
+        d.shadowCulledVolume,d.shadowCulledDistance,d.shadowCulledSmall,d.shadowTruncated));
+    add(wxString::Format("Triangles main %zu shadow %zu",
+        d.trianglesSubmitted,d.shadowTrianglesSubmitted));
+    add(wxString::Format("CPU cull %.2f batch %.2f shadow %.2f+%.2f ms",
+        d.mainCullMilliseconds,d.mainBatchMilliseconds,
+        d.shadowSelectionMilliseconds,d.shadowBatchMilliseconds));
+    add(wxString::Format("CPU upload geo %.2f inst %.2f submit %.2f+%.2f ms",
+        d.geometryUploadMilliseconds,d.instanceUploadMilliseconds,
+        d.shadowSubmissionMilliseconds,d.mainSubmissionMilliseconds));
+    add(wxString::Format("CPU overlay %.2f labels %.2f present %.2f all %.2f ms",
+        d.overlayLineMilliseconds,d.labelMilliseconds,d.presentMilliseconds,
+        d.cpuFrameMilliseconds));
+    add(wxString::Format("GPU shadow %.2f main %.2f overlay %.2f ms",
+        d.gpuShadowMilliseconds,d.gpuMainMilliseconds,d.gpuOverlayMilliseconds));
+    add(wxString::Format("Instances cap %zu maps %zu chunks %zu fail %zu",
+        d.instanceCapacity,d.instanceMaps,d.instanceFallbackChunks,
+        d.instanceBufferFailures));
+    add(wxString::Format("GPU resident %zu/%zu, uploads this frame %zu",
+        d.residentAssets,d.workingSetAssets,d.uploadsThisFrame));
+    if(frameCapture_.Active())
+        lines.push_back(wxString::Format("Capturing frame statistics: %.0f%%",
+            frameCapture_.Progress(SecondsNow())*100.0).ToStdString());
+    float y=8.0f;
+    std::size_t order=1000000;
+    for(auto& line:lines)
+    { overlay.labels.push_back({std::move(line),8.0f,y,0.0f,true,order++}); y+=15.0f; }
 }

@@ -7,11 +7,15 @@
 #include "editor_assets/EditorImportedMetadata.h"
 #include "editor_scene/EditorSceneManifest.h"
 #include "editor_scene/EditorHistoricalSceneDocument.h"
+#include "editor_assets/EditorObjectLibraryIndexer.h"
+#include "editor_app/EditorStartupTimeline.h"
 
 #include <memory>
+#include <cstddef>
 #include <string>
 #include <wx/aui/aui.h>
 #include <wx/frame.h>
+#include <wx/timer.h>
 
 class EditorTreePresenter;
 class wxEditorTree;
@@ -24,6 +28,7 @@ class wxSceneInspector;
 class wxTextCtrl;
 class wxTreeEvent;
 class wxCloseEvent;
+class wxIdleEvent;
 
 class wxSDKEditorFrame final : public wxFrame
 {
@@ -77,6 +82,10 @@ private:
         bool persist, bool reportErrors = true);
     void RestoreObjectLibraryConfiguration();
     void EnsureObjectLibraryForScene(const std::filesystem::path& scenePath);
+    void OnBackgroundTimer(wxTimerEvent& event);
+    void OnFirstIdle(wxIdleEvent& event);
+    void ReportNewStartupTimings();
+    void UpdateBackgroundStatus();
     void OnLoadMetadata();
     void OnClearImportedMetadata();
     void OnToggleViewportGrid(wxCommandEvent& event);
@@ -143,6 +152,14 @@ private:
     EditorSceneManifest inspectedScene_;
     wxDialogService dialogService_;
     std::unique_ptr<EditorTreePresenter> treePresenter_;
+    EditorObjectLibraryIndexer objectLibraryIndexer_;
+    wxTimer backgroundTimer_;
+    std::size_t geometryQueued_ = 0;
+    std::size_t geometryDecoded_ = 0;
+    std::size_t gpuResident_ = 0;
+    bool geometryReadyReported_ = true;
+    std::size_t reportedStartupTimings_ = 0;
+    bool closing_ = false;
 };
 
 #endif

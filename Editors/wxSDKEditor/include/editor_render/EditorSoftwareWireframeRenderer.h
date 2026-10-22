@@ -137,7 +137,8 @@ public:
         EditorRenderGeometryCache& cache,
         const EditorWireframeCamera& camera,
         bool backfaceCulling,
-        const EditorWireframeBudget& budget = {}) const;
+        const EditorWireframeBudget& budget = {},
+        bool allowSynchronousDecode = true) const;
 };
 
 #endif

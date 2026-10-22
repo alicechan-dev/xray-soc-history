@@ -13,9 +13,11 @@ constexpr std::uint32_t ObjectBody = 0x7777;
 constexpr std::uint32_t ObjectMeshes = 0x0910;
 constexpr std::uint32_t MeshVersion = 0x1000;
 constexpr std::uint32_t MeshName = 0x1001;
+constexpr std::uint32_t MeshFlags = 0x1002;
 constexpr std::uint32_t MeshBounds = 0x1004;
 constexpr std::uint32_t MeshVertices = 0x1005;
 constexpr std::uint32_t MeshFaces = 0x1006;
+constexpr std::uint32_t MeshSmoothingGroups = 0x1013;
 constexpr std::uint16_t SupportedMeshVersion = 0x0011;
 
 struct Chunk
@@ -219,8 +221,12 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
 
     std::size_t expectedBytes = 0;
     if (!AddSize(expectedBytes, asset.totalVertices,
-            sizeof(EditorGeometryPosition) + sizeof(EditorGeometryNormal),
+            sizeof(EditorGeometryPosition),
             limits_.maximumDecodedBytes) ||
+        !AddSize(expectedBytes, asset.totalTriangles,
+            sizeof(EditorGeometryTriangle), limits_.maximumDecodedBytes) ||
+        !AddSize(expectedBytes, asset.totalTriangles * 3,
+            sizeof(EditorGeometryRenderVertex), limits_.maximumDecodedBytes) ||
         !AddSize(expectedBytes, asset.totalTriangles,
             sizeof(EditorGeometryTriangle), limits_.maximumDecodedBytes))
         return Fail(EditorStaticGeometryDecodeStatus::Unsupported,
@@ -277,6 +283,8 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
         bool haveVersion = false;
         bool haveVertices = false;
         bool haveFaces = false;
+        std::uint32_t meshFlags = 0;
+        std::vector<std::uint32_t> smoothingGroups;
         EditorRenderBounds serializedBounds;
         std::uint64_t cursor = wrapper.begin;
         const std::uint64_t end = wrapper.begin + wrapper.size;
@@ -295,6 +303,12 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
                 if (!reader.CString(stringCursor, chunkEnd, mesh.name))
                     return Fail(EditorStaticGeometryDecodeStatus::Malformed,
                         "Mesh name is malformed.", reason);
+            }
+            else if (chunk.id == MeshFlags)
+            {
+                std::uint8_t value = 0;
+                if (chunk.size >= 1 && reader.U8(chunk.begin, value))
+                    meshFlags = value;
             }
             else if (chunk.id == MeshBounds)
             {
@@ -392,6 +406,17 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
                 }
                 haveFaces = true;
             }
+            else if (chunk.id == MeshSmoothingGroups)
+            {
+                if (chunk.size % 4 != 0)
+                    return Fail(EditorStaticGeometryDecodeStatus::Malformed,
+                        "Smoothing-group chunk size is invalid.", reason);
+                smoothingGroups.resize(static_cast<std::size_t>(chunk.size / 4));
+                for (std::size_t i = 0; i < smoothingGroups.size(); ++i)
+                    if (!reader.U32(chunk.begin + i * 4, smoothingGroups[i]))
+                        return Fail(EditorStaticGeometryDecodeStatus::Malformed,
+                            "Smoothing-group chunk is truncated.", reason);
+            }
             cursor = chunkEnd;
         }
 
@@ -403,8 +428,26 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
                 "Required static vertex or face chunk is absent.", reason);
         mesh.boundsMismatch = serializedBounds.valid &&
             !BoundsMatch(serializedBounds, mesh.bounds);
+        mesh.sourceVertexCount = mesh.buffer.positions.size();
+        mesh.smoothingGroupsAreMasks = (meshFlags & (1u << 2)) != 0;
+        mesh.smoothingGroupsPresent = !smoothingGroups.empty();
+        if (smoothingGroups.empty())
+            smoothingGroups.assign(mesh.buffer.triangles.size(),
+                mesh.smoothingGroupsAreMasks ? 0u : 0xffffffffu);
+        if (smoothingGroups.size() != mesh.buffer.triangles.size())
+            return Fail(EditorStaticGeometryDecodeStatus::Malformed,
+                "Smoothing-group count does not match triangle count.", reason);
+        mesh.zeroSmoothingGroupFaces=static_cast<std::size_t>(std::count(
+            smoothingGroups.begin(),smoothingGroups.end(),0u));
+        {
+            std::vector<std::uint32_t> distinct=smoothingGroups;
+            std::sort(distinct.begin(),distinct.end());
+            distinct.erase(std::unique(distinct.begin(),distinct.end()),distinct.end());
+            mesh.distinctSmoothingGroups=distinct.size();
+        }
         std::size_t ignoredZeroArea = 0;
-        if (GenerateEditorGeometryNormals(mesh.buffer, &ignoredZeroArea))
+        if (GenerateEditorGeometryCornerNormals(mesh.buffer, smoothingGroups,
+                mesh.smoothingGroupsAreMasks, &ignoredZeroArea))
             ++candidate.normalsGeneratedMeshes;
         else
         {
@@ -412,7 +455,12 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
             candidate.diagnostics.push_back(
                 "Normal generation failed for " + mesh.meshId + ".");
         }
+        mesh.renderVertexCount = mesh.buffer.renderVertices.size();
+        if (mesh.smoothingGroupsPresent) ++candidate.smoothingGroupMeshes;
+        if (mesh.renderVertexCount > mesh.sourceVertexCount)
+            ++candidate.hardEdgeSplitMeshes;
         candidate.totalVertices += mesh.buffer.positions.size();
+        candidate.totalRenderVertices += mesh.renderVertexCount;
         candidate.totalTriangles += mesh.buffer.triangles.size();
         candidate.degenerateTriangles += mesh.degenerateTriangles;
         candidate.zeroAreaTriangles += mesh.zeroAreaTriangles;

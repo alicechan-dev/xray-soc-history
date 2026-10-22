@@ -8,6 +8,7 @@
 #include <set>
 #include <cmath>
 #include <cstring>
+#include <chrono>
 
 namespace
 {
@@ -32,17 +33,27 @@ class FileReader
 {
 public:
     FileReader(const std::filesystem::path& path, std::uint64_t size)
-        : stream_(path, std::ios::binary), fileSize_(size) {}
-    bool Good() const { return stream_.is_open(); }
+        : fileSize_(size)
+    {
+        if (size > static_cast<std::uint64_t>(
+                std::numeric_limits<std::size_t>::max())) return;
+        std::ifstream stream(path, std::ios::binary);
+        if (!stream) return;
+        bytes_.resize(static_cast<std::size_t>(size));
+        if (!bytes_.empty())
+            stream.read(reinterpret_cast<char*>(bytes_.data()),
+                static_cast<std::streamsize>(bytes_.size()));
+        good_ = !!stream || (bytes_.empty() && stream.eof());
+        if (!good_) bytes_.clear();
+    }
+    bool Good() const { return good_; }
     std::uint64_t BytesRead() const { return bytesRead_; }
     bool ReadAt(std::uint64_t offset, void* destination, std::size_t size)
     {
-        if (offset > fileSize_ || size > fileSize_ - offset ||
-            offset > static_cast<std::uint64_t>(std::numeric_limits<std::streamoff>::max()))
+        if (offset > fileSize_ || size > fileSize_ - offset)
             return false;
-        stream_.clear(); stream_.seekg(static_cast<std::streamoff>(offset));
-        stream_.read(static_cast<char*>(destination), static_cast<std::streamsize>(size));
-        if (!stream_) return false;
+        if (size != 0) std::memcpy(destination,
+            bytes_.data() + static_cast<std::size_t>(offset), size);
         bytesRead_ += size; return true;
     }
     bool U16(std::uint64_t offset, std::uint16_t& value)
@@ -73,7 +84,10 @@ public:
         return false;
     }
 private:
-    std::ifstream stream_; std::uint64_t fileSize_ = 0; std::uint64_t bytesRead_ = 0;
+    std::vector<unsigned char> bytes_;
+    std::uint64_t fileSize_ = 0;
+    std::uint64_t bytesRead_ = 0;
+    bool good_ = false;
 };
 
 bool ReadChunk(FileReader& reader, std::uint64_t offset, std::uint64_t end,
@@ -317,19 +331,29 @@ std::string RelativeReference(const std::filesystem::path& relative)
 
 bool EditorObjectLibraryLoader::Load(const std::filesystem::path& root,
     EditorObjectLibrary& library, EditorObjectLibraryLoadStatistics& stats,
-    std::string* reason) const
+    std::string* reason, const EditorObjectLibraryLoadControl* control) const
 {
     stats = {};
+    const auto cancelled = [&]() {
+        return control && control->cancelled && control->cancelled();
+    };
+    const auto cancel = [&]() {
+        if (reason) *reason = "Object Library indexing cancelled.";
+        return false;
+    };
     std::error_code error;
     const auto canonicalRoot = std::filesystem::weakly_canonical(root, error);
     if (error || !std::filesystem::is_directory(canonicalRoot, error)) {
         if (reason) *reason = "Object Library root is not a readable directory."; return false;
     }
     EditorObjectLibrary candidate; candidate.loaded_ = true; candidate.root_ = canonicalRoot;
+    const auto traversalStart = std::chrono::steady_clock::now();
+    std::vector<std::filesystem::path> files;
     std::filesystem::recursive_directory_iterator iterator(canonicalRoot,
         std::filesystem::directory_options::skip_permission_denied, error), end;
     for (; !error && iterator != end; iterator.increment(error))
     {
+        if (cancelled()) return cancel();
         const auto status = iterator->symlink_status(error);
         if (error) break;
         if (std::filesystem::is_symlink(status)) {
@@ -341,14 +365,26 @@ bool EditorObjectLibraryLoader::Load(const std::filesystem::path& root,
         std::transform(extension.begin(), extension.end(), extension.begin(),
             [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
         if (extension != ".object") continue;
-        if (++stats.filesScanned > limits_.maximumFiles) {
+        if (files.size() >= limits_.maximumFiles) {
             if (reason) *reason = "Object Library exceeds the configured file-count limit."; return false;
         }
-        const auto canonicalFile = std::filesystem::weakly_canonical(iterator->path(), error);
+        files.push_back(iterator->path());
+    }
+    stats.traversalMilliseconds = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - traversalStart).count();
+    if (error) { if (reason) *reason = "Object Library traversal failed: " + error.message(); return false; }
+    std::sort(files.begin(), files.end());
+    if (control && control->progress) control->progress(0, files.size());
+    const auto parseStart = std::chrono::steady_clock::now();
+    for (const auto& sourcePath : files)
+    {
+        if (cancelled()) return cancel();
+        ++stats.filesScanned;
+        const auto canonicalFile = std::filesystem::weakly_canonical(sourcePath, error);
         if (error || !IsInside(canonicalRoot, canonicalFile)) {
             if (reason) *reason = "Object Library entry escapes the selected root."; return false;
         }
-        const auto size = iterator->file_size(error);
+        const auto size = std::filesystem::file_size(canonicalFile, error);
         if (error) { if (reason) *reason = "Object Library file size could not be read."; return false; }
         if (size > limits_.maximumFileSize) {
             if (reason) *reason = "Object Library contains a file larger than the configured limit."; return false;
@@ -365,7 +401,7 @@ bool EditorObjectLibraryLoader::Load(const std::filesystem::path& root,
         entry.originalReference = RelativeReference(referencePath);
         entry.sourceRelativeFile = RelativeReference(relative);
         entry.sourceFileSize = size;
-        const auto writeTime = iterator->last_write_time(error);
+        const auto writeTime = std::filesystem::last_write_time(canonicalFile, error);
         if (error) { if (reason) *reason = "Object Library timestamp could not be read."; return false; }
         entry.sourceLastWriteTime = static_cast<std::int64_t>(
             writeTime.time_since_epoch().count());
@@ -380,8 +416,11 @@ bool EditorObjectLibraryLoader::Load(const std::filesystem::path& root,
             ParseObject(canonicalFile, size, entry, limits_, stats.bytesRead);
         }
         candidate.entries_.push_back(std::move(entry));
+        if (control && control->progress)
+            control->progress(stats.filesScanned, files.size());
     }
-    if (error) { if (reason) *reason = "Object Library traversal failed: " + error.message(); return false; }
+    stats.metadataParseMilliseconds = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - parseStart).count();
     std::sort(candidate.entries_.begin(), candidate.entries_.end(),
         [](const auto& a, const auto& b) {
             if (a.referenceId != b.referenceId) return a.referenceId < b.referenceId;

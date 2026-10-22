@@ -4,12 +4,26 @@ The old interactive path transformed, clipped, projected, and emitted up to
 450,000 individual wx line primitives every frame. That CPU work and the large
 number of GDI calls caused camera-rotation latency.
 
-The D3D11 path reuses immutable GPU geometry. A camera-only frame updates one
-matrix buffer, performs coarse per-instance bounds culling, submits resident
-draws, and presents. Diagnostics report CPU preparation milliseconds, working
-set and resident assets, uploads, draws, instances, triangles, and fallbacks.
+The D3D11 path reuses immutable GPU geometry, cached scene records and
+instanced batches. A camera-only frame culls cached bounding spheres, compacts
+visible instances into one dynamic instance buffer, updates one frame constant
+buffer, issues one draw per batch per pass, and presents.
 
-On the local production `l01_escape.level` validation, the active set was 114
-assets and approximately 660,000 visible triangles rendered with CPU frame
-preparation around 2-3 ms. Isolate Selected reduced preparation to about 0.2
-ms. These are local observations, not a portable benchmark.
+Measured on `l01_escape.level` (3,263 static mesh instances of 114 assets;
+NVIDIA GeForce RTX 3050; offscreen 1280x720 sweep) with shadows on:
+
+* about 820 visible instances per frame;
+* main draws: 49.5 instanced vs 819.7 per-object;
+* shadow draws: 71.8 instanced vs 1,034 per-object;
+* renderer CPU: 0.95 ms (p95 1.24) instanced vs 1.38 ms (p95 2.00) per-object;
+* GPU: about 0.94 ms.
+
+In the editor the viewport now renders at the display rate while the camera
+moves (about 150-165 FPS on the test display). The reported stutter came
+from UI-thread geometry decode, GPU upload hitches, timer pacing and duplicate
+mouse-move frames rather than draw submission. See
+[Camera Motion Performance](wx-editor-camera-motion-performance.md),
+[D3D11 Instancing](wx-editor-d3d11-instancing.md),
+[Render Batching](wx-editor-render-batching.md) and
+[Shadow Caster Filtering](wx-editor-shadow-caster-filtering.md). These are
+local observations, not a portable benchmark.

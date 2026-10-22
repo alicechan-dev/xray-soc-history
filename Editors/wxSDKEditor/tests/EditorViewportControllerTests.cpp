@@ -57,6 +57,7 @@ int RunEditorViewportControllerTests()
         "resize clamps negative dimensions");
 
     controller.OnMouseEnter();
+    controller.OnFocusChanged(true);
     controller.OnMouseMove(10, 20);
     check(controller.State().mouseInside && controller.State().mouseX == 10 &&
         controller.State().mouseY == 20,
@@ -64,6 +65,7 @@ int RunEditorViewportControllerTests()
     controller.OnMouseButton(EditorViewportMouseButton::Right, true);
     controller.OnMouseMove(10, 20);
     controller.OnMouseMove(30, 12);
+    controller.Tick(1.0);
     check(Near(controller.State().camera.yaw, 5.0f) &&
         Near(controller.State().camera.pitch, 2.0f),
         "right drag looks right and up conventionally");
@@ -80,6 +82,7 @@ int RunEditorViewportControllerTests()
     look.sensitivity = 0.5f;
     controller.SetMouseLookSettings(look);
     controller.OnMouseMove(910, 710);
+    controller.Tick(1.0);
     check(Near(controller.State().camera.yaw, anchoredYaw - 5.0f) &&
         Near(controller.State().camera.pitch, 7.0f),
         "mouse inversion and sensitivity apply independently");
@@ -91,7 +94,11 @@ int RunEditorViewportControllerTests()
     controller.OnMouseWheel(120);
     check(controller.State().camera.movementSpeed > defaultSpeed,
         "mouse wheel adjusts placeholder movement speed");
+    controller.SetMovementSpeed(18.0f);
+    check(Near(controller.MovementSpeed(),18.0f),
+        "explicit camera movement speed is configurable");
 
+    controller.OnFocusChanged(false);
     const float initialZ = controller.State().camera.z;
     controller.OnKeyDown(EditorViewportKey::Forward);
     controller.Tick(1.0);
@@ -109,12 +116,47 @@ int RunEditorViewportControllerTests()
     rotated.OnMouseButton(EditorViewportMouseButton::Right, true);
     rotated.OnMouseMove(0, 0);
     rotated.OnMouseMove(360, 0);
+    rotated.Tick(1.0);
     rotated.OnMouseButton(EditorViewportMouseButton::Right, false);
     rotated.OnKeyDown(EditorViewportKey::Forward);
     rotated.Tick(1.0);
     check(rotated.State().camera.x > 4.9f &&
         Near(rotated.State().camera.z, -5.0f),
         "forward movement follows camera yaw");
+    EditorViewportController pitchedMovement;
+    pitchedMovement.OnFocusChanged(true);
+    pitchedMovement.OnMouseButton(EditorViewportMouseButton::Right,true);
+    pitchedMovement.OnMouseMove(0,0);
+    pitchedMovement.OnMouseMove(0,-120);
+    pitchedMovement.Tick(1.0);
+    pitchedMovement.OnMouseButton(EditorViewportMouseButton::Right,false);
+    const float pitchedStartY=pitchedMovement.State().camera.y;
+    pitchedMovement.OnKeyDown(EditorViewportKey::Forward);
+    pitchedMovement.Tick(1.0);
+    check(pitchedMovement.State().camera.y>pitchedStartY,
+        "forward movement follows camera pitch");
+
+    EditorViewportController animated;
+    check(!animated.IsAnimating(), "an unfocused idle camera is not animating");
+    animated.OnFocusChanged(true);
+    check(!animated.IsAnimating(), "a focused idle camera is not animating");
+    animated.OnKeyDown(EditorViewportKey::Forward);
+    check(animated.IsAnimating(), "a held movement key animates the camera");
+    animated.Tick(0.016);
+    animated.OnKeyUp(EditorViewportKey::Forward);
+    check(animated.IsAnimating(), "released movement keeps animating while velocity decays");
+    for (int frame = 0; frame < 120 && animated.IsAnimating(); ++frame) animated.Tick(0.016);
+    check(!animated.IsAnimating(), "decaying movement settles exactly");
+    animated.OnMouseButton(EditorViewportMouseButton::Right, true);
+    animated.OnMouseMove(0, 0);
+    animated.OnMouseMove(40, 10);
+    check(animated.IsAnimating(), "mouse look animates until the smoothed rotation arrives");
+    for (int frame = 0; frame < 120 && animated.IsAnimating(); ++frame) animated.Tick(0.016);
+    check(!animated.IsAnimating(), "smoothed rotation settles exactly");
+    animated.SetCameraOrientation(725.0f, 120.0f);
+    check(Near(animated.State().camera.yaw, 5.0f) &&
+        Near(animated.State().camera.pitch, 89.0f) && !animated.IsAnimating(),
+        "explicit orientation wraps yaw, clamps pitch and does not animate");
     const std::uint64_t frameAfterMove = controller.State().frameCount;
     controller.OnFocusChanged(false);
     const float stoppedZ = controller.State().camera.z;

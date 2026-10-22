@@ -249,12 +249,22 @@ bool EditorTreePresenter::LoadObjectLibrary(const std::filesystem::path& root,
     EditorObjectLibraryLoadStatistics& statistics, std::string* reason)
 {
     EditorObjectLibraryLoader loader;
-    if (!loader.Load(root, objectLibrary_, statistics, reason))
+    EditorObjectLibrary library;
+    if (!loader.Load(root, library, statistics, reason))
         return false;
+    return InstallObjectLibrary(std::move(library), statistics, reason);
+}
+
+bool EditorTreePresenter::InstallObjectLibrary(EditorObjectLibrary library,
+    const EditorObjectLibraryLoadStatistics& statistics, std::string* reason)
+{
     geometryCache_.Clear();
-    if (!renderAssets_.Build(objectLibrary_, reason)) {
-        objectLibrary_.Clear(); return false;
+    EditorRenderAssetRegistry registry;
+    if (!registry.Build(library, reason)) {
+        library.Clear(); return false;
     }
+    objectLibrary_ = std::move(library);
+    renderAssets_ = std::move(registry);
     geometryCache_.Bind(objectLibrary_.Root(), &renderAssets_);
     RefreshSelection();
     SetStatus("Loaded read-only Object Library metadata: " +

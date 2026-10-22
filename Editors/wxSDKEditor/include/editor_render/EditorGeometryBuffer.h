@@ -26,6 +26,12 @@ struct EditorGeometryNormal
     float z = 0.0f;
 };
 
+struct EditorGeometryRenderVertex
+{
+    EditorGeometryPosition position;
+    EditorGeometryNormal normal;
+};
+
 enum class EditorGeometryNormalStatus
 {
     PositionsAndIndices,
@@ -39,6 +45,8 @@ struct EditorGeometryBuffer
     std::vector<EditorGeometryPosition> positions;
     std::vector<EditorGeometryNormal> normals;
     std::vector<EditorGeometryTriangle> triangles;
+    std::vector<EditorGeometryRenderVertex> renderVertices;
+    std::vector<EditorGeometryTriangle> renderTriangles;
     EditorGeometryNormalStatus normalStatus =
         EditorGeometryNormalStatus::PositionsAndIndices;
 
@@ -46,6 +54,10 @@ struct EditorGeometryBuffer
 };
 
 bool GenerateEditorGeometryNormals(EditorGeometryBuffer& buffer,
+    std::size_t* ignoredZeroAreaTriangles = nullptr);
+bool GenerateEditorGeometryCornerNormals(EditorGeometryBuffer& buffer,
+    const std::vector<std::uint32_t>& smoothingGroups,
+    bool smoothingGroupsAreMasks,
     std::size_t* ignoredZeroAreaTriangles = nullptr);
 const char* ToString(EditorGeometryNormalStatus value);
 

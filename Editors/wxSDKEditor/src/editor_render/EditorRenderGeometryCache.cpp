@@ -21,34 +21,75 @@ void EditorRenderGeometryCache::Clear()
     statistics_ = {};
 }
 
-const EditorStaticAssetGeometry* EditorRenderGeometryCache::Request(
-    const EditorRenderObjectAsset& asset, std::string* reason)
+bool EditorRenderGeometryCache::Admit(const std::string& assetId,
+    std::string* reason, const EditorStaticAssetGeometry*& existing)
 {
     ++statistics_.requests;
-    if (const auto found = entries_.find(asset.assetId); found != entries_.end())
+    existing = nullptr;
+    if (const auto found = entries_.find(assetId); found != entries_.end())
     {
         ++statistics_.hits;
         if (reason) *reason = found->second.reason;
-        return found->second.status == EditorStaticGeometryDecodeStatus::Decoded
-            ? &found->second.geometry : nullptr;
+        if (found->second.status == EditorStaticGeometryDecodeStatus::Decoded)
+            existing = &found->second.geometry;
+        return false;
     }
     if (!IsBound())
     {
         if (reason) *reason = "Geometry cache is not bound to an Object Library.";
-        return nullptr;
+        return false;
     }
     if (entries_.size() >= limits_.maximumEntries)
     {
         if (reason) *reason = "Geometry cache entry limit reached.";
-        return nullptr;
+        return false;
     }
+    return true;
+}
 
-    Entry entry;
-    entry.originalReadiness = asset.readiness;
+const EditorStaticAssetGeometry* EditorRenderGeometryCache::Request(
+    const EditorRenderObjectAsset& asset, std::string* reason)
+{
+    const EditorStaticAssetGeometry* existing = nullptr;
+    if (!Admit(asset.assetId, reason, existing)) return existing;
+    EditorStaticAssetGeometry geometry;
+    std::string decodeReason;
+    const EditorStaticGeometryDecodeStatus status =
+        EditorStaticMeshDecoder(DecoderLimits()).Decode(
+            root_, asset, geometry, &decodeReason);
+    return Insert(asset, status, std::move(geometry), std::move(decodeReason), reason);
+}
+
+const EditorStaticAssetGeometry* EditorRenderGeometryCache::Store(
+    const EditorRenderObjectAsset& asset, EditorStaticGeometryDecodeStatus status,
+    EditorStaticAssetGeometry geometry, std::string decodeReason, std::string* reason)
+{
+    const EditorStaticAssetGeometry* existing = nullptr;
+    if (!Admit(asset.assetId, reason, existing)) return existing;
+    return Insert(asset, status, std::move(geometry), std::move(decodeReason), reason);
+}
+
+EditorStaticMeshDecoderLimits EditorRenderGeometryCache::DecoderLimits() const
+{
     EditorStaticMeshDecoderLimits decoderLimits;
     decoderLimits.maximumDecodedBytes = limits_.maximumAssetBytes;
-    entry.status = EditorStaticMeshDecoder(decoderLimits).Decode(
-        root_, asset, entry.geometry, &entry.reason);
+    return decoderLimits;
+}
+
+bool EditorRenderGeometryCache::Contains(std::string_view assetId) const
+{
+    return entries_.find(std::string(assetId)) != entries_.end();
+}
+
+const EditorStaticAssetGeometry* EditorRenderGeometryCache::Insert(
+    const EditorRenderObjectAsset& asset, EditorStaticGeometryDecodeStatus status,
+    EditorStaticAssetGeometry geometry, std::string decodeReason, std::string* reason)
+{
+    Entry entry;
+    entry.originalReadiness = asset.readiness;
+    entry.status = status;
+    entry.geometry = std::move(geometry);
+    entry.reason = std::move(decodeReason);
     if (entry.status == EditorStaticGeometryDecodeStatus::Decoded)
     {
         const std::size_t bytes = entry.geometry.MemoryBytes();

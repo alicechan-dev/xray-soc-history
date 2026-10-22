@@ -1,5 +1,9 @@
 # SDK Restoration Plan
 
+The current standalone wxSDKEditor milestone includes smoothing-aware corner
+normals and Smooth Solid viewport shading. Historical materials/textures,
+skeletal rendering, animation, xrLC, and level export remain deferred.
+
 Current wx-only milestone: automatic per-level Object Library resolution and
 bounded decode/upload, modern camera controls, and basic standalone D3D11
 lighting/shadows. Historical textures/materials, skeletal rendering, animation,
