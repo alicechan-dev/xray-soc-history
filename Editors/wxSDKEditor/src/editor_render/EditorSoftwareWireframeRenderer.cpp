@@ -167,31 +167,19 @@ VisibilityResult EvaluateVisibility(const EditorRenderInstance& instance,
     }
     result.cameraCenter = ToView({result.worldBounds.center.x,
         result.worldBounds.center.y, result.worldBounds.center.z}, camera);
-    if (result.cameraCenter.z + result.worldBounds.radius < camera.nearPlane)
+    switch (TestEditorFrustumSphere(MakeEditorViewFrustum(camera),
+        {result.cameraCenter.x, result.cameraCenter.y, result.cameraCenter.z},
+        result.worldBounds.radius))
     {
-        result.reason = EditorWireframeCullReason::BehindNearPlane;
-        return result;
-    }
-    if (result.cameraCenter.z - result.worldBounds.radius > camera.farPlane)
-    {
-        result.reason = EditorWireframeCullReason::BeyondFarPlane;
-        return result;
-    }
-    const float tanY = std::tan(DegreesToRadians(camera.verticalFovDegrees) * 0.5f);
-    const float tanX = tanY * static_cast<float>(camera.viewportWidth) /
-        static_cast<float>(camera.viewportHeight);
-    const float depth = (std::max)(result.cameraCenter.z, camera.nearPlane);
-    if (std::fabs(result.cameraCenter.x) >
-        depth * tanX + result.worldBounds.radius)
-    {
-        result.reason = EditorWireframeCullReason::OutsideHorizontalFov;
-        return result;
-    }
-    if (std::fabs(result.cameraCenter.y) >
-        depth * tanY + result.worldBounds.radius)
-    {
-        result.reason = EditorWireframeCullReason::OutsideVerticalFov;
-        return result;
+    case EditorFrustumSphereResult::Inside: break;
+    case EditorFrustumSphereResult::BehindNearPlane:
+        result.reason = EditorWireframeCullReason::BehindNearPlane; break;
+    case EditorFrustumSphereResult::BeyondFarPlane:
+        result.reason = EditorWireframeCullReason::BeyondFarPlane; break;
+    case EditorFrustumSphereResult::OutsideHorizontal:
+        result.reason = EditorWireframeCullReason::OutsideHorizontalFov; break;
+    case EditorFrustumSphereResult::OutsideVertical:
+        result.reason = EditorWireframeCullReason::OutsideVerticalFov; break;
     }
     return result;
 }
@@ -286,6 +274,19 @@ EditorWireframeCameraBasis ComputeEditorWireframeCameraBasis(
     const float sp = std::sin(pitch);
     return {{cy, 0.0f, -sy}, {-sp * sy, cp, -sp * cy},
         {cp * sy, sp, cp * cy}};
+}
+
+EditorViewFrustum MakeEditorViewFrustum(const EditorWireframeCamera& camera)
+{
+    EditorViewFrustum frustum;
+    frustum.nearPlane = camera.nearPlane;
+    frustum.farPlane = camera.farPlane;
+    frustum.tanY = std::tan(camera.verticalFovDegrees * Pi / 360.0f);
+    frustum.tanX = frustum.tanY * static_cast<float>(camera.viewportWidth) /
+        static_cast<float>(camera.viewportHeight);
+    frustum.planeScaleX = std::sqrt(1.0f + frustum.tanX * frustum.tanX);
+    frustum.planeScaleY = std::sqrt(1.0f + frustum.tanY * frustum.tanY);
+    return frustum;
 }
 
 bool EditorWireframeCamera::IsValid() const

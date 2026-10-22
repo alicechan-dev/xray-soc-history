@@ -5,6 +5,7 @@
 #include "editor_render/EditorRenderAsset.h"
 #include "editor_model/EditorTransform.h"
 
+#include <cmath>
 #include <cstddef>
 #include <string>
 #include <vector>
@@ -128,6 +129,50 @@ EditorWireframeWorldBounds ComputeEditorWireframeWorldBounds(
     const EditorRenderInstance& instance);
 EditorWireframeCameraBasis ComputeEditorWireframeCameraBasis(
     const EditorWireframeCamera& camera);
+
+// Renderer-neutral view frustum in camera space (+Z forward, the four side
+// planes through the eye), shared by the D3D11 batcher, the Software
+// Diagnostic renderer and decode-queue visibility priority.
+struct EditorViewFrustum
+{
+    float nearPlane = 0.0f;
+    float farPlane = 0.0f;
+    float tanX = 0.0f;
+    float tanY = 0.0f;
+    float planeScaleX = 1.0f;
+    float planeScaleY = 1.0f;
+};
+
+enum class EditorFrustumSphereResult
+{
+    Inside,
+    BehindNearPlane,
+    BeyondFarPlane,
+    OutsideHorizontal,
+    OutsideVertical
+};
+
+EditorViewFrustum MakeEditorViewFrustum(const EditorWireframeCamera& camera);
+
+// Exact sphere-plane distances: a side plane |x| = z*tan has unit normal
+// (1, -tan) / sqrt(1+tan^2), so the sphere lies wholly outside it only when
+// |x| - z*tan > r*sqrt(1+tan^2).  The former |x| > max(z,near)*tan + r
+// under-margined by up to ~43% of the radius at 16:9 and culled visible
+// spheres at screen edges.
+inline EditorFrustumSphereResult TestEditorFrustumSphere(
+    const EditorViewFrustum& frustum, const EditorWireframeVector3& center,
+    float radius)
+{
+    if (center.z + radius < frustum.nearPlane)
+        return EditorFrustumSphereResult::BehindNearPlane;
+    if (center.z - radius > frustum.farPlane)
+        return EditorFrustumSphereResult::BeyondFarPlane;
+    if (std::fabs(center.x) - center.z * frustum.tanX > radius * frustum.planeScaleX)
+        return EditorFrustumSphereResult::OutsideHorizontal;
+    if (std::fabs(center.y) - center.z * frustum.tanY > radius * frustum.planeScaleY)
+        return EditorFrustumSphereResult::OutsideVertical;
+    return EditorFrustumSphereResult::Inside;
+}
 
 class EditorSoftwareWireframeRenderer
 {

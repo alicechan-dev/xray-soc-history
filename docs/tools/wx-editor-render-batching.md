@@ -45,6 +45,15 @@ output vectors and performs these filters:
   four yaw/pitch views found 37 visible spheres the old formula culled and none
   the new one does. Projected-size culling removes objects whose projected
   radius is below `smallObjectPixels` (1.5 px by default).
+
+  The test is one shared, renderer-neutral helper next to
+  `ComputeEditorWireframeCameraBasis`: `MakeEditorViewFrustum(camera)`
+  precomputes the planes once per frame, and the inline
+  `TestEditorFrustumSphere(frustum, viewCenter, radius)` returns which plane, if
+  any, rejects the sphere. The batcher, the Software Diagnostic renderer (which
+  maps the result to its per-axis `EditorWireframeCullReason`) and the
+  decode-queue visibility priority (`IsSceneInstanceVisible`) all use it, so
+  none of them still applies the old under-margined formula.
 * **Shadow pass**: see [Shadow Caster Filtering](wx-editor-shadow-caster-filtering.md).
 * **Isolate Selected** removes unselected records in both passes.
 * **Selected records** are exempt from frustum, size and shadow heuristics.
@@ -97,7 +106,8 @@ twice).
 * exclusion categories;
 * deterministic grouping and in-batch priority;
 * global budget priority;
-* frustum margins and the no-false-negative property;
+* frustum margins and the no-false-negative property, for both the batcher and
+  the Software Diagnostic renderer (including the 0.87 r right-plane edge);
 * projected-size culling, isolation and selected exemptions;
 * invalid viewports;
 * mirrored batches;

@@ -12,7 +12,6 @@
 
 namespace
 {
-constexpr float Pi = 3.14159265358979323846f;
 constexpr std::array<float, 4> SelectedColor{1.0f, 0.42f, 0.08f, 1.0f};
 constexpr std::array<float, 4> NeutralColor{0.54f, 0.54f, 0.54f, 1.0f};
 
@@ -265,13 +264,9 @@ void BuildEditorRenderBatches(const EditorRenderSceneRecords& source,
         options.shadowVolume && options.shadowVolume->valid ?
         options.shadowVolume : nullptr;
     const EditorWireframeCameraBasis basis = ComputeEditorWireframeCameraBasis(camera);
-    const float tanY = std::tan(camera.verticalFovDegrees * Pi / 360.0f);
-    const float tanX = tanY * static_cast<float>(camera.viewportWidth) /
-        static_cast<float>(camera.viewportHeight);
-    // Exact sphere-vs-plane distances for the four side planes through the eye.
-    const float planeScaleX = std::sqrt(1.0f + tanX * tanX);
-    const float planeScaleY = std::sqrt(1.0f + tanY * tanY);
-    const float focal = static_cast<float>(camera.viewportHeight) * 0.5f / tanY;
+    const EditorViewFrustum frustum = MakeEditorViewFrustum(camera);
+    const float focal = static_cast<float>(camera.viewportHeight) * 0.5f /
+        frustum.tanY;
 
     thread_local std::vector<Entry> entries;
     entries.clear();
@@ -331,10 +326,8 @@ void BuildEditorRenderBatches(const EditorRenderSceneRecords& source,
             entry.distance = z;
             if (!record.selected)
             {
-                if (z + record.radius < camera.nearPlane ||
-                    z - record.radius > camera.farPlane ||
-                    std::fabs(x) - z * tanX > record.radius * planeScaleX ||
-                    std::fabs(y) - z * tanY > record.radius * planeScaleY)
+                if (TestEditorFrustumSphere(frustum, {x, y, z}, record.radius) !=
+                    EditorFrustumSphereResult::Inside)
                 { ++statistics.culledFrustum; continue; }
                 const float depth = (std::max)(z, camera.nearPlane);
                 if (options.smallObjectCulling &&

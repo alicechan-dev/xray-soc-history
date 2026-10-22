@@ -1,5 +1,7 @@
 #include "editor_render/EditorFrameStatistics.h"
+#include "editor_render/EditorRenderAssetRegistry.h"
 #include "editor_render/EditorRenderBatch.h"
+#include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_render/EditorRenderProjection.h"
 #include "editor_render/EditorRenderScene.h"
 #include "editor_render/EditorSoftwareWireframeRenderer.h"
@@ -112,6 +114,20 @@ bool SphereVisibleBySampling(const EditorWireframeVector3& center, float radius,
         if (point.finite && point.insideDepth && point.insideViewport) return true;
     }
     return false;
+}
+
+// Software Diagnostic renderer verdict for one instance: the selected
+// diagnostic reports the cull reason, and the empty registry decodes nothing.
+EditorWireframeCullReason SoftwareCullReason(EditorRenderInstance instance,
+    const EditorViewportState& state)
+{
+    instance.selected = true;
+    EditorRenderScene scene;
+    scene.Add(instance);
+    EditorRenderAssetRegistry assets;
+    EditorRenderGeometryCache cache;
+    return EditorSoftwareWireframeRenderer{}.Render(scene, assets, cache,
+        MakeEditorWireframeCamera(state), false).selectedDiagnostic.cullReason;
 }
 }
 
@@ -303,6 +319,24 @@ int RunEditorRenderBatchTests()
         failures += Check(SphereVisibleBySampling(records.Records()[0].center,
                 records.Records()[0].radius, MakeEditorRenderFrameContext(state)),
             "the edge case accepted above is genuinely visible");
+        using Reason = EditorWireframeCullReason;
+        const auto& edge = scene.Instances();
+        failures += Check(SoftwareCullReason(edge[0], state) == Reason::None &&
+            SoftwareCullReason(edge[1], state) == Reason::OutsideHorizontalFov &&
+            SoftwareCullReason(edge[2], state) == Reason::None &&
+            SoftwareCullReason(edge[3], state) == Reason::BehindNearPlane &&
+            SoftwareCullReason(edge[4], state) == Reason::None &&
+            SoftwareCullReason(edge[5], state) == Reason::BeyondFarPlane,
+            "software renderer keeps the 0.87 r right-plane edge and per-axis reasons");
+        const float topOutside = depth * tanY +
+            radius * std::sqrt(1.0f + tanY * tanY) * 1.05f;
+        failures += Check(TestEditorFrustumSphere(
+                MakeEditorViewFrustum(MakeEditorWireframeCamera(state)),
+                {0, topOutside, depth}, radius) ==
+                EditorFrustumSphereResult::OutsideVertical &&
+            SoftwareCullReason(Mesh("edge", "top-outside", 0, topOutside, depth, half),
+                state) == Reason::OutsideVerticalFov,
+            "shared sphere-frustum helper reports the vertical side plane");
 
         // Property: no sphere with a visible surface sample is ever culled.
         Random random;
@@ -313,6 +347,7 @@ int RunEditorRenderBatchTests()
         EditorRenderSceneRecords randomRecords;
         randomRecords.Build(randomScene);
         int falseNegatives = 0, visible = 0, culled = 0;
+        int softwareFalseNegatives = 0, softwareCulled = 0;
         for (const EditorViewportState& view : {View(), View(3, -2, 1, 37, -21),
                 View(-6, 4, 2, -120, 55), View(0, 0, 0, 179, 0)})
         {
@@ -321,14 +356,21 @@ int RunEditorRenderBatchTests()
             culled += static_cast<int>(randomBatches.statistics.culledFrustum);
             for (const auto& record : randomRecords.Records())
             {
+                const bool softwareVisible = SoftwareCullReason(
+                    randomScene.Instances()[record.sceneIndex], view) ==
+                    EditorWireframeCullReason::None;
+                if (!softwareVisible) ++softwareCulled;
                 if (!SphereVisibleBySampling(record.center, record.radius,
                         MakeEditorRenderFrameContext(view))) continue;
                 ++visible;
                 if (!accepted.count(record.sceneIndex)) ++falseNegatives;
+                if (!softwareVisible) ++softwareFalseNegatives;
             }
         }
         failures += Check(falseNegatives == 0 && visible > 500 && culled > 1000,
             "frustum culling has no false negatives across yaw/pitch views");
+        failures += Check(softwareFalseNegatives == 0 && softwareCulled > 1000,
+            "software renderer culling has no false negatives across yaw/pitch views");
     }
 
     // --- Projected-size culling, isolation and selected exemptions -----

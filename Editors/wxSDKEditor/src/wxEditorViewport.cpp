@@ -81,14 +81,8 @@ bool IsSceneInstanceVisible(const EditorRenderInstance& instance,
     const float y=dx*basis.up.x+dy*basis.up.y+dz*basis.up.z;
     const float z=dx*basis.forward.x+dy*basis.forward.y+dz*basis.forward.z;
     distance=z;
-    if(z+bounds.radius<camera.nearPlane||z-bounds.radius>camera.farPlane)
-        return false;
-    const float tanY=std::tan(camera.verticalFovDegrees*3.14159265358979323846f/360.0f);
-    const float tanX=tanY*static_cast<float>(state.width)/
-        static_cast<float>((std::max)(1,state.height));
-    const float depth=(std::max)(z,camera.nearPlane);
-    return std::fabs(x)<=depth*tanX+bounds.radius&&
-        std::fabs(y)<=depth*tanY+bounds.radius;
+    return TestEditorFrustumSphere(MakeEditorViewFrustum(camera),{x,y,z},
+        bounds.radius)==EditorFrustumSphereResult::Inside;
 }
 }
 
