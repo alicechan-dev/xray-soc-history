@@ -293,9 +293,9 @@ public:
             GetCharABCWidthsA(dc_, 0, 255, widths.data()))
         {
             overhang = metrics.tmOverhang;
-            for (const ABC& width : widths)
-                overhang = (std::max)({overhang, static_cast<LONG>(-width.abcA),
-                    static_cast<LONG>(-width.abcC)});
+            for (const ABC& glyph : widths)
+                overhang = (std::max)({overhang, static_cast<LONG>(-glyph.abcA),
+                    static_cast<LONG>(-glyph.abcC)});
         }
         padX_ = overhang + 2;
         padY_ = (std::max)(2L, metrics.tmHeight / 4);
