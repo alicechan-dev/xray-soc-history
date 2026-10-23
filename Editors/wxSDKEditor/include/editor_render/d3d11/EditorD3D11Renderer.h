@@ -220,6 +220,13 @@ struct EditorD3D11Diagnostics
     EditorTextureFilter textureFilter = EditorTextureFilter::Anisotropic8;
     bool mipmapsEnabled = true;
     std::size_t samplerCreations = 0;
+    // Late pass (blending, depth test or write off).
+    std::size_t sortedTransparentInstances = 0;
+    std::size_t blendStateChanges = 0;
+    std::size_t depthStateChanges = 0;
+    // BmmD detail stage applied / detail map absent or unsupported.
+    std::size_t detailSlots = 0;
+    std::size_t detailMissingSlots = 0;
     std::string status;
 };
 

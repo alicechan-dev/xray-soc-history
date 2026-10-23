@@ -251,7 +251,8 @@ inline void BoolProperty(Bytes& out, const char* name, bool value)
 // (Blenders/Blender.cpp: General / Priority / Strict sorting / Base Texture /
 // Name / Transform) followed by class-specific extras.
 inline Bytes BlenderRecord(const char* classId, const char* name, const Bytes& extras,
-    bool strictSorting = false)
+    bool strictSorting = false, const char* baseTexture = "$base0",
+    const char* baseTransform = "$null")
 {
     Bytes out(176, 0);
     char padded[8];
@@ -264,31 +265,65 @@ inline Bytes BlenderRecord(const char* classId, const char* name, const Bytes& e
     IntegerProperty(out, "Priority", 1);
     BoolProperty(out, "Strict sorting", strictSorting);
     PropertyHeader(out, 0, "Base Texture");
-    PropertyHeader(out, 3, "Name"); Fixed64(out, "$base0");
-    PropertyHeader(out, 1, "Transform"); Fixed64(out, "$null");
+    PropertyHeader(out, 3, "Name"); Fixed64(out, baseTexture);
+    PropertyHeader(out, 1, "Transform"); Fixed64(out, baseTransform);
     out.insert(out.end(), extras.begin(), extras.end());
     return out;
 }
 
-inline Bytes ShaderLibraryFile(const std::vector<Bytes>& blenders)
+// CMatrix record of chunk 1: name, mode, tcm, scaleU, scaleV, rotate,
+// scrollU, scrollV (WaveForm: u32 function, float arg[4]).
+inline Bytes MatrixRecord(const char* name, std::uint32_t mode, std::uint32_t tcm,
+    float scaleU, float scaleV, std::uint32_t scrollFunction = 0)
+{
+    Bytes out;
+    Z(out, name); U32(out, mode); U32(out, tcm);
+    const auto wave = [&out](std::uint32_t function, float a0, float a1)
+    { U32(out, function); F32(out, a0); F32(out, a1); F32(out, 0.0f); F32(out, 1.0f); };
+    wave(0, scaleU, 0.0f); wave(0, scaleV, 0.0f); wave(0, 0.0f, 0.0f);
+    wave(scrollFunction, 0.0f, scrollFunction ? 0.1f : 0.0f); wave(0, 0.0f, 0.0f);
+    return out;
+}
+
+inline Bytes ShaderLibraryFile(const std::vector<Bytes>& blenders, const Bytes& matrices = {})
 {
     Bytes list, file;
     for (std::size_t i = 0; i < blenders.size(); ++i)
         Chunk(list, static_cast<std::uint32_t>(i), blenders[i]);
     Chunk(file, 0, Bytes{});
-    Chunk(file, 1, Bytes{});
+    Chunk(file, 1, matrices);
     Chunk(file, 2, list);
     return file;
 }
 
-// Blender classes and alpha properties as found for these names in a
-// build-1935 shaders.xr: default (LM), def_aref (LM_AREF, ref 33),
-// def_trans (LM_AREF, ref 0, blend), flora\leaf_wave (D_TREE, blend),
-// models\window (MODELEbB, blend), models\transparent (MODEL, alpha),
-// def_vertex (V), def_add (S_SET, unsupported).
+// CBlender_Screen_SET properties after the base texture.
+inline Bytes ScreenSetProperties(std::uint32_t blending, bool clamp, int alphaRef,
+    bool zTest, bool zWrite, bool lighting)
+{
+    static const char* modes[10] = {"SET", "BLEND", "ADD", "MUL", "MUL_2X", "ALPHA-ADD",
+        "MUL_2X (B^D)", "SET (2r)", "BLEND (2r)", "BLEND (4r)"};
+    Bytes out;
+    PropertyHeader(out, 7, "Blending"); U32(out, blending); U32(out, 10);
+    for (std::uint32_t i = 0; i < 10; ++i) { U32(out, i); Fixed64(out, modes[i]); }
+    BoolProperty(out, "Texture clamp", clamp);
+    IntegerProperty(out, "Alpha ref", alphaRef);
+    BoolProperty(out, "Z-test", zTest);
+    BoolProperty(out, "Z-write", zWrite);
+    BoolProperty(out, "Lighting", lighting);
+    BoolProperty(out, "Fog", false);
+    return out;
+}
+
+// Blender classes and properties as found for these names in a build-1935
+// shaders.xr: default (LM), def_aref (LM_AREF, ref 33), def_trans (LM_AREF,
+// ref 0, blend), flora\leaf_wave (D_TREE, blend), models\window (MODELEbB,
+// blend), models\transparent (MODEL, alpha), def_vertex (V), def_add (S_SET
+// ADD, no Z-write, unlit, clamp), effects\wallmark (S_SET MUL_2X (B^D),
+// unsupported), levels\asfalt (BmmDold with a detail map scaled by
+// matrix 000d), test\glass_own (LM with its own base texture).
 inline Bytes StandardShaderLibrary()
 {
-    Bytes aref, trans, tree, window, modelAlpha, token;
+    Bytes aref, trans, tree, window, modelAlpha, detail;
     IntegerProperty(aref, "Alpha ref", 33);
     BoolProperty(aref, "Alpha-blend", false);
     IntegerProperty(trans, "Alpha ref", 0);
@@ -297,8 +332,9 @@ inline Bytes StandardShaderLibrary()
     BoolProperty(window, "Alpha-Blend", true);
     BoolProperty(modelAlpha, "Use alpha-channel", true);
     IntegerProperty(modelAlpha, "Alpha ref", 0);
-    PropertyHeader(token, 7, "Mode");
-    U32(token, 0); U32(token, 1); U32(token, 0); Fixed64(token, "ADD");
+    PropertyHeader(detail, 0, "Detail map");
+    PropertyHeader(detail, 3, "Name"); Fixed64(detail, "test\\detail");
+    PropertyHeader(detail, 1, "Transform"); Fixed64(detail, "000d");
     return ShaderLibraryFile({
         BlenderRecord("LM", "default", {}),
         BlenderRecord("LM_AREF", "def_aref", aref),
@@ -307,7 +343,11 @@ inline Bytes StandardShaderLibrary()
         BlenderRecord("MODELEbB", "models\\window", window),
         BlenderRecord("MODEL", "models\\transparent", modelAlpha),
         BlenderRecord("V", "def_vertex", {}),
-        BlenderRecord("S_SET", "def_add", token)});
+        BlenderRecord("S_SET", "def_add", ScreenSetProperties(2, true, 32, true, false, false)),
+        BlenderRecord("S_SET", "effects\\wallmark", ScreenSetProperties(6, true, 0, true, false, false)),
+        BlenderRecord("BmmDold", "levels\\asfalt", detail),
+        BlenderRecord("LM", "test\\glass_own", {}, false, "test\\blue")},
+        MatrixRecord("000d", 1, 1, 4.0f, 2.0f));
 }
 
 // Uncompressed A8R8G8B8 DDS from BGRA texels (one mip).

@@ -238,6 +238,7 @@ struct Fixture
             Write(textures / "red.dds", BuildBgraDds(4, 4, Fill(4, 4, 0, 0, 255, 255))) &&
             Write(textures / "blue.dds", BuildBgraDds(4, 4, Fill(4, 4, 255, 0, 0, 255))) &&
             Write(textures / "gray.dds", BuildBgraDds(4, 4, Fill(4, 4, 128, 128, 128, 255))) &&
+            Write(textures / "detail.dds", BuildBgraDds(4, 4, Fill(4, 4, 64, 64, 64, 255))) &&
             Write(textures / "half.dds", BuildBgraDds(4, 4, Fill(4, 4, 255, 255, 255, 128))) &&
             Write(textures / "clear.dds", BuildBgraDds(4, 4, Fill(4, 4, 0, 0, 255, 0))) &&
             Write(textures / "cutout.dds", BuildBgraDds(8, 8, Cutout())) &&
@@ -264,6 +265,9 @@ struct Fixture
         object("cube", UvQuad(), {Surface("s", "default", "test\\cube")});
         object("broken", UvQuad(), {Surface("s", "default", "test\\broken")});
         object("additive", UvQuad(), {Surface("s", "def_add", "test\\red")});
+        object("wallmark", UvQuad(), {Surface("s", "effects\\wallmark", "test\\red")});
+        object("asfalt", UvQuad(), {Surface("s", "levels\\asfalt", "test\\gray")});
+        object("ownbase", UvQuad(), {Surface("s", "test\\glass_own", "test\\red")});
         object("cutout", UvQuad(), {Surface("s", "def_aref", "test\\cutout")});
         object("opaquealpha", UvQuad(), {Surface("s", "default", "test\\cutout")});
         object("blend", UvQuad(), {Surface("s", "def_trans", "test\\half")});
@@ -356,8 +360,8 @@ bool RunTexturedRendererTests()
     ok &= Check(fixture.Create(), "synthetic game-data root, textures, shaders.xr and objects");
     if (!ok) return false;
     const auto& report = fixture.gameData.Report();
-    ok &= Check(report.texturesIndexed && report.shadersLoaded && report.textures.textures == 11 &&
-        report.blenders == 8, "game-data root indexes textures and loads shaders.xr");
+    ok &= Check(report.texturesIndexed && report.shadersLoaded && report.textures.textures == 12 &&
+        report.blenders == 11, "game-data root indexes textures and loads shaders.xr");
 
     EditorD3D11Renderer renderer;
     std::string reason;
@@ -459,7 +463,7 @@ bool RunTexturedRendererTests()
     {
         Image image;
         render({fixture.Instance("missing", -2.5f, 1.2f, 0), fixture.Instance("cube", 0, 1.2f, 0),
-            fixture.Instance("broken", 2.5f, 1.2f, 0), fixture.Instance("additive", -2.5f, -1.2f, 0),
+            fixture.Instance("broken", 2.5f, 1.2f, 0), fixture.Instance("wallmark", -2.5f, -1.2f, 0),
             fixture.Instance("nouv", 0, -1.2f, 0)}, Textured(), image, front);
         const auto& d = renderer.Diagnostics();
         const auto magenta = [](const Rgba& p) { return p.r > 100 && p.b > 80 && p.g < p.r / 2; };
@@ -472,7 +476,7 @@ bool RunTexturedRendererTests()
         ok &= Check(magenta(missing), "missing textures draw the magenta checker");
         ok &= Check(orange(cube) && orange(broken), "unsupported and malformed textures draw orange");
         ok &= Check(additive.b > additive.r + 50 && additive.g > additive.r + 40,
-            "an unsupported blender draws the cyan checker");
+            "an unsupported blender (S_SET MUL_2X (B^D)) draws the cyan checker");
         ok &= Check(Close(noUv, 217, 204, 77), "faces without UVs draw flat yellow");
         if (!magenta(missing) || !orange(cube) || !orange(broken))
         { Report("missing", missing); Report("cube", cube); Report("broken", broken); Report("additive", additive); Report("nouv", noUv); }
@@ -496,6 +500,49 @@ bool RunTexturedRendererTests()
             Close(Projected(image, front, 2.0f, 0, 0), 255, 255, 0),
             "an opaque blender ignores the texture's alpha channel");
         ok &= Check(renderer.Diagnostics().alphaTestSlots == 1, "one alpha-test slot");
+    }
+
+    // S_SET ADD (def_add): ONE/ONE over what is behind, unlit even in a lit
+    // view (Lighting = 0), no depth writes.
+    {
+        Image image;
+        render({fixture.Instance("additive", 0, 0, 0)}, Textured(true), image, front);
+        const Rgba added = Projected(image, front, 0, 0, 0);
+        ok &= Check(Close(added, 255, 17, 19, 2) && renderer.Diagnostics().blendDrawCalls == 1,
+            "S_SET ADD adds the unlit texel to the background");
+        if (!Close(added, 255, 17, 19, 2)) Report("additive", added);
+    }
+
+    // CBlender_BmmD detail map: base * detail * 2 (64/255 detail halves it).
+    {
+        Image image;
+        render({fixture.Instance("asfalt", 0, 0, 0)}, Textured(), image, front);
+        const Rgba detailed = Projected(image, front, 0, 0, 0);
+        ok &= Check(Close(detailed, 64, 64, 64, 2) && renderer.Diagnostics().detailSlots == 1,
+            "the detail stage modulates the base texture by detail * 2");
+        if (!Close(detailed, 64, 64, 64, 2)) Report("detail", detailed);
+    }
+
+    // A literal base texture in the blender replaces the surface texture.
+    {
+        Image image;
+        render({fixture.Instance("ownbase", 0, 0, 0)}, Textured(), image, front);
+        ok &= Check(Close(Projected(image, front, 0, 0, 0), 0, 0, 255),
+            "the blender's own base texture is drawn instead of the surface texture");
+    }
+
+    // Two overlapping blended instances of one asset draw far to near: the
+    // near half-transparent quad blends over the far one (195), whereas
+    // near-first drawing would let depth writes hide the far one (135).
+    {
+        Image image;
+        render({fixture.Instance("blend", 0.3f, 0, 3.0f), fixture.Instance("blend", 0, 0, 0)},
+            Textured(), image, front);
+        const Rgba overlap = Projected(image, front, 0.05f, 0, 0);
+        ok &= Check(Close(overlap, 195, 195, 196, 4) &&
+            renderer.Diagnostics().sortedTransparentInstances == 2,
+            "blended instances are sorted far to near inside one batch");
+        if (!Close(overlap, 195, 195, 196, 4)) Report("overlap", overlap);
     }
 
     // Blending (LM_AREF, reference 0, Alpha-blend) after opaque geometry.

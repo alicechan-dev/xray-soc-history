@@ -112,7 +112,8 @@ int ShaderLibraryTests()
     const Bytes file = editor_test_objects::StandardShaderLibrary();
     std::string reason;
     failures += Check(library.Parse(file.data(), file.size(), &reason) &&
-        library.Count() == 8, "synthetic shaders.xr parses every blender");
+        library.Count() == 11 && library.MatrixCount() == 1,
+        "synthetic shaders.xr parses every blender and matrix");
     const auto* aref = library.Find("DEF_AREF");
     failures += Check(aref && aref->classId == "LM_AREF" && aref->alphaReference == 33 &&
         aref->alphaBlendPresent && !aref->alphaBlend && aref->propertiesComplete &&
@@ -121,8 +122,18 @@ int ShaderLibraryTests()
     failures += Check(trans && trans->strictSorting && trans->alphaBlend,
         "strict sorting and alpha-blend flags are read");
     const auto* additive = library.Find("def_add");
-    failures += Check(additive && additive->propertiesComplete && additive->classId == "S_SET",
-        "token properties are skipped by their serialized size");
+    failures += Check(additive && additive->propertiesComplete && additive->classId == "S_SET" &&
+        additive->blendToken == 2 && additive->textureClamp && additive->zTest &&
+        !additive->zWrite && !additive->lighting,
+        "S_SET Blending token, clamp, Z-test, Z-write and Lighting are read");
+    const auto* asphalt = library.Find("levels\\asfalt");
+    const auto* scale = library.FindMatrix("000D");
+    failures += Check(asphalt && asphalt->textures.size() == 2 &&
+        asphalt->textures[0].section == "Base Texture" && asphalt->textures[0].texture == "$base0" &&
+        asphalt->textures[1].section == "Detail map" && asphalt->textures[1].texture == "test\\detail" &&
+        asphalt->textures[1].transform == "000d" && scale && scale->mode == EditorHistoricalMatrix::Tcm &&
+        scale->tcm == 1 && scale->scaleU.Evaluate(5.0f) == 4.0f,
+        "texture stage bindings, transforms and constant matrices are read");
 
     auto material = [&](const char* shader, const char* texture = "a\\b", std::uint32_t flags = 0)
     {
@@ -135,25 +146,53 @@ int ShaderLibraryTests()
     failures += Check(opaque.status == EditorMaterialStatus::Resolved &&
         opaque.alphaMode == EditorMaterialAlphaMode::Opaque && opaque.textureId == "a\\b",
         "LM blender is opaque");
+    failures += Check(opaque.blendOp == EditorMaterialBlendOp::None && !opaque.alphaTest &&
+        opaque.depthTest && opaque.depthWrite && opaque.lit && opaque.castsShadow &&
+        opaque.fidelity == EditorMaterialFidelity::Exact, "LM editor path: depth test and write, lit, casts");
     const auto cutout = material("def_aref");
     failures += Check(cutout.alphaMode == EditorMaterialAlphaMode::AlphaTest &&
-        cutout.alphaReference > 32.9f / 255.0f && cutout.alphaReference < 33.1f / 255.0f,
+        cutout.alphaReferenceValue == 33 && cutout.alphaTest &&
+        cutout.alphaReference > 32.9f / 255.0f && cutout.alphaReference < 33.1f / 255.0f &&
+        cutout.depthWrite && cutout.castsShadow,
         "LM_AREF uses its serialized alpha reference");
-    failures += Check(material("def_trans").alphaMode == EditorMaterialAlphaMode::Blend,
-        "zero-reference blended LM_AREF is a blend material");
+    const auto transMaterial = material("def_trans");
+    failures += Check(transMaterial.alphaMode == EditorMaterialAlphaMode::Blend &&
+        transMaterial.blendOp == EditorMaterialBlendOp::Alpha && transMaterial.alphaTest &&
+        transMaterial.alphaReferenceValue == 0 && transMaterial.depthWrite && !transMaterial.castsShadow,
+        "blended LM_AREF keeps alpha test at reference 0 and depth writes (editor path)");
     const auto tree = material("flora\\leaf_wave");
     failures += Check(tree.alphaMode == EditorMaterialAlphaMode::AlphaTestBlend &&
-        tree.alphaReference > 199.0f / 255.0f, "D_TREE uses the editor reference 200");
-    failures += Check(material("models\\window").alphaMode == EditorMaterialAlphaMode::Blend,
-        "MODELEbB with blending is a blend material");
+        tree.alphaReference > 199.0f / 255.0f && tree.castsShadow &&
+        tree.fidelity == EditorMaterialFidelity::Approximate,
+        "D_TREE uses the editor reference 200 and is drawn as an approximate cutout");
+    const auto window = material("models\\window");
+    failures += Check(window.alphaMode == EditorMaterialAlphaMode::Blend && !window.depthWrite &&
+        !window.alphaTest && window.fidelity == EditorMaterialFidelity::Partial,
+        "MODELEbB with blending: no depth write, environment stage reported as partial");
     failures += Check(material("models\\transparent").alphaMode ==
         EditorMaterialAlphaMode::Blend, "MODEL with alpha channel and zero reference blends");
     failures += Check(material("def_vertex").alphaMode == EditorMaterialAlphaMode::Opaque,
         "V blender is opaque even when the texture carries alpha");
-    const auto unsupported = material("def_add");
+    const auto add = material("def_add");
+    failures += Check(add.status == EditorMaterialStatus::Resolved &&
+        add.alphaMode == EditorMaterialAlphaMode::Blend &&
+        add.blendOp == EditorMaterialBlendOp::Additive && !add.alphaTest && add.depthTest &&
+        !add.depthWrite && !add.lit && add.clampAddress && !add.castsShadow,
+        "S_SET ADD renders additively, unlit, clamped, without depth writes");
+    const auto unsupported = material("effects\\wallmark");
     failures += Check(unsupported.status == EditorMaterialStatus::UnsupportedBlender &&
-        unsupported.alphaMode == EditorMaterialAlphaMode::Unsupported,
-        "blenders without a confirmed editor path are unsupported");
+        unsupported.alphaMode == EditorMaterialAlphaMode::Unsupported &&
+        unsupported.fidelity == EditorMaterialFidelity::Unsupported &&
+        !unsupported.fidelityNote.empty() && !unsupported.castsShadow,
+        "S_SET MUL_2X (B^D) stays unsupported with a reason");
+    const auto detail = material("levels\\asfalt");
+    failures += Check(detail.alphaMode == EditorMaterialAlphaMode::Opaque &&
+        detail.detailTextureId == "test\\detail" && detail.detailScaleU == 4.0f &&
+        detail.detailScaleV == 2.0f && detail.textureId == "a\\b",
+        "BmmDold keeps the surface base texture and adds its scaled detail map");
+    const auto own = material("test\\glass_own");
+    failures += Check(own.textureFromBlender && own.textureId == "test\\blue" &&
+        own.textureReference == "test\\blue", "a literal blender base texture replaces the surface texture");
     failures += Check(material("missing").status == EditorMaterialStatus::UnknownShader,
         "unknown engine shaders are reported");
     failures += Check(material("default", "").status == EditorMaterialStatus::MissingTexture,
@@ -509,7 +548,7 @@ int GameDataRootTests(const std::filesystem::path& root)
 
     EditorGameDataRoot complete;
     const auto& report = complete.Configure(root / "sdk" / "gamedata_unpacked");
-    failures += Check(report.Usable() && report.shadersLoaded && report.blenders == 8 &&
+    failures += Check(report.Usable() && report.shadersLoaded && report.blenders == 11 &&
         report.textures.textures == 1, "a complete root indexes textures and loads shaders.xr");
     EditorHistoricalSurface surface;
     surface.shader = "def_aref"; surface.texture = "prop\\fence";
