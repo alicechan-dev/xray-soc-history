@@ -3,6 +3,7 @@
 #include "editor_assets/EditorHistoricalMaterial.h"
 #include "editor_assets/EditorHistoricalTexture.h"
 #include "editor_assets/EditorStaticMeshDecoder.h"
+#include "editor_render/EditorTextureWorkingSet.h"
 
 #include "EditorTestObjectFiles.h"
 
@@ -13,11 +14,12 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 // Headless, wx-free and D3D-free tests for historical surfaces, UV decoding,
-// shaders.xr classification, texture resolution, DDS decoding and the
-// game-data root.  Every
+// shaders.xr classification, texture resolution, DDS decoding, the
+// game-data root and the texture working set.  Every
 // input is synthetic; no historical asset is read.
 
 namespace
@@ -410,6 +412,117 @@ int GameDataRootTests(const std::filesystem::path& root)
     return failures;
 }
 
+template <typename Done>
+void Spin(EditorTextureWorkingSet& set, Done done)
+{
+    for (int spin = 0; spin < 2000 && !done(); ++spin)
+    {
+        set.Pump();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+int TextureWorkingSetTests(const std::filesystem::path& root)
+{
+    int failures = 0;
+    const auto textures = root / "gamedata" / "textures";
+    const Bytes dds = BuildDds(4, 4, "DXT1", 1, Bc1Block());
+    for (const char* name : {"a", "b", "c", "d"})
+        Write(textures / (std::string(name) + ".dds"), dds);
+    Write(textures / "cube.dds", BuildDds(4, 4, "DXT1", 1, Bc1Block(), 0, 0, 0, 0, 0, 0xfe00));
+    EditorGameDataRoot gameData;
+    gameData.Configure(root / "gamedata");
+
+    EditorTextureWorkingSet unbound;
+    unbound.Request("a", false, 0);
+    failures += Check(unbound.Find("a") && unbound.Find("a")->state == EditorTextureState::Unavailable &&
+        !unbound.HasPendingWork(), "without a root requests are unavailable, not queued");
+
+    EditorTextureWorkingSet set;
+    set.Bind(&gameData);
+    set.Request("missing", false, 0);
+    set.Request("..\\a", false, 0);
+    failures += Check(set.Find("missing")->state == EditorTextureState::Missing &&
+        set.Find("..\\a")->state == EditorTextureState::InvalidReference,
+        "missing and unsafe references settle immediately");
+    set.Request("a", false, 5);
+    set.Request("b", false, 1);
+    set.Request("c", true, 9);
+    set.Request("cube", false, 7);
+    set.LoadQueuedNow();
+    const auto* a = set.Find("a");
+    failures += Check(a && a->state == EditorTextureState::Ready && a->width == 4 &&
+        a->sourceFormat == "DXT1" && set.Statistics().readyBytes == 3 * 8,
+        "queued textures decode into CPU memory");
+    failures += Check(set.Find("cube")->state == EditorTextureState::Unsupported,
+        "cube maps are reported unsupported");
+    failures += Check(set.Statistics().loads == 4 && set.Statistics().queued == 0,
+        "every queued texture was loaded once");
+
+    set.MarkResident("a");
+    failures += Check(set.Find("a")->state == EditorTextureState::Resident &&
+        set.Find("a")->texture.bytes.empty() && set.Statistics().readyBytes == 2 * 8,
+        "residency releases CPU texels");
+    set.Request("d", false, 0);
+    const std::size_t generation = set.Generation();
+    set.Reset();
+    failures += Check(set.Generation() != generation && set.Find("a") &&
+        !set.Find("b") && !set.Find("d") && !set.Find("missing") &&
+        set.Statistics().readyBytes == 0 && !set.HasPendingWork(),
+        "a new working set keeps resident textures and drops everything else");
+    set.MarkEvicted("a");
+    failures += Check(!set.Find("a"), "evicted textures are forgotten");
+
+    // Priority: with one loader slot the selected texture goes first, then
+    // the lowest rank.
+    EditorTextureWorkingSetLimits serial;
+    serial.maximumInFlight = 1;
+    EditorTextureWorkingSet ordered(serial);
+    ordered.Bind(&gameData);
+    ordered.Request("a", false, 5);
+    ordered.Request("b", false, 1);
+    ordered.Request("c", true, 9);
+    std::vector<std::string> sequence;
+    Spin(ordered, [&]
+    {
+        for (const char* id : {"a", "b", "c"})
+        {
+            const EditorTextureState state = ordered.Find(id)->state;
+            if (state != EditorTextureState::Queued &&
+                std::find(sequence.begin(), sequence.end(), id) == sequence.end())
+                sequence.push_back(id);
+        }
+        return !ordered.HasPendingWork();
+    });
+    failures += Check(sequence == std::vector<std::string>({"c", "b", "a"}),
+        "the loader thread takes selected, then nearest textures first");
+    failures += Check(ordered.Statistics().ready == 3, "background loads complete through Pump");
+
+    // Decoded-but-not-uploaded texels pause loading at the limit.
+    EditorTextureWorkingSetLimits tight;
+    tight.maximumReadyBytes = 8;
+    tight.maximumInFlight = 1;
+    EditorTextureWorkingSet bounded(tight);
+    bounded.Bind(&gameData);
+    bounded.Request("a", false, 0);
+    bounded.Request("b", false, 1);
+    Spin(bounded, [&] { return bounded.Statistics().ready != 0 && bounded.InFlight() == 0; });
+    bounded.Pump();
+    failures += Check(bounded.Statistics().ready == 1 && bounded.Statistics().queued == 1,
+        "loading pauses while decoded texels exceed the limit");
+    bounded.MarkResident("a");
+    Spin(bounded, [&] { return bounded.Statistics().ready != 0; });
+    failures += Check(bounded.Statistics().ready == 1 && bounded.Statistics().resident == 1,
+        "uploading frees room for the next load");
+
+    // Reconfiguring the root invalidates every record.
+    gameData.Configure(root / "gamedata");
+    bounded.Request("c", false, 0);
+    failures += Check(!bounded.Find("a") && !bounded.Find("b") && bounded.Find("c"),
+        "a root change clears the working set");
+    return failures;
+}
+
 int UvTests(const std::filesystem::path& root)
 {
     int failures = 0;
@@ -513,6 +626,7 @@ int RunEditorMaterialTests()
     failures += CatalogTests(root / "catalog");
     failures += UvTests(root / "objects");
     failures += GameDataRootTests(root / "roots");
+    failures += TextureWorkingSetTests(root / "workingset");
     std::error_code error;
     std::filesystem::remove_all(root, error);
     return failures;
