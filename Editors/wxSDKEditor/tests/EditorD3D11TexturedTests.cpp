@@ -122,6 +122,21 @@ Bytes Quadrants(bool swapped = false)
     return texels;
 }
 
+// 16x16 A8R8G8B8 with a stored chain whose levels are red, green, blue,
+// white and yellow, so the sampled level is visible.
+Bytes MipColors()
+{
+    static const unsigned char colors[5][4] = {
+        {0, 0, 255, 255}, {0, 255, 0, 255}, {255, 0, 0, 255}, {255, 255, 255, 255},
+        {0, 255, 255, 255}};
+    Bytes payload;
+    for (std::uint32_t level = 0, size = 16; level < 5; ++level, size /= 2)
+        for (std::uint32_t i = 0; i < size * size; ++i)
+            payload.insert(payload.end(), colors[level], colors[level] + 4);
+    return BuildDds(16, 16, nullptr, 5, payload, 32, 0x00ff0000, 0x0000ff00, 0x000000ff,
+        0xff000000);
+}
+
 // 8x8 yellow; the left half has alpha 0.
 Bytes Cutout()
 {
@@ -219,6 +234,7 @@ struct Fixture
             dxt1Chain.insert(dxt1Chain.end(), redBlock.begin(), redBlock.end());
         bool ok = Write(root / "gamedata" / "shaders.xr", StandardShaderLibrary()) &&
             Write(textures / "checker.dds", BuildBgraDds(8, 8, Quadrants())) &&
+            Write(textures / "mipcolors.dds", MipColors()) &&
             Write(textures / "red.dds", BuildBgraDds(4, 4, Fill(4, 4, 0, 0, 255, 255))) &&
             Write(textures / "blue.dds", BuildBgraDds(4, 4, Fill(4, 4, 255, 0, 0, 255))) &&
             Write(textures / "gray.dds", BuildBgraDds(4, 4, Fill(4, 4, 128, 128, 128, 255))) &&
@@ -240,6 +256,7 @@ struct Fixture
         MeshSpec twoMaterials = UvQuad();
         twoMaterials.faceSurface = {0, 1};
         object("checker", UvQuad(), {Surface("s", "default", "test\\checker")});
+        object("mipquad", UvQuad(), {Surface("s", "default", "test\\mipcolors")});
         object("twomat", twoMaterials, {Surface("red", "default", "test\\red"),
             Surface("blue", "default", "test\\blue")});
         object("shared", UvQuad(), {Surface("s", "default", "test\\red")});
@@ -339,7 +356,7 @@ bool RunTexturedRendererTests()
     ok &= Check(fixture.Create(), "synthetic game-data root, textures, shaders.xr and objects");
     if (!ok) return false;
     const auto& report = fixture.gameData.Report();
-    ok &= Check(report.texturesIndexed && report.shadersLoaded && report.textures.textures == 10 &&
+    ok &= Check(report.texturesIndexed && report.shadersLoaded && report.textures.textures == 11 &&
         report.blenders == 8, "game-data root indexes textures and loads shaders.xr");
 
     EditorD3D11Renderer renderer;
@@ -378,9 +395,13 @@ bool RunTexturedRendererTests()
         ok &= Check(regions, "UV regions sample the expected checker quadrants");
         if (!regions) { Report("tl", tl); Report("tr", tr); Report("bl", bl); Report("br", br); }
         ok &= Check(d.texturedPreview && d.texturedSlots == 1 && d.materialDraws == 1 &&
-            d.texturesResident == 1 && d.textureGpuBytes == 8 * 8 * 4 &&
+            d.texturesResident == 1 && d.textureGpuBytes == 256 + 64 + 16 + 4 &&
             d.pendingTextureSlots == 0 && d.drawCalls == 1,
-            "one textured slot, one draw, one resident texture");
+            "one textured slot, one draw, one resident texture with its generated mips");
+        const EditorTextureRecord* checker = textures.Find("test\\checker");
+        ok &= Check(checker && checker->sourceMipLevels == 1 && checker->generatedMips &&
+            checker->mipLevels == 4 && !checker->decompressedFromBlocks,
+            "a single-level BGRA texture gets a complete box-filtered chain");
         ok &= Check(d.normalInputLayout.find("TEXCOORD0@24") != std::string::npos,
             "the input layout carries TEXCOORD0 at byte 24");
         ok &= Check(textures.Statistics().resident == 1 && textures.Statistics().readyBytes == 0,
@@ -507,6 +528,64 @@ bool RunTexturedRendererTests()
             "two-sided back faces shade like front faces");
         if (!Close(twoSided, facing.r, facing.g, facing.b, 4)) { Report("two-sided", twoSided); Report("front", facing); }
         ok &= Check(renderer.Diagnostics().twoSidedSlots == 1, "one two-sided slot");
+    }
+
+    // Mip chain selection: a quad far smaller than its 16x16 texture samples
+    // the stored small levels; with mipmaps off it keeps level 0 (red).
+    {
+        EditorRenderInstance tiny = fixture.Instance("mipquad", 0, 0, 0);
+        tiny.transform.sx = tiny.transform.sy = tiny.transform.sz = 0.06f;
+        EditorD3D11RenderOptions mips = Textured();
+        mips.textureFilter = EditorTextureFilter::Trilinear;
+        EditorD3D11RenderOptions noMips = mips;
+        noMips.mipmaps = false;
+        Image withMips, withoutMips, near;
+        render({tiny}, mips, withMips, front);
+        const Rgba sampled = Projected(withMips, front, 0, 0, 0);
+        render({tiny}, noMips, withoutMips, front);
+        const Rgba levelZero = Projected(withoutMips, front, 0, 0, 0);
+        render({fixture.Instance("mipquad", 0, 0, 0)}, mips, near, front);
+        const Rgba magnified = Projected(near, front, 0, 0, 0);
+        const bool selected = (sampled.g > 100 || sampled.b > 100) && !Close(sampled, 255, 0, 0, 40) &&
+            Close(levelZero, 255, 0, 0) && Close(magnified, 255, 0, 0);
+        ok &= Check(selected, "minified surfaces sample stored mip levels; mipmaps off keeps level 0");
+        if (!selected) { Report("minified", sampled); Report("no mips", levelZero); Report("magnified", magnified); }
+        ok &= Check(renderer.Diagnostics().samplerCreations >= 2,
+            "material samplers are created per filter setting");
+        const std::size_t created = renderer.Diagnostics().samplerCreations;
+        render({tiny}, mips, withMips, front);
+        ok &= Check(renderer.Diagnostics().samplerCreations == created,
+            "unchanged filter settings reuse their samplers");
+    }
+
+    // Sampler filtering: magnified point sampling shows only texel colors;
+    // trilinear filtering blends across texel edges.
+    {
+        const auto intermediates = [&](EditorTextureFilter filter)
+        {
+            EditorD3D11RenderOptions options = Textured();
+            options.textureFilter = filter;
+            Image image;
+            render({fixture.Instance("checker", 0, 0, 0)}, options, image, front);
+            const auto a = ProjectEditorWorldPoint({-0.9f, 0.9f, 0}, MakeEditorRenderFrameContext(front));
+            const auto b = ProjectEditorWorldPoint({0.9f, -0.9f, 0}, MakeEditorRenderFrameContext(front));
+            std::size_t count = 0;
+            for (int y = static_cast<int>(a.screenY); y < static_cast<int>(b.screenY); ++y)
+                for (int x = static_cast<int>(a.screenX); x < static_cast<int>(b.screenX); ++x)
+                {
+                    const Rgba p = image.At(x, y);
+                    const bool texel = Close(p, 255, 0, 0, 1) || Close(p, 0, 255, 0, 1) ||
+                        Close(p, 0, 0, 255, 1) || Close(p, 255, 255, 255, 1);
+                    count += texel ? 0u : 1u;
+                }
+            return count;
+        };
+        const std::size_t point = intermediates(EditorTextureFilter::Point);
+        const std::size_t linear = intermediates(EditorTextureFilter::Trilinear);
+        ok &= Check(point == 0 && linear > 20,
+            "point filtering keeps texel colors; trilinear blends between texels");
+        if (!(point == 0 && linear > 20))
+            std::cerr << "  intermediate pixels: point " << point << " trilinear " << linear << '\n';
     }
 
     // Color handling: texels and the target are UNORM end to end, as in the
@@ -669,14 +748,14 @@ bool RunTexturedRendererTests()
     // reloaded on demand.
     {
         EditorD3D11TestHooks hooks;
-        hooks.maximumTextureBytes = 300;  // one 8x8 BGRA texture
+        hooks.maximumTextureBytes = 400;  // one 8x8 BGRA texture with its mips
         renderer.SetTestHooks(hooks);
         Image image;
         render({fixture.Instance("checker", -1.5f, 0, 0), fixture.Instance("opaquealpha", 1.5f, 0, 0)},
             Textured(), image, front);
         render({fixture.Instance("checker", -1.5f, 0, 0)}, Textured(), image, front);
         ok &= Check(renderer.Diagnostics().texturesResident == 1 &&
-            renderer.Diagnostics().textureGpuBytes <= 300,
+            renderer.Diagnostics().textureGpuBytes <= 400,
             "textures not drawn this frame are evicted beyond the budget");
         render({fixture.Instance("opaquealpha", 1.5f, 0, 0)}, Textured(), image, front);
         ok &= Check(Close(Projected(image, front, 1.5f, 0, 0), 255, 255, 0) &&

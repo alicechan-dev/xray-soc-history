@@ -200,9 +200,200 @@ EditorTextureDecodeStatus DecodeEditorDdsTexture(const std::uint8_t* data,
             break;
         }
     }
+    result.sourceMipLevels = mipLevels;
     texture = std::move(result);
     if (reason) reason->clear();
     return EditorTextureDecodeStatus::Decoded;
+}
+
+namespace
+{
+struct Rgb { int r, g, b; };
+
+Rgb Expand565(std::uint32_t value)
+{
+    const int r = static_cast<int>((value >> 11) & 31u);
+    const int g = static_cast<int>((value >> 5) & 63u);
+    const int b = static_cast<int>(value & 31u);
+    return {(r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)};
+}
+
+int Mix(int a, int b, int weightA, int weightB)
+{
+    const int total = weightA + weightB;
+    return (a * weightA + b * weightB + total / 2) / total;
+}
+
+// Writes one decoded 4x4 color block (BGRA) into `out` rows of `pitch`.
+void DecodeColorBlock(const std::uint8_t* block, bool allowThreeColor,
+    std::uint8_t* out, std::size_t pitch)
+{
+    const std::uint32_t c0 = block[0] | (block[1] << 8);
+    const std::uint32_t c1 = block[2] | (block[3] << 8);
+    const std::uint32_t indices = static_cast<std::uint32_t>(block[4]) |
+        (static_cast<std::uint32_t>(block[5]) << 8) |
+        (static_cast<std::uint32_t>(block[6]) << 16) |
+        (static_cast<std::uint32_t>(block[7]) << 24);
+    const Rgb a = Expand565(c0), b = Expand565(c1);
+    Rgb palette[4] = {a, b, {}, {}};
+    int alpha[4] = {255, 255, 255, 255};
+    if (c0 > c1 || !allowThreeColor)
+    {
+        palette[2] = {Mix(a.r, b.r, 2, 1), Mix(a.g, b.g, 2, 1), Mix(a.b, b.b, 2, 1)};
+        palette[3] = {Mix(a.r, b.r, 1, 2), Mix(a.g, b.g, 1, 2), Mix(a.b, b.b, 1, 2)};
+    }
+    else
+    {
+        palette[2] = {Mix(a.r, b.r, 1, 1), Mix(a.g, b.g, 1, 1), Mix(a.b, b.b, 1, 1)};
+        palette[3] = {0, 0, 0};
+        alpha[3] = 0;
+    }
+    for (int texel = 0; texel < 16; ++texel)
+    {
+        const int index = static_cast<int>((indices >> (texel * 2)) & 3u);
+        std::uint8_t* pixel = out + (texel / 4) * pitch + (texel % 4) * 4;
+        pixel[0] = static_cast<std::uint8_t>(palette[index].b);
+        pixel[1] = static_cast<std::uint8_t>(palette[index].g);
+        pixel[2] = static_cast<std::uint8_t>(palette[index].r);
+        pixel[3] = static_cast<std::uint8_t>(alpha[index]);
+    }
+}
+}
+
+bool DecompressEditorBlockTexture(EditorDdsTexture& texture, std::size_t maximumBytes,
+    std::string* reason)
+{
+    if (texture.format == EditorTextureFormat::BGRA8) { if (reason) reason->clear(); return true; }
+    if (texture.mips.empty() || texture.width % 4 || texture.height % 4)
+    {
+        if (reason) *reason = "Block texture has no aligned top level.";
+        return false;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(texture.width) * texture.height * 4;
+    if (bytes > maximumBytes)
+    {
+        if (reason) *reason = "Decoded block texture would exceed the memory limit.";
+        return false;
+    }
+    const EditorTextureMip& top = texture.mips.front();
+    const std::size_t blockBytes = texture.format == EditorTextureFormat::BC1 ? 8u : 16u;
+    const std::size_t blocksWide = texture.width / 4, blocksHigh = texture.height / 4;
+    if (top.size < blocksWide * blocksHigh * blockBytes ||
+        top.offset + top.size > texture.bytes.size())
+    {
+        if (reason) *reason = "Block texture top level is truncated.";
+        return false;
+    }
+    std::vector<std::uint8_t> output(bytes);
+    const std::size_t pitch = static_cast<std::size_t>(texture.width) * 4;
+    for (std::size_t by = 0; by < blocksHigh; ++by)
+        for (std::size_t bx = 0; bx < blocksWide; ++bx)
+        {
+            const std::uint8_t* block = texture.bytes.data() + top.offset +
+                (by * blocksWide + bx) * blockBytes;
+            std::uint8_t* out = output.data() + by * 4 * pitch + bx * 16;
+            if (texture.format == EditorTextureFormat::BC1)
+            {
+                DecodeColorBlock(block, true, out, pitch);
+                continue;
+            }
+            DecodeColorBlock(block + 8, false, out, pitch);
+            if (texture.format == EditorTextureFormat::BC2)
+            {
+                // Explicit 4-bit alpha, texel i in bits 4i..4i+3.
+                for (int texel = 0; texel < 16; ++texel)
+                {
+                    const int value = (block[texel / 2] >> ((texel % 2) * 4)) & 15;
+                    out[(texel / 4) * pitch + (texel % 4) * 4 + 3] =
+                        static_cast<std::uint8_t>(value * 17);
+                }
+                continue;
+            }
+            // BC3 interpolated alpha.
+            const int a0 = block[0], a1 = block[1];
+            int alphas[8] = {a0, a1};
+            if (a0 > a1)
+                for (int i = 1; i < 7; ++i) alphas[i + 1] = Mix(a0, a1, 7 - i, i);
+            else
+            {
+                for (int i = 1; i < 5; ++i) alphas[i + 1] = Mix(a0, a1, 5 - i, i);
+                alphas[6] = 0; alphas[7] = 255;
+            }
+            std::uint64_t bits = 0;
+            for (int i = 0; i < 6; ++i)
+                bits |= static_cast<std::uint64_t>(block[2 + i]) << (8 * i);
+            for (int texel = 0; texel < 16; ++texel)
+                out[(texel / 4) * pitch + (texel % 4) * 4 + 3] =
+                    static_cast<std::uint8_t>(alphas[(bits >> (3 * texel)) & 7u]);
+        }
+    texture.format = EditorTextureFormat::BGRA8;
+    texture.bytes = std::move(output);
+    texture.mips.assign(1, {texture.width, texture.height,
+        static_cast<std::uint32_t>(pitch), 0, bytes});
+    texture.decompressedFromBlocks = true;
+    if (reason) reason->clear();
+    return true;
+}
+
+bool GenerateEditorTextureMips(EditorDdsTexture& texture,
+    const EditorMipGenerationLimits& limits, std::string* reason)
+{
+    if (reason) reason->clear();
+    if (!limits.enabled || texture.mips.size() != 1 ||
+        (texture.width <= 1 && texture.height <= 1))
+        return true;
+    std::vector<EditorTextureMip> mips;
+    std::size_t total = 0;
+    for (std::uint32_t w = texture.width, h = texture.height;; w = (std::max)(1u, w / 2),
+        h = (std::max)(1u, h / 2))
+    {
+        mips.push_back({w, h, w * 4, total, static_cast<std::size_t>(w) * h * 4});
+        total += mips.back().size;
+        if (total > limits.maximumBytes)
+        {
+            if (reason) *reason = "Generated mip chain would exceed the memory limit.";
+            return false;
+        }
+        if (w == 1 && h == 1) break;
+    }
+    EditorDdsTexture result = texture;
+    if (result.format != EditorTextureFormat::BGRA8 &&
+        !DecompressEditorBlockTexture(result, limits.maximumBytes, reason))
+        return false;
+    std::vector<std::uint8_t> bytes(total);
+    std::memcpy(bytes.data(), result.bytes.data(), mips[0].size);
+    for (std::size_t level = 1; level < mips.size(); ++level)
+    {
+        const EditorTextureMip& source = mips[level - 1];
+        const EditorTextureMip& target = mips[level];
+        const std::uint8_t* in = bytes.data() + source.offset;
+        std::uint8_t* out = bytes.data() + target.offset;
+        for (std::uint32_t y = 0; y < target.height; ++y)
+        {
+            // Exact footprint: rows [y*sh/th, (y+1)*sh/th).
+            const std::uint32_t y0 = y * source.height / target.height;
+            const std::uint32_t y1 = (std::max)(y0 + 1, (y + 1) * source.height / target.height);
+            for (std::uint32_t x = 0; x < target.width; ++x)
+            {
+                const std::uint32_t x0 = x * source.width / target.width;
+                const std::uint32_t x1 = (std::max)(x0 + 1, (x + 1) * source.width / target.width);
+                std::uint32_t sum[4] = {};
+                for (std::uint32_t sy = y0; sy < y1; ++sy)
+                    for (std::uint32_t sx = x0; sx < x1; ++sx)
+                        for (int c = 0; c < 4; ++c)
+                            sum[c] += in[(static_cast<std::size_t>(sy) * source.width + sx) * 4 + c];
+                const std::uint32_t count = (y1 - y0) * (x1 - x0);
+                for (int c = 0; c < 4; ++c)
+                    out[(static_cast<std::size_t>(y) * target.width + x) * 4 + c] =
+                        static_cast<std::uint8_t>((sum[c] + count / 2) / count);
+            }
+        }
+    }
+    result.bytes = std::move(bytes);
+    result.mips = std::move(mips);
+    result.generatedMips = true;
+    texture = std::move(result);
+    return true;
 }
 
 const char* ToString(EditorTextureFormat value)

@@ -26,6 +26,22 @@ enum class EditorD3D11SubmissionMode
     PerObjectDiagnostic
 };
 
+// Surface texture filtering (View > Texture Filtering).  Point and
+// HistoricalTrilinear reproduce the build-1935 editor's rsFilterLinear off/on
+// states (trilinear with D3DSAMP_MIPMAPLODBIAS -1); anisotropic filtering is
+// the editor preview default.
+enum class EditorTextureFilter : std::uint8_t
+{
+    Point,
+    Trilinear,
+    HistoricalTrilinear,
+    Anisotropic4,
+    Anisotropic8,
+    Anisotropic16
+};
+constexpr std::size_t EditorTextureFilterCount = 6;
+const char* ToString(EditorTextureFilter value);
+
 struct EditorD3D11RenderOptions
 {
     bool filledMeshes = true;
@@ -33,6 +49,9 @@ struct EditorD3D11RenderOptions
     // BindTextures for textures; without it slots draw as clay).  false is
     // the solid-clay preview: one draw per batch over the whole asset.
     bool texturedPreview = false;
+    EditorTextureFilter textureFilter = EditorTextureFilter::Anisotropic8;
+    // false samples level 0 only (comparison against the mip chain).
+    bool mipmaps = true;
     bool shadedMeshes = true;
     bool shadows = true;
     EditorSolidShadingMode shadingMode =
@@ -198,6 +217,9 @@ struct EditorD3D11Diagnostics
     std::size_t textureUploadFailures = 0;
     std::size_t textureEvictions = 0;
     double textureUploadMilliseconds = 0.0;
+    EditorTextureFilter textureFilter = EditorTextureFilter::Anisotropic8;
+    bool mipmapsEnabled = true;
+    std::size_t samplerCreations = 0;
     std::string status;
 };
 

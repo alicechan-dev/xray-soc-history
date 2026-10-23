@@ -286,6 +286,8 @@ struct FrameSignature
     int shadingMode = 0;
     int debugMode = 0;
     int submissionMode = 0;
+    int textureFilter = 0;
+    bool mipmaps = true;
     float smallObjectPixels = 0.0f;
     float shadowCasterDistance = 0.0f;
     float shadowSmallObjectWorldSize = 0.0f;
@@ -305,6 +307,7 @@ struct FrameSignature
             keyLightFollowsCamera == other.keyLightFollowsCamera &&
             shadingMode == other.shadingMode && debugMode == other.debugMode &&
             submissionMode == other.submissionMode &&
+            textureFilter == other.textureFilter && mipmaps == other.mipmaps &&
             smallObjectPixels == other.smallObjectPixels &&
             shadowCasterDistance == other.shadowCasterDistance &&
             shadowSmallObjectWorldSize == other.shadowSmallObjectWorldSize &&
@@ -731,11 +734,8 @@ public:
         sampler.MaxLOD=D3D11_FLOAT32_MAX;
         if(FAILED(device->CreateSamplerState(&sampler,&labelSampler)))
             return Fail("D3D11 label sampler creation failed.",reason);
-        // Surface textures repeat like the historical D3DTADDRESS_WRAP stages.
-        sampler.Filter=D3D11_FILTER_ANISOTROPIC;
-        sampler.MaxAnisotropy=8;
-        sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D11_TEXTURE_ADDRESS_WRAP;
-        if(FAILED(device->CreateSamplerState(&sampler,&materialSampler)))
+        // Material samplers are created on first use per filter setting.
+        if(!MaterialSampler(EditorTextureFilter::Anisotropic8,true,false))
             return Fail("D3D11 material sampler creation failed.",reason);
         D3D11_SAMPLER_DESC shadowSamplerDescriptor{};
         shadowSamplerDescriptor.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
@@ -886,7 +886,8 @@ public:
     {
         geometry.clear(); gpuBytes = 0;
         ClearTextures();
-        materialSampler.Reset(); clayMaterialConstants.Reset();
+        for (auto& sampler : materialSamplers) sampler.Reset();
+        clayMaterialConstants.Reset();
         shadowCutoutPixelShader.Reset();
         if (context) context->ClearState();
         for (GpuTimer& timer : gpuTimers) timer = {};
@@ -1317,6 +1318,41 @@ public:
         }
         slot.display = display;
         slot.epoch = materialEpoch;
+    }
+
+    ID3D11SamplerState* MaterialSampler(EditorTextureFilter filter, bool mipmaps, bool clamp)
+    {
+        const std::size_t index = static_cast<std::size_t>(filter) * 4 +
+            (mipmaps ? 2u : 0u) + (clamp ? 1u : 0u);
+        if (index >= materialSamplers.size()) return nullptr;
+        ComPtr<ID3D11SamplerState>& slot = materialSamplers[index];
+        if (slot || !device) return slot.Get();
+        D3D11_SAMPLER_DESC descriptor{};
+        descriptor.AddressU = descriptor.AddressV = descriptor.AddressW = clamp ?
+            D3D11_TEXTURE_ADDRESS_CLAMP : D3D11_TEXTURE_ADDRESS_WRAP;
+        descriptor.MaxAnisotropy = 1;
+        descriptor.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        descriptor.MaxLOD = mipmaps ? D3D11_FLOAT32_MAX : 0.0f;
+        switch (filter)
+        {
+        case EditorTextureFilter::Point:
+            descriptor.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT; break;
+        case EditorTextureFilter::Trilinear:
+            descriptor.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR; break;
+        case EditorTextureFilter::HistoricalTrilinear:
+            // Editors/ECore/Editor/Device.cpp: D3DSAMP_MIPMAPLODBIAS -1.
+            descriptor.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+            descriptor.MipLODBias = -1.0f;
+            break;
+        default:
+            descriptor.Filter = D3D11_FILTER_ANISOTROPIC;
+            descriptor.MaxAnisotropy = filter == EditorTextureFilter::Anisotropic4 ? 4u :
+                filter == EditorTextureFilter::Anisotropic16 ? 16u : 8u;
+            break;
+        }
+        if (FAILED(device->CreateSamplerState(&descriptor, &slot))) return nullptr;
+        ++samplerCreations;
+        return slot.Get();
     }
 
     struct BoundState
@@ -1911,8 +1947,17 @@ public:
                         if (slot.category == 1) ResolveSlot(slot, false, rank);
                 }
         }
-        ID3D11SamplerState* materialState = materialSampler.Get();
-        context->PSSetSamplers(0, 1, &materialState);
+        // s0 wraps (D3DTADDRESS_WRAP, the historical stage default); s2
+        // clamps for stages that set D3DTADDRESS_CLAMP.
+        ID3D11SamplerState* wrapState = MaterialSampler(options.textureFilter,
+            options.mipmaps, false);
+        ID3D11SamplerState* clampState = MaterialSampler(options.textureFilter,
+            options.mipmaps, true);
+        context->PSSetSamplers(0, 1, &wrapState);
+        context->PSSetSamplers(2, 1, &clampState);
+        diagnostics.textureFilter = options.textureFilter;
+        diagnostics.mipmapsEnabled = options.mipmaps;
+        diagnostics.samplerCreations = samplerCreations;
 
         const bool perObject =
             options.submissionMode == EditorD3D11SubmissionMode::PerObjectDiagnostic;
@@ -2221,6 +2266,8 @@ public:
         signature.shadingMode = static_cast<int>(options.shadingMode);
         signature.debugMode = static_cast<int>(options.debugMode);
         signature.submissionMode = static_cast<int>(options.submissionMode);
+        signature.textureFilter = static_cast<int>(options.textureFilter);
+        signature.mipmaps = options.mipmaps;
         signature.smallObjectPixels = options.smallObjectPixels;
         signature.shadowCasterDistance = options.shadowCasterDistance;
         signature.shadowSmallObjectWorldSize = options.shadowSmallObjectWorldSize;
@@ -2284,7 +2331,9 @@ public:
         overlayVertexShader,screenVertexShader;
     ComPtr<ID3D11PixelShader> pixelShader,flatPixelShader,
         overlayPixelShader,screenPixelShader,shadowCutoutPixelShader;
-    ComPtr<ID3D11SamplerState> materialSampler;
+    // Indexed by filter, mipmaps on/off and wrap/clamp.
+    std::array<ComPtr<ID3D11SamplerState>, EditorTextureFilterCount * 4> materialSamplers;
+    std::size_t samplerCreations = 0;
     ComPtr<ID3D11Buffer> clayMaterialConstants;
     EditorTextureWorkingSet* textureSet = nullptr;
     std::unordered_map<std::string, GpuTexture> textures;
@@ -2338,6 +2387,20 @@ public:
     std::unordered_map<std::string, Geometry> geometry;
     std::size_t gpuBytes = 0; EditorD3D11Diagnostics diagnostics;
 };
+
+const char* ToString(EditorTextureFilter value)
+{
+    switch (value)
+    {
+    case EditorTextureFilter::Point: return "Point";
+    case EditorTextureFilter::Trilinear: return "Trilinear";
+    case EditorTextureFilter::HistoricalTrilinear: return "Trilinear, LOD bias -1 (build 1935)";
+    case EditorTextureFilter::Anisotropic4: return "Anisotropic 4x";
+    case EditorTextureFilter::Anisotropic8: return "Anisotropic 8x";
+    case EditorTextureFilter::Anisotropic16: return "Anisotropic 16x";
+    }
+    return "Unknown";
+}
 
 EditorD3D11Renderer::EditorD3D11Renderer() : impl_(std::make_unique<Impl>()) {}
 EditorD3D11Renderer::~EditorD3D11Renderer() = default;

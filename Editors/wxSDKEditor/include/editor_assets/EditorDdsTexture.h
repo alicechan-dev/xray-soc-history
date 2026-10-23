@@ -28,9 +28,36 @@ struct EditorDdsTexture
     std::vector<std::uint8_t> bytes;
     std::string sourceFormat;      // "DXT1", "DXT3", "DXT5", "BGRA8", ...
     bool alphaChannel = false;     // format can carry non-opaque alpha
+    std::uint32_t sourceMipLevels = 0;  // levels stored in the file
+    bool decompressedFromBlocks = false;  // BC level 0 decoded to BGRA8
+    bool generatedMips = false;           // levels beyond the file's were built
 
     std::size_t MemoryBytes() const { return bytes.size(); }
 };
+
+struct EditorMipGenerationLimits
+{
+    bool enabled = true;
+    // Whole decoded chain (level 0 plus generated levels) per texture.
+    std::size_t maximumBytes = 32ull * 1024ull * 1024ull;
+};
+
+// Decodes the top level of a BC1/BC2/BC3 texture to B8G8R8A8 following the
+// Direct3D 10 block-compression rules (BC1 three-color mode with transparent
+// black when color0 <= color1; BC2/BC3 color blocks always four-color).
+// Only level 0 is kept.  The texture is unchanged on failure.
+bool DecompressEditorBlockTexture(EditorDdsTexture& texture,
+    std::size_t maximumBytes, std::string* reason = nullptr);
+
+// Completes the mip chain of a single-level texture: BGRA8 levels are box
+// filtered (each destination texel averages its exact source footprint, so
+// odd dimensions lose no texels); BC textures are first decoded to BGRA8.
+// Textures that already carry several levels are left as they are: source
+// chains are authoritative.  Returns false (texture unchanged) when the chain
+// would exceed the limit.  Source alpha is averaged like color, as the
+// historical box-filtered texture tools did.
+bool GenerateEditorTextureMips(EditorDdsTexture& texture,
+    const EditorMipGenerationLimits& limits = {}, std::string* reason = nullptr);
 
 enum class EditorTextureDecodeStatus : std::uint8_t
 {

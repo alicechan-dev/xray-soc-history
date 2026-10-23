@@ -46,6 +46,10 @@ struct EditorTextureRecord
     std::size_t mipLevels = 0;
     std::string sourceFormat;
     std::size_t decodedBytes = 0;
+    std::uint32_t sourceMipLevels = 0;
+    bool generatedMips = false;
+    bool decompressedFromBlocks = false;
+    std::string mipNote;  // why a single-level texture kept one level
     std::string reason;
     double loadMilliseconds = 0.0;
     // Priority: selected first, then lower rank (draw order of the visible
@@ -61,6 +65,8 @@ struct EditorTextureWorkingSetLimits
     // Decoded texels waiting for upload; loading pauses above this.
     std::size_t maximumReadyBytes = 192ull * 1024ull * 1024ull;
     EditorDdsLimits dds;
+    // Single-level textures get a generated chain on the loader thread.
+    EditorMipGenerationLimits mips;
 };
 
 struct EditorTextureWorkingSetStatistics
@@ -146,6 +152,7 @@ private:
         EditorTextureState state = EditorTextureState::Malformed;
         EditorDdsTexture texture;
         std::string reason;
+        std::string mipNote;
         double milliseconds = 0.0;
     };
 

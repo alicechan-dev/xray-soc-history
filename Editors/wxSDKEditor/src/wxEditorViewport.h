@@ -146,6 +146,11 @@ public:
     void SetAmbientStrength(float value)
     { d3dOptions_.studioLighting.ambientStrength=(std::clamp)(value,0.0f,1.0f); Refresh(false); }
     float AmbientStrength() const { return d3dOptions_.studioLighting.ambientStrength; }
+    void SetTextureFilter(EditorTextureFilter value)
+    { d3dOptions_.textureFilter=value; Refresh(false); }
+    EditorTextureFilter TextureFilter() const { return d3dOptions_.textureFilter; }
+    void SetMipmapsEnabled(bool value) { d3dOptions_.mipmaps=value; Refresh(false); }
+    bool AreMipmapsEnabled() const { return d3dOptions_.mipmaps; }
     void SetKeyLightFollowsCamera(bool value)
     { d3dOptions_.keyLightFollowsCamera=value; Refresh(false); }
     bool KeyLightFollowsCamera() const { return d3dOptions_.keyLightFollowsCamera; }

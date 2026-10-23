@@ -131,6 +131,13 @@ enum
     ,IdLightingShadows
     ,IdLightDirection
     ,IdAmbientStrength
+    ,IdFilterPoint
+    ,IdFilterTrilinear
+    ,IdFilterHistoricalTrilinear
+    ,IdFilterAnisotropic4
+    ,IdFilterAnisotropic8
+    ,IdFilterAnisotropic16
+    ,IdToggleMipmaps
 };
 
 const char* SceneTreePane = "scene_tree";
@@ -154,6 +161,8 @@ const char* LightingRigKey = "/viewport/lighting_rig";
 const char* LightAzimuthKey = "/viewport/light_azimuth";
 const char* LightElevationKey = "/viewport/light_elevation";
 const char* AmbientStrengthKey = "/viewport/ambient_strength";
+const char* TextureFilterKey = "/viewport/texture_filter";
+const char* MipmapsKey = "/viewport/mipmaps";
 
 const char* SnapshotWildcard =
     "wxSDKEditor snapshots (*.wx_tree_snapshot)|*.wx_tree_snapshot|All files (*.*)|*.*";
@@ -287,6 +296,16 @@ void wxSDKEditorFrame::CreateMenus()
     lightingMenu->Append(IdLightDirection,"Light &Direction...");
     lightingMenu->Append(IdAmbientStrength,"&Ambient Strength...");
     viewMenu->AppendSubMenu(lightingMenu,"&Lighting");
+    auto* filterMenu=new wxMenu();
+    filterMenu->AppendRadioItem(IdFilterPoint,"&Point");
+    filterMenu->AppendRadioItem(IdFilterTrilinear,"&Trilinear");
+    filterMenu->AppendRadioItem(IdFilterHistoricalTrilinear,"Trilinear, LOD Bias -1 (&build 1935)");
+    filterMenu->AppendRadioItem(IdFilterAnisotropic4,"Anisotropic &4x");
+    filterMenu->AppendRadioItem(IdFilterAnisotropic8,"Anisotropic &8x");
+    filterMenu->AppendRadioItem(IdFilterAnisotropic16,"Anisotropic &16x");
+    filterMenu->AppendSeparator();
+    filterMenu->AppendCheckItem(IdToggleMipmaps,"&Mipmaps");
+    viewMenu->AppendSubMenu(filterMenu,"Texture &Filtering");
     viewMenu->AppendCheckItem(IdToggleFilledMeshes, "&Filled Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadedMeshes, "&Shaded Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadows, "&Shadows");
@@ -519,6 +538,24 @@ void wxSDKEditorFrame::CreateMenus()
             (event.GetId()==IdLightingLibrary)==
                 (viewport_->LightingRig()==EditorLightingRig::LibraryPreview));
     },IdLightingStudio,IdLightingUnlit);
+    Bind(wxEVT_MENU,[this](wxCommandEvent& event){
+        const auto filter=static_cast<EditorTextureFilter>(event.GetId()-IdFilterPoint);
+        viewport_->SetTextureFilter(filter);
+        wxConfig config("wxSDKEditor");
+        config.Write(TextureFilterKey,static_cast<long>(filter));config.Flush();
+        SetStatusText(wxString("Texture filtering: ")+ToString(filter));
+    },IdFilterPoint,IdFilterAnisotropic16);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(event.GetId()-IdFilterPoint==static_cast<int>(viewport_->TextureFilter()));
+    },IdFilterPoint,IdFilterAnisotropic16);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        viewport_->SetMipmapsEnabled(!viewport_->AreMipmapsEnabled());
+        wxConfig config("wxSDKEditor");
+        config.Write(MipmapsKey,viewport_->AreMipmapsEnabled());config.Flush();
+    },IdToggleMipmaps);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(viewport_->AreMipmapsEnabled());
+    },IdToggleMipmaps);
     Bind(wxEVT_MENU,[this](wxCommandEvent&){
         viewport_->SetShadowsEnabled(!viewport_->AreShadowsEnabled());
         wxConfig config("wxSDKEditor");
@@ -834,6 +871,13 @@ void wxSDKEditorFrame::CreateWorkspace()
         double ambient=-1.0;
         if(config.Read(AmbientStrengthKey,&ambient)&&ambient>=0.0&&ambient<=1.0)
             viewport_->SetAmbientStrength(static_cast<float>(ambient));
+        long filter=static_cast<long>(EditorTextureFilter::Anisotropic8);
+        config.Read(TextureFilterKey,&filter,filter);
+        if(filter>=0&&filter<static_cast<long>(EditorTextureFilterCount))
+            viewport_->SetTextureFilter(static_cast<EditorTextureFilter>(filter));
+        bool mipmaps=true;
+        config.Read(MipmapsKey,&mipmaps,true);
+        viewport_->SetMipmapsEnabled(mipmaps);
     }
     viewport_->SetGameDataRoot(&gameDataRoot_);
     viewport_->SetSelectionHandler([this](const std::string& logicalPath) {

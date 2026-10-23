@@ -294,6 +294,124 @@ int DdsTests()
     return failures;
 }
 
+EditorDdsTexture Bgra(std::uint32_t width, std::uint32_t height, const Bytes& texels)
+{
+    EditorDdsTexture texture;
+    const Bytes file = editor_test_objects::BuildBgraDds(width, height, texels);
+    DecodeEditorDdsTexture(file.data(), file.size(), texture);
+    return texture;
+}
+
+int MipTests()
+{
+    int failures = 0;
+    EditorDdsTexture single = Bgra(1, 1, {1, 2, 3, 4});
+    failures += Check(GenerateEditorTextureMips(single) && single.mips.size() == 1 &&
+        !single.generatedMips && single.sourceMipLevels == 1, "a 1x1 texture is already complete");
+
+    Bytes odd;
+    for (int y = 0; y < 3; ++y)
+        for (int x = 0; x < 5; ++x)
+            odd.insert(odd.end(), {static_cast<unsigned char>(x * 10 + y), 0, 0, 255});
+    EditorDdsTexture oddTexture = Bgra(5, 3, odd);
+    failures += Check(GenerateEditorTextureMips(oddTexture) && oddTexture.generatedMips &&
+        oddTexture.mips.size() == 3 && oddTexture.mips[1].width == 2 &&
+        oddTexture.mips[1].height == 1 && oddTexture.mips[2].width == 1 &&
+        oddTexture.bytes.size() == (15 + 2 + 1) * 4u, "odd dimensions get a valid 5x3, 2x1, 1x1 chain");
+    if (oddTexture.mips.size() == 3)
+    {
+        const std::uint8_t* level1 = oddTexture.bytes.data() + oddTexture.mips[1].offset;
+        // Exact footprints: columns {0,1} and {2,3,4}, all three rows.
+        failures += Check(level1[0] == 6 && level1[4] == 31 && level1[3] == 255,
+            "each generated texel averages its exact source footprint");
+    }
+
+    EditorDdsTexture alpha = Bgra(2, 2, {9, 9, 9, 0, 9, 9, 9, 255, 9, 9, 9, 0, 9, 9, 9, 255});
+    failures += Check(GenerateEditorTextureMips(alpha) && alpha.mips.size() == 2 &&
+        alpha.bytes[alpha.mips[1].offset + 3] == 128 && alpha.bytes[3] == 0 && alpha.bytes[7] == 255,
+        "alpha is averaged in generated levels and kept unchanged in level 0");
+
+    EditorDdsTexture limited = Bgra(8, 8, Bytes(8 * 8 * 4, 7));
+    EditorMipGenerationLimits small;
+    small.maximumBytes = 300;
+    std::string reason;
+    failures += Check(!GenerateEditorTextureMips(limited, small, &reason) &&
+        limited.mips.size() == 1 && limited.bytes.size() == 256 && !reason.empty(),
+        "a chain beyond the memory limit is refused and the texture kept");
+    EditorMipGenerationLimits disabled;
+    disabled.enabled = false;
+    failures += Check(GenerateEditorTextureMips(limited, disabled) && limited.mips.size() == 1,
+        "generation can be disabled");
+
+    // BC1 four-color block: color0 red > color1 blue, indices 0,1,2,3.
+    const Bytes redBlue = {0x00, 0xf8, 0x1f, 0x00, 0xe4, 0, 0, 0};
+    EditorDdsTexture bc1;
+    Bytes file = BuildDds(4, 4, "DXT1", 1, redBlue);
+    DecodeEditorDdsTexture(file.data(), file.size(), bc1);
+    failures += Check(DecompressEditorBlockTexture(bc1, 1024) && bc1.format == EditorTextureFormat::BGRA8 &&
+        bc1.decompressedFromBlocks && bc1.bytes.size() == 64, "BC1 decodes to BGRA8");
+    if (bc1.bytes.size() == 64)
+    {
+        const auto texel = [&](int i) { return std::vector<int>{bc1.bytes[i * 4 + 2],
+            bc1.bytes[i * 4 + 1], bc1.bytes[i * 4], bc1.bytes[i * 4 + 3]}; };
+        failures += Check(texel(0) == std::vector<int>({255, 0, 0, 255}) &&
+            texel(1) == std::vector<int>({0, 0, 255, 255}) &&
+            texel(2) == std::vector<int>({170, 0, 85, 255}) &&
+            texel(3) == std::vector<int>({85, 0, 170, 255}),
+            "BC1 four-color mode interpolates thirds");
+    }
+    // Three-color mode (color0 <= color1): index 3 is transparent black.
+    const Bytes blueRed = {0x1f, 0x00, 0x00, 0xf8, 0xe4, 0, 0, 0};
+    EditorDdsTexture bc1Alpha;
+    file = BuildDds(4, 4, "DXT1", 1, blueRed);
+    DecodeEditorDdsTexture(file.data(), file.size(), bc1Alpha);
+    failures += Check(DecompressEditorBlockTexture(bc1Alpha, 1024) &&
+        bc1Alpha.bytes[2 * 4 + 2] == 128 && bc1Alpha.bytes[2 * 4] == 128 &&
+        bc1Alpha.bytes[3 * 4 + 3] == 0 && bc1Alpha.bytes[3 * 4 + 2] == 0 && bc1Alpha.bytes[3] == 255,
+        "BC1 three-color mode halves and keeps transparent black");
+    // BC2: explicit 4-bit alpha nibble n -> n * 17.
+    Bytes bc2Block = {0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe};
+    bc2Block.insert(bc2Block.end(), redBlue.begin(), redBlue.end());
+    EditorDdsTexture bc2;
+    file = BuildDds(4, 4, "DXT3", 1, bc2Block);
+    DecodeEditorDdsTexture(file.data(), file.size(), bc2);
+    failures += Check(DecompressEditorBlockTexture(bc2, 1024) && bc2.bytes[3] == 0 &&
+        bc2.bytes[4 + 3] == 17 && bc2.bytes[15 * 4 + 3] == 255 && bc2.bytes[2] == 255,
+        "BC2 explicit alpha expands nibbles");
+    // BC3: alpha0 255 > alpha1 0, texel 0 index 1 (0), texel 1 index 2 (6/7).
+    Bytes bc3Block = {255, 0, 0x11, 0, 0, 0, 0, 0};
+    bc3Block.insert(bc3Block.end(), redBlue.begin(), redBlue.end());
+    EditorDdsTexture bc3;
+    file = BuildDds(4, 4, "DXT5", 1, bc3Block);
+    DecodeEditorDdsTexture(file.data(), file.size(), bc3);
+    failures += Check(DecompressEditorBlockTexture(bc3, 1024) && bc3.bytes[3] == 0 &&
+        bc3.bytes[4 + 3] == 219 && bc3.bytes[2 * 4 + 3] == 255,
+        "BC3 interpolates eight alpha levels");
+    failures += Check(!DecompressEditorBlockTexture(bc3, 8) || bc3.format == EditorTextureFormat::BGRA8,
+        "decoded size limit applies before decoding");
+
+    // A single-level BC texture is decoded once and gets a chain; a texture
+    // with source levels keeps them untouched.
+    EditorDdsTexture singleBc;
+    Bytes eight;
+    for (int i = 0; i < 4; ++i) eight.insert(eight.end(), redBlue.begin(), redBlue.end());
+    file = BuildDds(8, 8, "DXT1", 1, eight);
+    DecodeEditorDdsTexture(file.data(), file.size(), singleBc);
+    failures += Check(GenerateEditorTextureMips(singleBc) && singleBc.decompressedFromBlocks &&
+        singleBc.generatedMips && singleBc.mips.size() == 4 && singleBc.format == EditorTextureFormat::BGRA8,
+        "a single-level BC1 texture becomes a decoded BGRA8 chain");
+    EditorDdsTexture chain;
+    Bytes chainBytes;
+    for (int i = 0; i < 7; ++i) chainBytes.insert(chainBytes.end(), redBlue.begin(), redBlue.end());
+    file = BuildDds(8, 8, "DXT1", 4, chainBytes);
+    DecodeEditorDdsTexture(file.data(), file.size(), chain);
+    const Bytes before = chain.bytes;
+    failures += Check(GenerateEditorTextureMips(chain) && !chain.generatedMips &&
+        chain.format == EditorTextureFormat::BC1 && chain.bytes == before && chain.sourceMipLevels == 4,
+        "source mip chains stay authoritative");
+    return failures;
+}
+
 int CatalogTests(const std::filesystem::path& root)
 {
     int failures = 0;
@@ -452,7 +570,8 @@ int TextureWorkingSetTests(const std::filesystem::path& root)
     set.LoadQueuedNow();
     const auto* a = set.Find("a");
     failures += Check(a && a->state == EditorTextureState::Ready && a->width == 4 &&
-        a->sourceFormat == "DXT1" && set.Statistics().readyBytes == 3 * 8,
+        a->sourceFormat == "DXT1" && a->generatedMips && a->decompressedFromBlocks &&
+        a->mipLevels == 3 && set.Statistics().readyBytes == 3 * (64 + 16 + 4),
         "queued textures decode into CPU memory");
     failures += Check(set.Find("cube")->state == EditorTextureState::Unsupported,
         "cube maps are reported unsupported");
@@ -461,7 +580,7 @@ int TextureWorkingSetTests(const std::filesystem::path& root)
 
     set.MarkResident("a");
     failures += Check(set.Find("a")->state == EditorTextureState::Resident &&
-        set.Find("a")->texture.bytes.empty() && set.Statistics().readyBytes == 2 * 8,
+        set.Find("a")->texture.bytes.empty() && set.Statistics().readyBytes == 2 * (64 + 16 + 4),
         "residency releases CPU texels");
     set.Request("d", false, 0);
     const std::size_t generation = set.Generation();
@@ -623,6 +742,7 @@ int RunEditorMaterialTests()
     failures += ShaderLibraryTests();
     failures += ReferenceTests();
     failures += DdsTests();
+    failures += MipTests();
     failures += CatalogTests(root / "catalog");
     failures += UvTests(root / "objects");
     failures += GameDataRootTests(root / "roots");
