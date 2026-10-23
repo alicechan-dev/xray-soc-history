@@ -1,0 +1,133 @@
+# wxSDKEditor Material Fidelity
+
+How closely the D3D11 textured preview reproduces the build-1935 editor's
+own material passes, and where it deliberately does not. Every rule below
+comes from the editor compile path (`CBlender_Compile::bEditor`) of
+`Editors/ECore/Engine/Blenders`, which is byte-identical to
+`xr_3da/xrRender_R1`, and from the data in `shaders.xr`. Nothing is
+inferred from later SDK generations.
+
+Code: `editor_assets/EditorHistoricalMaterial.{h,cpp}` (resolver),
+`editor_render/d3d11/EditorD3D11Renderer.cpp` (pass states).
+
+## Material model
+
+`ResolveEditorHistoricalMaterial` turns a surface plus its blender into an
+`EditorHistoricalMaterial`. Besides the alpha mode it carries the editor
+pass states:
+
+| Field | Historical source |
+|---|---|
+| `blendOp` | `PassSET_Blend_*` / S_SET `Blending` token |
+| `alphaTest`, `alphaReferenceValue` | `D3DRS_ALPHAFUNC = D3DCMP_GREATER` against the blender reference |
+| `depthTest`, `depthWrite` | `PassSET_ZB(test, write)`; S_SET `Z-test` / `Z-write` |
+| `lit` | `D3DRS_LIGHTING`; S_SET `Lighting` |
+| `colorScale` | `D3DTOP_MODULATE2X` / `4X` (S_SET "2r" / "4r" modes) |
+| `clampAddress` | S_SET `Texture clamp` |
+| `baseScaleU/V`, `detailScaleU/V` | `CMatrix` stage transforms (chunk 1 of `shaders.xr`) at time 0 |
+| `detailReference` | `CBlender_BmmD` detail stage (`Detail map` texture) |
+| `textureFromBlender` | literal stage texture names (`CBlender_Compile::Stage_Texture`, `ParseName`) |
+| `fidelity`, `fidelityNote` | how faithfully the preview draws this path |
+
+## Editor paths by blender class
+
+| Class | Editor path | Preview |
+|---|---|---|
+| `LM`, `V`, `BmmD` (`CBlender_B`) | `ZB(TRUE,TRUE)`, `Blend_SET`, lit, `MODULATE` diffuse | Opaque, Exact |
+| `BmmDold` (`CBlender_BmmD`) | base `MODULATE` diffuse, then detail map `MODULATE2X` | Opaque with a detail stage, Exact |
+| `LM_AREF`, `V_AREF` | alpha test at `Alpha ref` (32 if absent, active even at 0); `SRCALPHA/INVSRCALPHA` if `Alpha-blend`; depth write on | AlphaTest, AlphaTestBlend or Blend |
+| `D_TREE`, `D_STILL` | alpha test at 200; blend if `Alpha-blend` | AlphaTest or AlphaTestBlend |
+| `MODEL` | `Use alpha-channel`: `Blend_BLEND(TRUE, aref)`; else `Blend_SET` | Opaque or Blend |
+| `MODELEbB` | env map stage, base `BLENDTEXTUREALPHA`; `Alpha-Blend`: `ZB(TRUE,FALSE)` + blend | Opaque or Blend, Partial |
+| `LmEbB` | env map stage; editor path always `Blend_SET` | Opaque, Partial |
+| `S_SET` (`CBlender_Screen_SET`) | one stage; the `Blending` token selects the pass | see below |
+| `LmBmmD` | not created by the build-1935 editor palette | Unsupported |
+| `LaEmB`, other classes | not modelled | Unsupported (cyan checker) |
+
+`AlphaTestBlend` (blending with an alpha-test reference of 128 or more and
+depth writes) is drawn as a cutout: surviving texels are at least half
+opaque, so the residual blend is skipped. Its fidelity is `Approximate`
+with the note "Drawn as a cutout". A texture's alpha channel never makes a
+surface transparent by itself; only the blender does. See
+[Vegetation alpha](wx-editor-vegetation-alpha.md).
+
+### S_SET
+
+`S_SET` is no longer drawn as an unsupported checker, and it is not drawn
+as an ordinary opaque material either. Each `Blending` token maps to the
+exact pass `CBlender_Screen_SET::Compile` emits:
+
+| Token | Mode | Blend | Alpha test | Color scale |
+|---|---|---|---|---|
+| 0 | SET | none | no | 1 |
+| 1 | BLEND | `SRCALPHA/INVSRCALPHA` | `Alpha ref` | 1 |
+| 2 | ADD | `ONE/ONE` | no | 1 |
+| 3 | MUL | `DESTCOLOR/ZERO` | no | 1 |
+| 4 | MUL_2X | `DESTCOLOR/SRCCOLOR` | no | 1 |
+| 5 | ALPHA-ADD | `SRCALPHA/ONE` | `Alpha ref` | 1 |
+| 6 | MUL_2X (B^D) | two stages blended by diffuse alpha | - | Unsupported |
+| 7 | SET (2r) | none | no | 2 |
+| 8 | BLEND (2r) | `SRCALPHA/INVSRCALPHA` | `Alpha ref` | 2 |
+| 9 | BLEND (4r) | `SRCALPHA/INVSRCALPHA` | `Alpha ref` | 4 |
+
+`Z-test`, `Z-write`, `Lighting` and `Texture clamp` come from the
+blender's own properties. The four production `S_SET` surfaces use
+`def_shaders\def_add` (ADD, Z-test on, Z-write off, Lighting off). They now
+draw additively, unlit, in the sorted late pass, and cast no shadow. Mode 6
+stays Unsupported.
+
+### Detail maps (`BmmDold`)
+
+`CBlender_BmmD` binds the detail texture named by its `Detail map` section
+(for example `levels\asfalt`) with the stage's `CMatrix` transform. The
+preview samples it with `detailScaleU/V` and multiplies the base color by
+`detail * 2` (`MODULATE2X`). Every production detail transform is a
+constant scale (for example `001c`, 125 x 125). Animated transforms would
+be shown at time 0 and marked `Approximate`. A missing detail texture
+leaves the base stage alone and is reported (`detailMissingSlots`, Material
+Inspector warning).
+
+### Textures named by the blender
+
+`$base0` is the surface texture. `$null` leaves only the diffuse color
+(`whiteBase`). Any other literal name, such as `act\act_glass_universal` in
+`models\antigas_glass`, replaces the surface texture, exactly as
+`CBlender_Compile::Stage_Texture` does. Five production surfaces use a
+blender's own base texture.
+
+## Fidelity levels
+
+| Level | Meaning |
+|---|---|
+| Exact | every stage of the editor path is drawn |
+| Approximate | drawn with a documented simplification (cutout instead of blend, transform at time 0) |
+| Partial | a stage is omitted (environment map, invalid detail reference) |
+| Unsupported | no confirmed interpretation; cyan fallback checker |
+
+## Production audit (read-only)
+
+`wxSDKEditorMaterialAudit` over the local Object Library (627 objects, 583
+static, 2,374 meshes) with its `shaders.xr` (159 blenders):
+
+* 8,625 surfaces, all `Resolved`; none Unsupported;
+* fidelity: Exact 8,495, Approximate 110, Partial 20;
+* alpha modes: Opaque 7,922, AlphaTest 282, AlphaTestBlend 108, Blend 313;
+* blend ops: none 8,204, `SRCALPHA/INVSRCALPHA` 417, `ONE/ONE` 4;
+* 688 alpha-tested, 609 two-sided, 4 unlit, 40 with a detail stage, 5
+  with a blender-named base texture;
+* classes: LM 6,173, V 1,700, LM_AREF 399, D_TREE 147, V_AREF 93, BmmDold
+  40, D_STILL 26, MODEL 23, MODELEbB 11, LmEbB 9, S_SET 4.
+
+## Not supported
+
+Environment-map stages (`LmEbB`, `MODELEbB`), `S_SET` mode 6, animated
+texture sequences (`.seq`), lightmaps, the game's level passes (R1
+`lmap_dt` / `vert_dt` detail via `textures.ltx`), xrLC shader and
+game-material semantics, and order-independent transparency. Historical
+material editing is not enabled.
+
+See [Color space](wx-editor-material-color-space.md),
+[Mipmap policy](wx-editor-mipmap-policy.md),
+[Material Inspector](wx-editor-material-inspector.md),
+[Material debug modes](wx-editor-material-debug-modes.md) and
+[Historical materials](wx-editor-historical-materials.md).

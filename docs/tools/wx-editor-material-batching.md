@@ -48,6 +48,19 @@ Textured frames: 501 textured slots, 2 fallback, 81 cutout shadow draws,
 46 blend draws, 523 texture binds, one instance map. The per-object A/B
 mode still costs 1.85 ms in clay.
 
+### Late pass after the material-fidelity stage
+
+Slots now carry their own blend and depth states, and the late pass sorts
+instances far to near. Blended instances are no longer drawn as one
+instanced range per batch. On the same sweep there are about 690 sorted
+instances, about 1,205 blend draws (from 46) and 1,340.5 material draws
+(from 503.5). State changes stay low: about 2.5 blend and 3.6 depth state
+changes per frame, because consecutive items mostly share a state.
+Timings and the regression are in
+[D3D11 performance](wx-editor-d3d11-performance.md). Restoring instancing
+inside the sorted pass (writing the sorted instances to the instance
+buffer and drawing runs of equal batches) is the follow-up.
+
 In the editor (vsync-bound mouse-look capture, 746x631): Solid Clay
 155.8 fps, interval p95 7.79 ms; Shaded Textured + Shadows 155.3 fps, p95
 7.28 ms.

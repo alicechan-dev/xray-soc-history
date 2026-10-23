@@ -3,11 +3,17 @@
 The current standalone wxSDKEditor milestone adds the historical material and
 texture preview: surfaces, UVs, `shaders.xr` alpha classification, bounded
 DDS decoding, a background texture working set, and material-aware instanced
-D3D11 rendering with cutout shadows. Detail textures, lightmaps, effect
-blenders, per-triangle transparency sorting, skeletal rendering, animation,
-xrLC and level export remain deferred. Next safe steps: detail-texture
-associations (`textures.ltx`) only once their editor use is confirmed from
-source, and per-surface diagnostics in the Scene Inspector.
+D3D11 rendering with cutout shadows. The material-fidelity stage added
+normalized and historical lighting rigs, generated mips and filtering
+options, S_SET passes, `BmmDold` detail maps, per-instance late-pass
+sorting, a read-only Material Inspector and Material Debug modes
+([Material fidelity](wx-editor-material-fidelity.md)). `textures.ltx` was
+confirmed from source to feed only the game's level passes, so it is shown
+as metadata and not applied. Environment maps, lightmaps, animated `.seq`
+textures, per-triangle transparency sorting, skeletal rendering,
+animation, xrLC and level export remain deferred. Next safe steps:
+re-instancing the sorted late pass, an optional first-frame preview of
+`.seq` sequences, and per-surface diagnostics in the Scene Inspector.
 
 The previous milestone added smoothing-aware corner normals and Smooth Solid
 viewport shading.

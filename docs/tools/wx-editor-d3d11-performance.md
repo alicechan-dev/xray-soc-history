@@ -23,6 +23,28 @@ shadows draws 503.5 material-slot draws in 1.09 ms (p95 1.48), against
 1.01 ms (p95 1.21) for Solid Clay. Without shadows it is 0.56 ms against
 0.44 ms. The cold texture load (330 textures) finishes in 469 ms with no
 upload frame above 1.52 ms. See
+
+After the material-fidelity stage (S_SET passes, detail maps, generated
+mips, 8x anisotropic sampling, per-instance sorting of the late pass),
+three sweeps of the same view gave:
+
+| Mode | Frame avg / p95 ms (3 runs) | Main material draws | Blend draws |
+|---|---|---|---|
+| Clay, shadows on | 1.31 / 2.60, 1.46 / 2.41, 1.25 / 1.92 | - | - |
+| Textured, shadows on | 1.36 / 1.91, 1.63 / 2.54, 1.47 / 2.22 | 1,340.5 | 1,205 |
+| Textured, shadows off | 0.74 / 1.47, 0.67 / 1.13, 0.62 / 1.07 | 1,340.5 | 1,205 |
+| Textured, shadows on, Mip Level debug | 1.38 / 2.29, 1.28 / 1.92, 1.37 / 2.22 | 1,340.5 | 1,205 |
+
+Clay itself measured 0.24 to 0.45 ms slower than the 1.01 ms recorded
+earlier, so the machine was noisier. Within each run, Textured + Shadows
+cost 0.05 to 0.22 ms more than Clay + Shadows, against 0.08 ms before.
+Performance is **not** equivalent to the previous stage. The sorted late
+pass draws about 690 blended instances one by one: 46 blend draws became
+about 1,205, and material draws went from 503.5 to 1,340.5. Blend and
+depth state changes stay at about 2.5 and 3.6 per frame. Material binds
+are about 1,316, texture residency is 100%, and no sampler is created
+while measuring. Re-instancing the sorted late pass (sorted instance
+upload, runs of equal batches) is the follow-up. See
 [Material batching](wx-editor-material-batching.md) and
 [Texture working set](wx-editor-texture-working-set.md).
 

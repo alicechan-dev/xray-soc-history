@@ -98,7 +98,16 @@ drawing/picking; crosshair feedback is transient. Right drag remains camera-only
 
 The View menu exposes renderer backend selection, Filled Mesh Preview,
 Wireframe Overlay, Backface Culling, Isolate Selected, Object Bounds, and
-diagnostic software-wireframe controls.
+diagnostic software-wireframe controls. View > Lighting (rig, shadows,
+light direction, ambient strength) and View > Texture Filtering (filter,
+mipmaps) are saved in `wxConfig`. View > Material Debug is session-only
+and draws its legend at the bottom left of the viewport. View > Material
+Inspector opens the read-only material pane. None of these changes the
+document or its history. See
+[Material color space](wx-editor-material-color-space.md),
+[Mipmap policy](wx-editor-mipmap-policy.md),
+[Material debug modes](wx-editor-material-debug-modes.md) and
+[Material Inspector](wx-editor-material-inspector.md).
 Projected bounds, picking, selection, and framing share the same conservative
 real-bounds extent when a reference resolves. Static source positions/indices
 are handled by standalone D3D11 filled/depth rendering by default. The bounded

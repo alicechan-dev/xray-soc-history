@@ -55,6 +55,27 @@ The 627 objects reference 936 distinct textures. 929 resolve and decode.
 `prop\prop_vagon_iov_d`, `prop\prop_vagon_iov_gr`, `prop\prop_w`,
 `water\water_pool1`, `water\water_pool2`. They draw the magenta checker.
 
+`wxSDKEditorMaterialAudit` classifies each unresolved reference from a
+read-only listing of the texture tree (names only). It reports the
+expected file, role (base or detail), materials, assets and levels:
+
+| Reference | Category | Used by |
+|---|---|---|
+| `water\water_pool1` | texture sequence (`.seq`, 15 fps, 50 frames; frames exist as `.dds`) | 5 assets, 5 levels |
+| `water\water_pool2` | texture sequence (`.seq`, 25 fps, 50 frames; frames exist as `.dds`) | 4 assets, 4 levels |
+| `prop\prop_vagon_iov`, `_iov2`, `_iov_d`, `_iov_gr` | metadata only: named in `textures.ltx`, no file | 4 `iov\vagon_*` assets, `l04_darkdolina` |
+| `prop\prop_w` | genuinely absent | `antenna_home`, `l10u_radar_bunker` |
+
+`CTexture::Load` (`SH_Texture.cpp`) treats `<name>.seq` as an animated
+sequence: an optional `cycled` line, the frame rate, then one frame
+texture per line, chosen by time. The preview does not animate textures,
+so these surfaces keep the magenta checker. No frame is substituted and
+no texture is fabricated.
+
+`textures.ltx` (419 `[association]` and 742 `[specification]` entries) is
+parsed read-only as metadata; see
+[Material Inspector](wx-editor-material-inspector.md).
+
 Per level (static instances, textures, decoded MB, missing):
 
 | Level | Instances | Textures | MB | Missing |

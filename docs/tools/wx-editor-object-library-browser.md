@@ -11,6 +11,10 @@ list, source-relative provenance, confirmed counts/flags/references, parser
 status, and diagnostics. Its wxAUI pane state participates in the normal
 perspective lifecycle.
 
+Without a scene selection, View > Material Inspector shows the selected
+entry's surfaces, shaders and texture resolution
+([Material Inspector](wx-editor-material-inspector.md)).
+
 Activation reports that placement is deferred. There are no thumbnails,
 previews, resource loads, or generic-box placement claims. **Tools > Object
 Library Summary...** reports bounded aggregate counts.

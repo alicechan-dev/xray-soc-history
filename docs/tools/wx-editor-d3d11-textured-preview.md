@@ -44,8 +44,11 @@ Per frame, a slot settles into one display state:
 
 ## Shading
 
-`albedo * (hemisphere + camera fill + key * shadow) + specular`, the same
-terms as clay with the texel instead of the clay color. Selected instances
+`saturate(albedo * light * colorScale) * detail + specular`. `light` is
+the active rig (normalized studio, build-1935 library lights, or 1 when
+unlit or when the blender has `Lighting = 0`). `detail` is the `BmmDold`
+detail factor (`detail * 2`, or 1). See
+[Color space](wx-editor-material-color-space.md). Selected instances
 blend 35% toward the selection color. Two-sided surfaces are not culled and
 light the side facing the camera. The side is decided with the screen-space
 geometric normal, so mirrored instances and disabled culling behave
@@ -55,9 +58,17 @@ correctly.
 
 * Alpha test discards `alpha < (ref + 0.5) / 255`, matching
   `D3DCMP_GREATER`.
-* Blend slots draw after all opaque and cutout slots with SRCALPHA /
-  INVSRCALPHA and depth writes off, batches far to near. Ordering is per
-  batch, not per triangle.
+* Slots that blend, or whose editor path disables depth test or depth
+  write, draw after all opaque and cutout slots with their own blend state
+  (`SRCALPHA/INVSRCALPHA`, `ONE/ONE`, `SRCALPHA/ONE`, `DESTCOLOR/ZERO`,
+  `DESTCOLOR/SRCCOLOR`) and depth state. Instances are sorted far to near
+  by record center (up to 4,096 per frame). Ordering is per instance, not
+  per triangle. See [Vegetation alpha](wx-editor-vegetation-alpha.md).
+* Samplers follow View > Texture Filtering (8x anisotropic by default);
+  single-level textures get generated mips. See
+  [Mipmap policy](wx-editor-mipmap-policy.md).
+* View > Material Debug offers diagnostic views; see
+  [Material debug modes](wx-editor-material-debug-modes.md).
 
 ## Shadows
 
@@ -76,7 +87,11 @@ over the background and over opaque geometry; two-sided back faces shading
 like front faces; textured shading against clay; a DXT1 mip chain; cutout
 shadows (none, half and full plates); texture-creation failure; GPU budget
 eviction and reload; resize; device re-creation; game-data root change and
-removal.
+removal. Added in the fidelity stage: unlit 128-gray passthrough, studio
+and library rigs against the CPU model, smooth against flat steps, mip
+selection and mipmaps off, sampler reuse, point against trilinear
+filtering, S_SET ADD, the detail stage, a blender's own base texture,
+far-to-near instance sorting, and every Material Debug mode.
 
 Manual check in the editor with `l01_escape` and `l02_garbage`: textures
 resolve automatically, all five modes switch, frame capture runs, picking

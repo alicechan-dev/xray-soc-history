@@ -9,10 +9,29 @@ while instancing is kept. A read-only audit classified 8,625 surfaces of the
 the data) across all 17 levels. Textures load automatically on a background
 thread from a game-data root configured once or detected beside the Object
 Library. Shaded Textured + Shadows costs 1.09 ms against 1.01 ms for Solid
-Clay on `l01_escape`. Detail textures, lightmaps and effect blenders such as
-`S_SET` are not supported. See
+Clay on `l01_escape`. See
 [Textured preview](wx-editor-d3d11-textured-preview.md) and
 [Historical materials](wx-editor-historical-materials.md).
+
+The material-fidelity stage then did the following:
+* Normalized the shaded lighting, which had darkened textures. The cause
+  was lighting, not color space: build 1935 has no sRGB, and its editor
+  default is unlit. It added View > Lighting (studio, build-1935 library
+  lights, unlit, shadows, light direction, ambient strength).
+* Completed mip chains of single-level textures without inventing BC
+  payloads, and added View > Texture Filtering (8x anisotropic default).
+* Draws S_SET by its blend token (the 4 `def_add` surfaces are additive
+  and unlit), adds `BmmDold` detail maps and blender-named base textures,
+  and sorts blended instances far to near.
+* Added a read-only Material Inspector and session-only View > Material
+  Debug modes.
+* Extended the audit to classify the 7 unresolved textures: 2 animated
+  `.seq` sequences, 4 named only in `textures.ltx`, 1 absent.
+
+All 8,625 production surfaces resolve: fidelity Exact 8,495, Approximate
+110, Partial 20, Unsupported 0. The sorted late pass costs instancing:
+Textured + Shadows measured 1.36 to 1.63 ms against Clay's 1.25 to 1.46 ms
+in the same runs. See [Material fidelity](wx-editor-material-fidelity.md).
 
 The wx-only D3D11 viewport now instances repeated static meshes from cached
 scene records: on `l01_escape`, 820 visible instances take 49.5 instead of

@@ -45,12 +45,18 @@ class in `xr_3da/xrRender_R1/Blender_*.cpp`. Alpha test is `D3DCMP_GREATER`
 
 | Blender class | Editor path | Preview mode |
 |---|---|---|
-| `LM`, `V`, `BmmD`, `BmmDold`, `LmBmmD`, `LmEbB`, `LaEmB` | no alpha test, no blending | Opaque |
-| `LM_AREF`, `V_AREF` | alpha test at `Alpha ref` (32 if absent); blend if `Alpha-blend` | AlphaTest, AlphaTestBlend, or Blend when the reference is 0 |
+| `LM`, `V`, `BmmD` | no alpha test, no blending | Opaque |
+| `BmmDold` | base, then detail map `MODULATE2X` | Opaque with detail stage |
+| `LmEbB` | environment map stage (not drawn), `Blend_SET` | Opaque, Partial |
+| `LM_AREF`, `V_AREF` | alpha test at `Alpha ref` (32 if absent); blend if `Alpha-blend` | AlphaTest, AlphaTestBlend, or Blend when the reference is below 128 |
 | `D_TREE`, `D_STILL` | alpha test at 200; blend if `Alpha-blend` | AlphaTest or AlphaTestBlend |
-| `MODEL` | blend with `Alpha ref` when `Use alpha-channel` | Opaque, Blend or AlphaTestBlend |
-| `MODELEbB` | blend when `Alpha-Blend`, no depth write | Blend or Opaque |
-| anything else (for example `S_SET`) | not confirmed | **Unsupported** (cyan checker) |
+| `MODEL` | blend with `Alpha ref` when `Use alpha-channel` | Opaque or Blend |
+| `MODELEbB` | blend when `Alpha-Blend`, no depth write; environment map not drawn | Blend or Opaque, Partial |
+| `S_SET` | one stage, `Blending` token (SET, BLEND, ADD, MUL, MUL_2X, ALPHA-ADD, 2r/4r) | per token; mode 6 Unsupported |
+| `LmBmmD`, `LaEmB`, anything else | not confirmed | **Unsupported** (cyan checker) |
+
+The pass states, S_SET tokens, detail maps and fidelity levels are
+described in [Material fidelity](wx-editor-material-fidelity.md).
 
 A DDS alpha channel never makes a surface transparent by itself. Only the
 blender decides. `AlphaTestBlend` is drawn as a cutout, so the residual
@@ -67,18 +73,21 @@ reference), `InvalidTexture` (unsafe reference).
 
 * 8,625 surfaces: 8,600 SURFACES3, 5 SURFACES2, 20 legacy SURFACES; 609
   two-sided; all with one texture-coordinate set;
-* 8,621 resolved and 4 `UnsupportedBlender` (`def_add`, class `S_SET`);
-* alpha modes: Opaque 7,922, AlphaTest 282, AlphaTestBlend 108, Blend 309,
-  Unsupported 4;
+* all 8,625 resolved; the 4 `S_SET` surfaces (`def_add`) now draw as
+  additive, unlit, late-pass materials;
+* alpha modes: Opaque 7,922, AlphaTest 282, AlphaTestBlend 108, Blend 313;
+* fidelity: Exact 8,495, Approximate 110, Partial 20;
 * blender classes: LM 6,173, V 1,700, LM_AREF 399, D_TREE 147, V_AREF 93,
   BmmDold 40, D_STILL 26, MODEL 23, MODELEbB 11, LmEbB 9, S_SET 4.
 
 ## Not supported
 
-Detail textures and their `textures.ltx` associations, multi-stage
-blenders, lightmaps, `.thm` metadata, xrLC shader semantics, game-material
-semantics, `S_SET` and other effect blenders, and sorted per-triangle
-transparency.
+Environment-map stages, `S_SET` mode 6, `textures.ltx` detail
+associations (used only by the game's level passes; shown as metadata in
+the [Material Inspector](wx-editor-material-inspector.md)), lightmaps,
+`.thm` metadata (absent from the local data), animated `.seq` textures,
+xrLC shader semantics, game-material semantics, and per-triangle
+transparency sorting.
 
 See [Historical UV mapping](wx-editor-historical-uv-mapping.md),
 [Historical textures](wx-editor-historical-textures.md) and
