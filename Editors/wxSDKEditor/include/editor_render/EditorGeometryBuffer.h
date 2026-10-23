@@ -26,10 +26,17 @@ struct EditorGeometryNormal
     float z = 0.0f;
 };
 
+struct EditorGeometryUv
+{
+    float u = 0.0f;
+    float v = 0.0f;
+};
+
 struct EditorGeometryRenderVertex
 {
     EditorGeometryPosition position;
     EditorGeometryNormal normal;
+    EditorGeometryUv uv;
 };
 
 enum class EditorGeometryNormalStatus
@@ -45,6 +52,10 @@ struct EditorGeometryBuffer
     std::vector<EditorGeometryPosition> positions;
     std::vector<EditorGeometryNormal> normals;
     std::vector<EditorGeometryTriangle> triangles;
+    // Optional texture coordinate per face corner (3 per triangle).  When
+    // present, render vertices are split wherever corners sharing a position
+    // differ in UV as well as in normal.
+    std::vector<EditorGeometryUv> cornerUvs;
     std::vector<EditorGeometryRenderVertex> renderVertices;
     std::vector<EditorGeometryTriangle> renderTriangles;
     EditorGeometryNormalStatus normalStatus =

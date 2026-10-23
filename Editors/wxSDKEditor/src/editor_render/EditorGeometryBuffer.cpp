@@ -11,6 +11,7 @@ std::size_t EditorGeometryBuffer::MemoryBytes() const
     return positions.size() * sizeof(EditorGeometryPosition) +
         normals.size() * sizeof(EditorGeometryNormal) +
         triangles.size() * sizeof(EditorGeometryTriangle) +
+        cornerUvs.size() * sizeof(EditorGeometryUv) +
         renderVertices.size() * sizeof(EditorGeometryRenderVertex) +
         renderTriangles.size() * sizeof(EditorGeometryTriangle);
 }
@@ -21,10 +22,11 @@ struct RenderVertexKey
 {
     std::uint32_t position = 0;
     std::uint32_t nx = 0, ny = 0, nz = 0;
+    std::uint32_t u = 0, v = 0;
     bool operator==(const RenderVertexKey& other) const
     {
         return position == other.position && nx == other.nx &&
-            ny == other.ny && nz == other.nz;
+            ny == other.ny && nz == other.nz && u == other.u && v == other.v;
     }
 };
 struct RenderVertexKeyHash
@@ -34,7 +36,9 @@ struct RenderVertexKeyHash
         std::size_t result = value.position;
         result = result * 16777619u ^ value.nx;
         result = result * 16777619u ^ value.ny;
-        return result * 16777619u ^ value.nz;
+        result = result * 16777619u ^ value.nz;
+        result = result * 16777619u ^ value.u;
+        return result * 16777619u ^ value.v;
     }
 };
 std::uint32_t FloatBits(float value)
@@ -91,6 +95,7 @@ bool GenerateEditorGeometryCornerNormals(EditorGeometryBuffer& buffer,
         adjacency[triangle.c].push_back(face);
     }
     std::unordered_map<RenderVertexKey,std::uint32_t,RenderVertexKeyHash> vertices;
+    const bool haveUvs = buffer.cornerUvs.size() == buffer.triangles.size() * 3;
     bool any = false;
     for (std::size_t face = 0; face < buffer.triangles.size(); ++face)
     {
@@ -126,12 +131,13 @@ bool GenerateEditorGeometryCornerNormals(EditorGeometryBuffer& buffer,
                 any = true;
             }
             else normal={0,1,0};
+            const EditorGeometryUv uv=haveUvs?buffer.cornerUvs[face*3+corner]:EditorGeometryUv{};
             const RenderVertexKey key{sourceIndices[corner],FloatBits(normal.x),
-                FloatBits(normal.y),FloatBits(normal.z)};
+                FloatBits(normal.y),FloatBits(normal.z),FloatBits(uv.u),FloatBits(uv.v)};
             const auto inserted=vertices.emplace(key,
                 static_cast<std::uint32_t>(buffer.renderVertices.size()));
             if(inserted.second) buffer.renderVertices.push_back(
-                {buffer.positions[sourceIndices[corner]],normal});
+                {buffer.positions[sourceIndices[corner]],normal,uv});
             *outputIndices[corner]=inserted.first->second;
         }
         buffer.renderTriangles.push_back(output);

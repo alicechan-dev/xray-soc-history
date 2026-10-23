@@ -9,6 +9,7 @@ add_executable(wxSDKEditorModelTests
   EditorObjectLibraryTests.cpp
   EditorStaticMeshTests.cpp
   EditorRenderBatchTests.cpp
+  EditorMaterialTests.cpp
   EditorTestObjectFiles.h
   EditorSceneProbeTests.cpp
   EditorSceneCompressionTests.cpp

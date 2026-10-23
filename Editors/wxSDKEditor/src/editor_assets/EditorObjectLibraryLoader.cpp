@@ -143,6 +143,22 @@ bool ParseSurfaces(FileReader& reader, const Chunk& chunk, bool version3,
     return true;
 }
 
+// Full surface records for previews and the detail pane, decoded with the
+// same parser the mesh decoder uses.
+bool DecodeSurfaceRecords(FileReader& reader, const Chunk& chunk,
+    EditorObjectLibraryEntry& entry, const EditorObjectLibraryLimits& limits)
+{
+    constexpr std::uint64_t MaximumSurfaceChunkBytes = 4ull * 1024ull * 1024ull;
+    if (chunk.size > MaximumSurfaceChunkBytes) return false;
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(chunk.size));
+    EditorHistoricalSurfaceLimits surfaceLimits;
+    surfaceLimits.maximumSurfaces = limits.maximumMetadataRecords;
+    surfaceLimits.maximumStringBytes = limits.maximumStringBytes;
+    return reader.ReadAt(chunk.begin, bytes.data(), bytes.size()) &&
+        ParseEditorHistoricalSurfaces(bytes.data(), bytes.size(), chunk.id,
+            entry.surfaces, nullptr, surfaceLimits);
+}
+
 bool ParseMesh(FileReader& reader, const Chunk& wrapper, std::size_t meshIndex,
     EditorRenderMeshMetadata& mesh, const EditorObjectLibraryLimits& limits)
 {
@@ -266,15 +282,27 @@ bool ParseObject(const std::filesystem::path& path, std::uint64_t fileSize,
                 AddDiagnostic(entry, "Malformed version-3 surface metadata.", limits);
                 bytesRead += reader.BytesRead(); return false;
             }
+            DecodeSurfaceRecords(reader, chunk, entry, limits);
             break;
         case kSurfaces2:
             if (!ParseSurfaces(reader, chunk, false, entry, limits)) {
                 AddDiagnostic(entry, "Malformed version-2 surface metadata.", limits);
                 bytesRead += reader.BytesRead(); return false;
             }
+            DecodeSurfaceRecords(reader, chunk, entry, limits);
             partial = true; break;
         case kSurfacesOld:
-            partial = true; AddDiagnostic(entry, "Legacy surface metadata is inventoried but not decoded.", limits); break;
+            partial = true;
+            if (DecodeSurfaceRecords(reader, chunk, entry, limits)) {
+                entry.surfaceCount = entry.surfaces.size();
+                for (const auto& surface : entry.surfaces) {
+                    RetainUnique(entry.shaderReferences, surface.shader, limits.maximumRetainedReferences);
+                    RetainUnique(entry.textureReferences, surface.texture, limits.maximumRetainedReferences);
+                }
+                AddDiagnostic(entry, "Legacy surface layout (EOBJ_CHUNK_SURFACES): no xrLC shader or game material.", limits);
+            }
+            else AddDiagnostic(entry, "Legacy surface metadata is inventoried but not decoded.", limits);
+            break;
         case kMeshes: {
             std::uint64_t meshCursor = chunk.begin, meshEnd = chunk.begin + chunk.size;
             while (meshCursor < meshEnd) {

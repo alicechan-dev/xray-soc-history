@@ -1,0 +1,121 @@
+#include "editor_assets/EditorGameDataRoot.h"
+
+#include <algorithm>
+#include <cwctype>
+#include <system_error>
+
+namespace
+{
+bool IsDirectory(const std::filesystem::path& path)
+{
+    std::error_code error;
+    return std::filesystem::is_directory(path, error) && !error;
+}
+
+bool IsFile(const std::filesystem::path& path)
+{
+    std::error_code error;
+    return std::filesystem::is_regular_file(path, error) && !error;
+}
+
+bool NamedTextures(const std::filesystem::path& path)
+{
+    std::wstring name = path.filename().wstring();
+    std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+    return name == L"textures";
+}
+}
+
+std::string EditorGameDataRootReport::Summary() const
+{
+    if (!configured) return "Game-data root is not configured.";
+    if (!texturesIndexed) return "Textures unavailable: " + textureReason;
+    std::string text = std::to_string(textures.textures) + " textures indexed";
+    if (textures.collisions) text += ", " + std::to_string(textures.collisions) + " case collisions";
+    if (textures.skippedLinks) text += ", " + std::to_string(textures.skippedLinks) + " links skipped";
+    text += shadersLoaded ? "; shaders.xr: " + std::to_string(blenders) + " blenders" :
+        "; shaders.xr unavailable (" + shaderReason + ")";
+    return text;
+}
+
+bool ResolveEditorGameDataRootSelection(const std::filesystem::path& selected,
+    std::filesystem::path& gameDataRoot, std::filesystem::path& textureRoot,
+    std::string* reason)
+{
+    gameDataRoot.clear();
+    textureRoot.clear();
+    if (selected.empty() || !IsDirectory(selected))
+    {
+        if (reason) *reason = "Selected folder does not exist.";
+        return false;
+    }
+    if (IsDirectory(selected / "textures"))
+    {
+        gameDataRoot = selected;
+        textureRoot = selected / "textures";
+    }
+    else if (NamedTextures(selected))
+    {
+        gameDataRoot = selected.parent_path();
+        textureRoot = selected;
+    }
+    else
+    {
+        if (reason) *reason = "Folder is neither a game-data root with a textures folder nor a textures folder.";
+        return false;
+    }
+    if (reason) reason->clear();
+    return true;
+}
+
+std::vector<std::filesystem::path> FindEditorGameDataRootCandidates(
+    const std::filesystem::path& objectLibraryRoot)
+{
+    std::vector<std::filesystem::path> complete, texturesOnly;
+    if (objectLibraryRoot.empty()) return {};
+    const auto parent = objectLibraryRoot.lexically_normal().parent_path();
+    for (const char* name : {"gamedata", "gamedata_unpacked"})
+    {
+        const auto candidate = parent / name;
+        if (!IsDirectory(candidate / "textures")) continue;
+        (IsFile(candidate / "shaders.xr") ? complete : texturesOnly).push_back(candidate);
+    }
+    complete.insert(complete.end(), texturesOnly.begin(), texturesOnly.end());
+    return complete;
+}
+
+const EditorGameDataRootReport& EditorGameDataRoot::Configure(
+    const std::filesystem::path& selected)
+{
+    Clear();
+    report_.selected = selected;
+    report_.configured = !selected.empty();
+    if (!report_.configured) return report_;
+    if (!ResolveEditorGameDataRootSelection(selected, report_.gameDataRoot,
+            report_.textureRoot, &report_.textureReason))
+        return report_;
+    report_.texturesIndexed = textures_.Build(report_.textureRoot, &report_.textureReason);
+    report_.textures = textures_.Statistics();
+    report_.shaderLibrary = report_.gameDataRoot / "shaders.xr";
+    if (!IsFile(report_.shaderLibrary))
+        report_.shaderReason = "shaders.xr is absent";
+    else
+        report_.shadersLoaded = shaders_.Load(report_.shaderLibrary, &report_.shaderReason);
+    report_.blenders = shaders_.Count();
+    ++generation_;
+    return report_;
+}
+
+void EditorGameDataRoot::Clear()
+{
+    report_ = {};
+    textures_.Clear();
+    shaders_.Clear();
+    ++generation_;
+}
+
+EditorHistoricalMaterial EditorGameDataRoot::ResolveMaterial(
+    const EditorHistoricalSurface& surface) const
+{
+    return ResolveEditorHistoricalMaterial(surface, shaders_.IsLoaded() ? &shaders_ : nullptr);
+}

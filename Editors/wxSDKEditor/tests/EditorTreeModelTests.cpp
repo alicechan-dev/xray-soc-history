@@ -854,6 +854,7 @@ int RunEditorHistoricalOriginIntegrityTests();
 int RunEditorObjectLibraryTests();
 int RunEditorStaticMeshTests();
 int RunEditorRenderBatchTests();
+int RunEditorMaterialTests();
 int AuditEditorObjectLibrary(const std::filesystem::path& libraryRoot,
     const std::filesystem::path& sceneRoot);
 int DiagnoseFramedObject(const std::filesystem::path& libraryRoot,
@@ -1421,6 +1422,7 @@ int main(int argc, char** argv)
     failures += RunEditorObjectLibraryTests();
     failures += RunEditorStaticMeshTests();
     failures += RunEditorRenderBatchTests();
+    failures += RunEditorMaterialTests();
 
     if (failures)
     {

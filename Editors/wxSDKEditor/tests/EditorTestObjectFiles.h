@@ -3,13 +3,15 @@
 
 // Writes minimal synthetic build-1935 style .object files for tests.  Only
 // test fixtures in a temporary directory are produced; no historical asset is
-// read or modified.
+// read or modified.  Layouts follow Editors/ECore/Editor/EditObjectIO.cpp and
+// EditMeshIO.cpp.
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -18,10 +20,32 @@ namespace editor_test_objects
 using Bytes = std::vector<unsigned char>;
 struct Position { float x, y, z; };
 struct Triangle { std::uint32_t a, b, c; };
+struct Uv { float u, v; };
 struct MeshSpec
 {
     std::vector<Position> positions;
     std::vector<Triangle> triangles;
+    // Optional: one UV per face corner (3 per triangle).  When set, the mesh
+    // gets a real UV vertex map and one VMREF list per corner.
+    std::vector<Uv> cornerUvs;
+    // Optional: surface index per triangle (default: all surface 0).
+    std::vector<std::uint32_t> faceSurface;
+    // VMREF lists start with a weight-map entry before the UV entry.
+    bool weightMapFirst = false;
+    // When >= 0, corner 0 of this face references a VMREF list out of range.
+    std::int32_t corruptVmrefFace = -1;
+    // When non-empty, SFACE names this surface instead of the real ones.
+    std::string unknownSurfaceName;
+};
+struct SurfaceSpec
+{
+    std::string name = "surface";
+    std::string shader = "default";
+    std::string compilerShader = "default";
+    std::string gameMaterial = "materials\\default";
+    std::string texture = "textures\\default";
+    std::string vmap = "Texture";
+    std::uint32_t flags = 0;
 };
 
 inline void U16(Bytes& out, std::uint16_t value)
@@ -32,26 +56,53 @@ inline void F32(Bytes& out, float value)
 { std::uint32_t bits = 0; std::memcpy(&bits, &value, 4); U32(out, bits); }
 inline void Z(Bytes& out, const char* value)
 { while (*value) out.push_back(*value++); out.push_back(0); }
+inline void Z(Bytes& out, const std::string& value) { Z(out, value.c_str()); }
 inline void Chunk(Bytes& out, std::uint32_t id, const Bytes& payload)
 { U32(out, id); U32(out, static_cast<std::uint32_t>(payload.size())); out.insert(out.end(), payload.begin(), payload.end()); }
 
+// Payload of EOBJ_CHUNK_SURFACES3 (0x0907), SURFACES2 (0x0906) or the
+// legacy SURFACES (0x0905).
+inline Bytes BuildSurfaces(const std::vector<SurfaceSpec>& surfaces,
+    std::uint32_t chunkId = 0x0907)
+{
+    Bytes payload;
+    U32(payload, static_cast<std::uint32_t>(surfaces.size()));
+    for (const SurfaceSpec& surface : surfaces)
+    {
+        Z(payload, surface.name);
+        Z(payload, surface.shader);
+        if (chunkId == 0x0905)
+        {
+            payload.push_back((surface.flags & 1u) ? 1 : 0);
+            U32(payload, 0); U32(payload, 1);
+            Z(payload, surface.texture); Z(payload, surface.vmap);
+            continue;
+        }
+        Z(payload, surface.compilerShader);
+        if (chunkId == 0x0907) Z(payload, surface.gameMaterial);
+        Z(payload, surface.texture); Z(payload, surface.vmap);
+        U32(payload, surface.flags); U32(payload, 0); U32(payload, 1);
+    }
+    return payload;
+}
+
 inline Bytes BuildObject(const std::vector<MeshSpec>& specs, bool skeletal = false,
-    std::uint16_t meshVersion = 0x0011)
+    std::uint16_t meshVersion = 0x0011,
+    const std::vector<SurfaceSpec>& surfaces = {SurfaceSpec{}},
+    std::uint32_t surfaceChunk = 0x0907)
 {
     Bytes body, payload;
     U16(payload, 0x0010); Chunk(body, 0x0900, payload); payload.clear();
     U32(payload, skeletal ? 1u : 0u); Chunk(body, 0x0903, payload); payload.clear();
     U32(payload, 1); U32(payload, 0); Chunk(body, 0x0911, payload); payload.clear();
-    U32(payload, 1); Z(payload, "surface"); Z(payload, "default");
-    Z(payload, "default"); Z(payload, "materials\\default");
-    Z(payload, "textures\\default"); Z(payload, "Texture");
-    U32(payload, 0); U32(payload, 0); U32(payload, 1);
-    Chunk(body, 0x0907, payload); payload.clear();
+    Chunk(body, surfaceChunk, BuildSurfaces(surfaces, surfaceChunk));
 
     Bytes meshContainer;
     for (std::size_t meshIndex = 0; meshIndex < specs.size(); ++meshIndex)
     {
         const auto& spec = specs[meshIndex];
+        const bool uvs = spec.cornerUvs.size() == spec.triangles.size() * 3 &&
+            !spec.cornerUvs.empty();
         Bytes mesh, value;
         U16(value, meshVersion); Chunk(mesh, 0x1000, value); value.clear();
         Z(value, ("mesh" + std::to_string(meshIndex)).c_str());
@@ -70,25 +121,75 @@ inline Bytes BuildObject(const std::vector<MeshSpec>& specs, bool skeletal = fal
         for (const auto& p : spec.positions) { F32(value, p.x); F32(value, p.y); F32(value, p.z); }
         for (std::size_t i = 0; i < spec.positions.size(); ++i) value.push_back(0);
         Chunk(mesh, 0x1005, value); value.clear();
+        // Faces: st_FaceVert {pindex, vmref}; with UVs each corner owns one
+        // VMREF list (index face*3+corner).
         U32(value, static_cast<std::uint32_t>(spec.triangles.size()));
-        for (const auto& face : spec.triangles)
+        for (std::size_t f = 0; f < spec.triangles.size(); ++f)
         {
-            U32(value, face.a); U32(value, 0); U32(value, face.b);
-            U32(value, 0); U32(value, face.c); U32(value, 0);
+            const auto& face = spec.triangles[f];
+            const std::uint32_t indices[3] = {face.a, face.b, face.c};
+            for (std::uint32_t k = 0; k < 3; ++k)
+            {
+                U32(value, indices[k]);
+                std::uint32_t vmref = uvs ? static_cast<std::uint32_t>(f * 3 + k) : 0u;
+                if (spec.corruptVmrefFace == static_cast<std::int32_t>(f) && k == 0)
+                    vmref = 0x7fffffffu;
+                U32(value, vmref);
+            }
         }
         Chunk(mesh, 0x1006, value); value.clear();
-        U32(value, static_cast<std::uint32_t>(spec.positions.size()));
-        for (std::size_t i = 0; i < spec.positions.size(); ++i) value.push_back(0);
+        if (uvs)
+        {
+            const std::uint32_t corners = static_cast<std::uint32_t>(spec.cornerUvs.size());
+            const std::uint32_t uvMap = spec.weightMapFirst ? 1u : 0u;
+            U32(value, corners);
+            for (std::uint32_t c = 0; c < corners; ++c)
+            {
+                value.push_back(spec.weightMapFirst ? 2 : 1);
+                if (spec.weightMapFirst) { U32(value, 0); U32(value, 0); }
+                U32(value, uvMap); U32(value, c);
+            }
+        }
+        else
+        {
+            U32(value, static_cast<std::uint32_t>(spec.positions.size()));
+            for (std::size_t i = 0; i < spec.positions.size(); ++i) value.push_back(0);
+        }
         Chunk(mesh, 0x1008, value); value.clear();
-        U16(value, 1); Z(value, "surface");
-        U32(value, static_cast<std::uint32_t>(spec.triangles.size()));
-        for (std::uint32_t i = 0; i < spec.triangles.size(); ++i) U32(value, i);
+        std::map<std::uint32_t, std::vector<std::uint32_t>> bySurface;
+        for (std::uint32_t f = 0; f < spec.triangles.size(); ++f)
+            bySurface[spec.faceSurface.size() == spec.triangles.size() ? spec.faceSurface[f] : 0u].push_back(f);
+        U16(value, static_cast<std::uint16_t>(bySurface.size()));
+        for (const auto& entry : bySurface)
+        {
+            const std::string name = !spec.unknownSurfaceName.empty() ? spec.unknownSurfaceName :
+                (entry.first < surfaces.size() ? surfaces[entry.first].name : std::string("surface"));
+            Z(value, name);
+            U32(value, static_cast<std::uint32_t>(entry.second.size()));
+            for (std::uint32_t f : entry.second) U32(value, f);
+        }
         Chunk(mesh, 0x1009, value); value.clear();
-        U32(value, 1); Z(value, "Texture"); value.push_back(2);
-        value.push_back(0); value.push_back(0);
-        U32(value, static_cast<std::uint32_t>(spec.positions.size()));
-        for (std::size_t i = 0; i < spec.positions.size() * 2; ++i) F32(value, 0.0f);
-        for (std::uint32_t i = 0; i < spec.positions.size(); ++i) U32(value, i);
+        // VMAPS_2: [weight map], UV map.
+        const std::uint32_t maps = uvs && spec.weightMapFirst ? 2u : 1u;
+        U32(value, maps);
+        if (uvs && spec.weightMapFirst)
+        {
+            Z(value, "bone"); value.push_back(1); value.push_back(0); value.push_back(1);
+            U32(value, 1); F32(value, 1.0f); U32(value, 0);
+        }
+        Z(value, "Texture"); value.push_back(2); value.push_back(0); value.push_back(0);
+        if (uvs)
+        {
+            U32(value, static_cast<std::uint32_t>(spec.cornerUvs.size()));
+            for (const Uv& uv : spec.cornerUvs) { F32(value, uv.u); F32(value, uv.v); }
+            for (std::uint32_t i = 0; i < spec.cornerUvs.size(); ++i) U32(value, i);
+        }
+        else
+        {
+            U32(value, static_cast<std::uint32_t>(spec.positions.size()));
+            for (std::size_t i = 0; i < spec.positions.size() * 2; ++i) F32(value, 0.0f);
+            for (std::uint32_t i = 0; i < spec.positions.size(); ++i) U32(value, i);
+        }
         Chunk(mesh, 0x1012, value);
         Bytes wrapper; Chunk(wrapper, static_cast<std::uint32_t>(meshIndex), mesh);
         meshContainer.insert(meshContainer.end(), wrapper.begin(), wrapper.end());
@@ -96,6 +197,124 @@ inline Bytes BuildObject(const std::vector<MeshSpec>& specs, bool skeletal = fal
     Chunk(body, 0x0910, meshContainer);
     if (skeletal) { Bytes bone; Chunk(body, 0x0921, bone); }
     Bytes file; Chunk(file, 0x7777, body); return file;
+}
+
+// Minimal 2D DDS: header plus the caller's payload for every mip.
+inline Bytes BuildDds(std::uint32_t width, std::uint32_t height, const char* fourCC,
+    std::uint32_t mipLevels, const Bytes& payload, std::uint32_t rgbBits = 0,
+    std::uint32_t redMask = 0, std::uint32_t greenMask = 0, std::uint32_t blueMask = 0,
+    std::uint32_t alphaMask = 0, std::uint32_t caps2 = 0)
+{
+    Bytes file;
+    Z(file, "DDS "); file.pop_back();
+    U32(file, 124);
+    U32(file, 0x1007 | (mipLevels > 1 ? 0x20000u : 0u));
+    U32(file, height); U32(file, width); U32(file, 0); U32(file, 0); U32(file, mipLevels);
+    for (int i = 0; i < 11; ++i) U32(file, 0);
+    U32(file, 32);
+    if (fourCC)
+    {
+        U32(file, 0x4);
+        for (int i = 0; i < 4; ++i) file.push_back(static_cast<unsigned char>(fourCC[i]));
+        for (int i = 0; i < 5; ++i) U32(file, 0);
+    }
+    else
+    {
+        U32(file, 0x40 | (alphaMask ? 0x1u : 0u)); U32(file, 0);
+        U32(file, rgbBits); U32(file, redMask); U32(file, greenMask); U32(file, blueMask);
+        U32(file, alphaMask);
+    }
+    U32(file, 0x1000); U32(file, caps2); U32(file, 0); U32(file, 0); U32(file, 0);
+    file.insert(file.end(), payload.begin(), payload.end());
+    return file;
+}
+
+// --- synthetic shaders.xr (xr_3da/ResourceManager_Loader.cpp layout) -------
+// Property records follow Editors/ECore/Engine/Properties.h.
+
+inline void PropertyHeader(Bytes& out, std::uint32_t type, const char* name)
+{ U32(out, type); Z(out, name); }
+inline void Fixed64(Bytes& out, const char* value)
+{
+    const std::size_t length = std::strlen(value);
+    for (std::size_t i = 0; i < 64; ++i) out.push_back(i < length ? value[i] : 0);
+}
+inline void IntegerProperty(Bytes& out, const char* name, std::int32_t value)
+{
+    PropertyHeader(out, 4, name);
+    U32(out, static_cast<std::uint32_t>(value)); U32(out, 0); U32(out, 255);
+}
+inline void BoolProperty(Bytes& out, const char* name, bool value)
+{ PropertyHeader(out, 6, name); U32(out, value ? 1u : 0u); }
+
+// CBlender_DESC (176 bytes) plus the IBlender base properties
+// (Blenders/Blender.cpp: General / Priority / Strict sorting / Base Texture /
+// Name / Transform) followed by class-specific extras.
+inline Bytes BlenderRecord(const char* classId, const char* name, const Bytes& extras,
+    bool strictSorting = false)
+{
+    Bytes out(176, 0);
+    char padded[8];
+    std::memset(padded, ' ', 8);
+    std::memcpy(padded, classId, (std::min)(std::strlen(classId), std::size_t{8}));
+    for (int i = 0; i < 8; ++i) out[7 - i] = static_cast<unsigned char>(padded[i]);
+    std::memcpy(out.data() + 8, name, std::strlen(name));
+    out[172] = 1;
+    PropertyHeader(out, 0, "General");
+    IntegerProperty(out, "Priority", 1);
+    BoolProperty(out, "Strict sorting", strictSorting);
+    PropertyHeader(out, 0, "Base Texture");
+    PropertyHeader(out, 3, "Name"); Fixed64(out, "$base0");
+    PropertyHeader(out, 1, "Transform"); Fixed64(out, "$null");
+    out.insert(out.end(), extras.begin(), extras.end());
+    return out;
+}
+
+inline Bytes ShaderLibraryFile(const std::vector<Bytes>& blenders)
+{
+    Bytes list, file;
+    for (std::size_t i = 0; i < blenders.size(); ++i)
+        Chunk(list, static_cast<std::uint32_t>(i), blenders[i]);
+    Chunk(file, 0, Bytes{});
+    Chunk(file, 1, Bytes{});
+    Chunk(file, 2, list);
+    return file;
+}
+
+// Blender classes and alpha properties as found for these names in a
+// build-1935 shaders.xr: default (LM), def_aref (LM_AREF, ref 33),
+// def_trans (LM_AREF, ref 0, blend), flora\leaf_wave (D_TREE, blend),
+// models\window (MODELEbB, blend), models\transparent (MODEL, alpha),
+// def_vertex (V), def_add (S_SET, unsupported).
+inline Bytes StandardShaderLibrary()
+{
+    Bytes aref, trans, tree, window, modelAlpha, token;
+    IntegerProperty(aref, "Alpha ref", 33);
+    BoolProperty(aref, "Alpha-blend", false);
+    IntegerProperty(trans, "Alpha ref", 0);
+    BoolProperty(trans, "Alpha-blend", true);
+    BoolProperty(tree, "Alpha-blend", true);
+    BoolProperty(window, "Alpha-Blend", true);
+    BoolProperty(modelAlpha, "Use alpha-channel", true);
+    IntegerProperty(modelAlpha, "Alpha ref", 0);
+    PropertyHeader(token, 7, "Mode");
+    U32(token, 0); U32(token, 1); U32(token, 0); Fixed64(token, "ADD");
+    return ShaderLibraryFile({
+        BlenderRecord("LM", "default", {}),
+        BlenderRecord("LM_AREF", "def_aref", aref),
+        BlenderRecord("LM_AREF", "def_trans", trans, true),
+        BlenderRecord("D_TREE", "flora\\leaf_wave", tree),
+        BlenderRecord("MODELEbB", "models\\window", window),
+        BlenderRecord("MODEL", "models\\transparent", modelAlpha),
+        BlenderRecord("V", "def_vertex", {}),
+        BlenderRecord("S_SET", "def_add", token)});
+}
+
+// Uncompressed A8R8G8B8 DDS from BGRA texels (one mip).
+inline Bytes BuildBgraDds(std::uint32_t width, std::uint32_t height, const Bytes& texels)
+{
+    return BuildDds(width, height, nullptr, 1, texels, 32, 0x00ff0000, 0x0000ff00,
+        0x000000ff, 0xff000000);
 }
 
 inline bool Write(const std::filesystem::path& path, const Bytes& bytes)

@@ -1,0 +1,519 @@
+#include "editor_assets/EditorDdsTexture.h"
+#include "editor_assets/EditorGameDataRoot.h"
+#include "editor_assets/EditorHistoricalMaterial.h"
+#include "editor_assets/EditorHistoricalTexture.h"
+#include "editor_assets/EditorStaticMeshDecoder.h"
+
+#include "EditorTestObjectFiles.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
+// Headless, wx-free and D3D-free tests for historical surfaces, UV decoding,
+// shaders.xr classification, texture resolution, DDS decoding and the
+// game-data root.  Every
+// input is synthetic; no historical asset is read.
+
+namespace
+{
+using editor_test_objects::Bytes;
+using editor_test_objects::BuildDds;
+using editor_test_objects::BuildObject;
+using editor_test_objects::BuildSurfaces;
+using editor_test_objects::MeshSpec;
+using editor_test_objects::SurfaceSpec;
+using editor_test_objects::Write;
+
+int Check(bool condition, const char* message)
+{
+    if (condition) return 0;
+    std::cerr << "Material test failed: " << message << '\n';
+    return 1;
+}
+
+EditorRenderObjectAsset Asset(const char* id, const char* file,
+    const std::vector<MeshSpec>& specs)
+{
+    EditorRenderObjectAsset asset;
+    asset.assetId = id;
+    asset.sourceRelativeFile = file;
+    asset.objectKind = EditorObjectKind::Static;
+    asset.readiness = EditorRenderAssetReadiness::StaticGeometryDecodeCandidate;
+    asset.meshCount = specs.size();
+    for (const auto& spec : specs)
+    {
+        asset.totalVertices += spec.positions.size();
+        asset.totalTriangles += spec.triangles.size();
+    }
+    return asset;
+}
+
+int SurfaceTests()
+{
+    int failures = 0;
+    std::vector<SurfaceSpec> specs(2);
+    specs[0].name = "wall"; specs[0].shader = "def_aref";
+    specs[0].texture = "Prop\\Fence"; specs[0].flags = 1;
+    specs[1].name = "floor"; specs[1].texture = "floor/tile";
+    for (std::uint32_t chunk : {0x0905u, 0x0906u, 0x0907u})
+    {
+        const Bytes payload = BuildSurfaces(specs, chunk);
+        std::vector<EditorHistoricalSurface> surfaces;
+        std::string reason;
+        failures += Check(ParseEditorHistoricalSurfaces(payload.data(), payload.size(),
+            chunk, surfaces, &reason) && surfaces.size() == 2,
+            "every historical surface layout parses");
+        if (surfaces.size() != 2) continue;
+        failures += Check(surfaces[0].name == "wall" && surfaces[0].shader == "def_aref" &&
+            surfaces[0].texture == "Prop\\Fence" && surfaces[0].vmap == "Texture" &&
+            surfaces[0].TwoSided() && !surfaces[1].TwoSided() &&
+            surfaces[0].textureCoordinateSets == 1 && surfaces[0].sourceChunk == chunk,
+            "surface fields keep their serialized values");
+        failures += Check(chunk == 0x0905 ? surfaces[0].compilerShader == "default" &&
+            surfaces[0].gameMaterial.empty() : chunk == 0x0906 ?
+            surfaces[0].gameMaterial.empty() : surfaces[0].gameMaterial == "materials\\default",
+            "layout-specific fields follow EditObjectIO.cpp");
+        std::vector<EditorHistoricalSurface> untouched(1);
+        failures += Check(!ParseEditorHistoricalSurfaces(payload.data(), payload.size() - 1,
+            chunk, untouched) && untouched.size() == 1, "truncated surfaces are rejected");
+        Bytes trailing = payload; trailing.push_back(0);
+        failures += Check(!ParseEditorHistoricalSurfaces(trailing.data(), trailing.size(),
+            chunk, surfaces), "trailing surface bytes are rejected");
+    }
+    const Bytes three = BuildSurfaces(specs, 0x0907);
+    std::vector<EditorHistoricalSurface> surfaces;
+    failures += Check(!ParseEditorHistoricalSurfaces(three.data(), three.size(), 0x0906,
+        surfaces), "a SURFACES3 payload is not accepted as SURFACES2");
+    failures += Check(!ParseEditorHistoricalSurfaces(three.data(), three.size(), 0x0910,
+        surfaces), "non-surface chunk IDs are rejected");
+    Bytes noSets = three;
+    noSets[noSets.size() - 4] = 0;  // last surface: tc count = 0
+    failures += Check(!ParseEditorHistoricalSurfaces(noSets.data(), noSets.size(), 0x0907,
+        surfaces), "surfaces without a texture-coordinate set are rejected");
+    EditorHistoricalSurfaceLimits limits;
+    limits.maximumSurfaces = 1;
+    failures += Check(!ParseEditorHistoricalSurfaces(three.data(), three.size(), 0x0907,
+        surfaces, nullptr, limits), "surface count limit is enforced");
+    return failures;
+}
+
+int ShaderLibraryTests()
+{
+    int failures = 0;
+    EditorHistoricalShaderLibrary library;
+    const Bytes file = editor_test_objects::StandardShaderLibrary();
+    std::string reason;
+    failures += Check(library.Parse(file.data(), file.size(), &reason) &&
+        library.Count() == 8, "synthetic shaders.xr parses every blender");
+    const auto* aref = library.Find("DEF_AREF");
+    failures += Check(aref && aref->classId == "LM_AREF" && aref->alphaReference == 33 &&
+        aref->alphaBlendPresent && !aref->alphaBlend && aref->propertiesComplete &&
+        aref->version == 1, "blender class, version and alpha properties are read");
+    const auto* trans = library.Find("def_trans");
+    failures += Check(trans && trans->strictSorting && trans->alphaBlend,
+        "strict sorting and alpha-blend flags are read");
+    const auto* additive = library.Find("def_add");
+    failures += Check(additive && additive->propertiesComplete && additive->classId == "S_SET",
+        "token properties are skipped by their serialized size");
+
+    auto material = [&](const char* shader, const char* texture = "a\\b", std::uint32_t flags = 0)
+    {
+        EditorHistoricalSurface surface;
+        surface.name = "s"; surface.shader = shader; surface.texture = texture;
+        surface.flags = flags; surface.textureCoordinateSets = 1;
+        return ResolveEditorHistoricalMaterial(surface, &library);
+    };
+    const auto opaque = material("default");
+    failures += Check(opaque.status == EditorMaterialStatus::Resolved &&
+        opaque.alphaMode == EditorMaterialAlphaMode::Opaque && opaque.textureId == "a\\b",
+        "LM blender is opaque");
+    const auto cutout = material("def_aref");
+    failures += Check(cutout.alphaMode == EditorMaterialAlphaMode::AlphaTest &&
+        cutout.alphaReference > 32.9f / 255.0f && cutout.alphaReference < 33.1f / 255.0f,
+        "LM_AREF uses its serialized alpha reference");
+    failures += Check(material("def_trans").alphaMode == EditorMaterialAlphaMode::Blend,
+        "zero-reference blended LM_AREF is a blend material");
+    const auto tree = material("flora\\leaf_wave");
+    failures += Check(tree.alphaMode == EditorMaterialAlphaMode::AlphaTestBlend &&
+        tree.alphaReference > 199.0f / 255.0f, "D_TREE uses the editor reference 200");
+    failures += Check(material("models\\window").alphaMode == EditorMaterialAlphaMode::Blend,
+        "MODELEbB with blending is a blend material");
+    failures += Check(material("models\\transparent").alphaMode ==
+        EditorMaterialAlphaMode::Blend, "MODEL with alpha channel and zero reference blends");
+    failures += Check(material("def_vertex").alphaMode == EditorMaterialAlphaMode::Opaque,
+        "V blender is opaque even when the texture carries alpha");
+    const auto unsupported = material("def_add");
+    failures += Check(unsupported.status == EditorMaterialStatus::UnsupportedBlender &&
+        unsupported.alphaMode == EditorMaterialAlphaMode::Unsupported,
+        "blenders without a confirmed editor path are unsupported");
+    failures += Check(material("missing").status == EditorMaterialStatus::UnknownShader,
+        "unknown engine shaders are reported");
+    failures += Check(material("default", "").status == EditorMaterialStatus::MissingTexture,
+        "surfaces without a texture are reported");
+    failures += Check(material("default", "..\\escape").status ==
+        EditorMaterialStatus::InvalidTexture, "unsafe texture references are reported");
+    failures += Check(material("default", "a", 1).twoSided, "two-sided flag reaches the material");
+    EditorHistoricalSurface surface;
+    surface.shader = "def_aref"; surface.texture = "x";
+    const auto noLibrary = ResolveEditorHistoricalMaterial(surface, nullptr);
+    failures += Check(noLibrary.status == EditorMaterialStatus::NoShaderLibrary &&
+        noLibrary.alphaMode == EditorMaterialAlphaMode::Opaque,
+        "without shaders.xr materials stay opaque and say why");
+
+    EditorHistoricalShaderLibrary invalid;
+    Bytes truncated = file; truncated.resize(truncated.size() - 3);
+    failures += Check(!invalid.Parse(truncated.data(), truncated.size()) && !invalid.IsLoaded(),
+        "truncated shader libraries are rejected");
+    const char compressed[] = "shENGINE........";
+    failures += Check(!invalid.Parse(reinterpret_cast<const std::uint8_t*>(compressed),
+        sizeof(compressed) - 1), "compressed shader libraries are reported unsupported");
+    Bytes noBlenders; editor_test_objects::Chunk(noBlenders, 0, Bytes{});
+    failures += Check(!invalid.Parse(noBlenders.data(), noBlenders.size()),
+        "shader libraries without blenders are rejected");
+    Bytes shortDesc; Bytes list; editor_test_objects::Chunk(list, 0, Bytes(100, 0));
+    editor_test_objects::Chunk(shortDesc, 2, list);
+    failures += Check(!invalid.Parse(shortDesc.data(), shortDesc.size()),
+        "short blender descriptions are rejected");
+    EditorHistoricalShaderLibraryLimits limits;
+    limits.maximumBlenders = 2;
+    failures += Check(!invalid.Parse(file.data(), file.size(), nullptr, limits),
+        "blender count limit is enforced");
+    return failures;
+}
+
+int ReferenceTests()
+{
+    int failures = 0;
+    std::string id;
+    failures += Check(NormalizeEditorTextureReference("Prop\\Prop_Fence", id) &&
+        id == "prop\\prop_fence", "references are lower-cased");
+    failures += Check(NormalizeEditorTextureReference("prop/sub\\Tex", id) &&
+        id == "prop\\sub\\tex", "mixed separators normalize");
+    for (const char* bad : {"", "..\\x", "a\\..\\b", ".\\a", "\\a", "\\\\server\\share\\a",
+             "c:\\a", "a::$DATA", "a\\\\b", "a\\", "a.\\b", "a \\b", "a*b", "a?b", "a|b"})
+        failures += Check(!NormalizeEditorTextureReference(bad, id) && id.empty(),
+            "unsafe references are rejected");
+    failures += Check(!NormalizeEditorTextureReference(std::string("a\x01" "b"), id),
+        "control characters are rejected");
+    failures += Check(!NormalizeEditorTextureReference(std::string(241, 'a'), id),
+        "overlong references are rejected");
+    return failures;
+}
+
+Bytes Bc1Block()
+{
+    // color0 = red, color1 = blue, all indices 0.
+    return {0x00, 0xf8, 0x1f, 0x00, 0, 0, 0, 0};
+}
+
+int DdsTests()
+{
+    int failures = 0;
+    EditorDdsTexture texture;
+    std::string reason;
+    auto decode = [&](const Bytes& file, EditorDdsLimits limits = {})
+    { return DecodeEditorDdsTexture(file.data(), file.size(), texture, &reason, limits); };
+
+    failures += Check(decode(BuildDds(4, 4, "DXT1", 1, Bc1Block())) ==
+        EditorTextureDecodeStatus::Decoded && texture.format == EditorTextureFormat::BC1 &&
+        texture.mips.size() == 1 && texture.mips[0].rowPitch == 8 &&
+        texture.bytes.size() == 8 && texture.sourceFormat == "DXT1",
+        "DXT1 decodes as BC1 without conversion");
+    Bytes chain;
+    const Bytes block = Bc1Block();
+    for (int i = 0; i < 4 + 1 + 1 + 1; ++i) chain.insert(chain.end(), block.begin(), block.end());
+    failures += Check(decode(BuildDds(8, 8, "DXT1", 4, chain)) ==
+        EditorTextureDecodeStatus::Decoded && texture.mips.size() == 4 &&
+        texture.mips[3].width == 1 && texture.mips[3].size == 8 &&
+        texture.mips[3].offset == 4 * 8 + 8 + 8, "BC1 mip chain uses whole blocks per level");
+    failures += Check(decode(BuildDds(4, 4, "DXT3", 1, Bytes(16, 0))) ==
+        EditorTextureDecodeStatus::Decoded && texture.format == EditorTextureFormat::BC2,
+        "DXT3 decodes as BC2");
+    failures += Check(decode(BuildDds(4, 4, "DXT5", 1, Bytes(16, 0))) ==
+        EditorTextureDecodeStatus::Decoded && texture.format == EditorTextureFormat::BC3 &&
+        texture.alphaChannel, "DXT5 decodes as BC3");
+    const Bytes bgra = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+    failures += Check(decode(BuildDds(2, 2, nullptr, 1, bgra, 32, 0x00ff0000, 0x0000ff00,
+        0x000000ff, 0xff000000)) == EditorTextureDecodeStatus::Decoded &&
+        texture.format == EditorTextureFormat::BGRA8 && texture.bytes == bgra &&
+        texture.alphaChannel, "A8R8G8B8 passes through as BGRA8");
+    failures += Check(decode(BuildDds(2, 2, nullptr, 1, bgra, 32, 0x00ff0000, 0x0000ff00,
+        0x000000ff)) == EditorTextureDecodeStatus::Decoded && texture.bytes[3] == 255 &&
+        texture.bytes[15] == 255 && texture.bytes[2] == 3 && !texture.alphaChannel,
+        "X8R8G8B8 gets opaque alpha");
+    failures += Check(decode(BuildDds(1, 1, nullptr, 1, {10, 20, 30}, 24, 0x00ff0000,
+        0x0000ff00, 0x000000ff)) == EditorTextureDecodeStatus::Decoded &&
+        texture.bytes == Bytes({10, 20, 30, 255}), "R8G8B8 expands to BGRA8");
+    failures += Check(decode(BuildDds(1, 1, nullptr, 1, {0x00, 0xf8}, 16, 0xf800, 0x07e0,
+        0x001f)) == EditorTextureDecodeStatus::Decoded &&
+        texture.bytes == Bytes({0, 0, 255, 255}), "R5G6B5 expands to BGRA8");
+
+    const EditorDdsTexture kept = texture;
+    Bytes badMagic = BuildDds(4, 4, "DXT1", 1, Bc1Block()); badMagic[0] = 'X';
+    failures += Check(decode(badMagic) == EditorTextureDecodeStatus::Malformed &&
+        texture.bytes == kept.bytes, "invalid magic is malformed and leaves output untouched");
+    Bytes badHeader = BuildDds(4, 4, "DXT1", 1, Bc1Block()); badHeader[4] = 100;
+    failures += Check(decode(badHeader) == EditorTextureDecodeStatus::Malformed,
+        "invalid header size is malformed");
+    failures += Check(decode(Bytes(64, 0)) == EditorTextureDecodeStatus::Malformed,
+        "files shorter than a header are malformed");
+    failures += Check(decode(BuildDds(0, 4, "DXT1", 1, Bc1Block())) ==
+        EditorTextureDecodeStatus::Malformed, "zero dimensions are malformed");
+    failures += Check(decode(BuildDds(8, 8, "DXT1", 4, Bytes(chain.begin(), chain.end() - 1))) ==
+        EditorTextureDecodeStatus::Malformed, "truncated mip data is malformed");
+    failures += Check(decode(BuildDds(4, 4, "DXT1", 5, Bytes(40, 0))) ==
+        EditorTextureDecodeStatus::Malformed, "mip count beyond the dimensions is malformed");
+    failures += Check(decode(BuildDds(6, 6, "DXT1", 1, Bytes(32, 0))) ==
+        EditorTextureDecodeStatus::UnsupportedFormat, "non-block-aligned BC is unsupported");
+    failures += Check(decode(BuildDds(4, 4, "DX10", 1, Bytes(64, 0))) ==
+        EditorTextureDecodeStatus::UnsupportedFormat, "DX10 headers are unsupported");
+    failures += Check(decode(BuildDds(4, 4, "DXT1", 1, Bc1Block(), 0, 0, 0, 0, 0, 0x200)) ==
+        EditorTextureDecodeStatus::UnsupportedFormat, "cube maps are unsupported");
+    failures += Check(decode(BuildDds(1, 1, nullptr, 1, {1}, 8, 0xff, 0, 0)) ==
+        EditorTextureDecodeStatus::UnsupportedFormat, "luminance layouts are unsupported");
+    EditorDdsLimits small;
+    small.maximumDimension = 4;
+    failures += Check(decode(BuildDds(8, 8, "DXT1", 1, Bytes(32, 0)), small) ==
+        EditorTextureDecodeStatus::UnsupportedFormat, "oversized dimensions are refused");
+    small = {};
+    small.maximumDecodedBytes = 4;
+    failures += Check(decode(BuildDds(4, 4, "DXT1", 1, Bc1Block()), small) ==
+        EditorTextureDecodeStatus::UnsupportedFormat, "decoded-size limit is enforced");
+    small = {};
+    small.maximumFileBytes = 64;
+    failures += Check(decode(BuildDds(4, 4, "DXT1", 1, Bc1Block()), small) ==
+        EditorTextureDecodeStatus::Malformed, "file-size limit is enforced");
+    return failures;
+}
+
+int CatalogTests(const std::filesystem::path& root)
+{
+    int failures = 0;
+    const auto first = root / "textures-a";
+    const auto second = root / "textures-b";
+    const Bytes dds = BuildDds(4, 4, "DXT1", 1, Bc1Block());
+    Write(first / "prop" / "Fence.DDS", dds);
+    Write(first / "floor" / "tile.dds", dds);
+    Write(first / "floor" / "readme.txt", Bytes{'x'});
+    Write(first / "broken.dds", Bytes(10, 0));
+    Write(second / "prop" / "other.dds", dds);
+    Write(root / "outside.dds", dds);
+
+    EditorHistoricalTextureCatalog catalog;
+    failures += Check(catalog.Resolve("prop\\fence").status ==
+        EditorTextureResolutionStatus::NoCatalog, "an unbuilt catalog resolves nothing");
+    std::string reason;
+    failures += Check(catalog.Build(first, &reason) && catalog.Statistics().textures == 3 &&
+        catalog.Statistics().collisions == 0, "catalog indexes only .dds files");
+    const auto fence = catalog.Resolve("Prop/FENCE");
+    failures += Check(fence.status == EditorTextureResolutionStatus::Resolved &&
+        fence.id == "prop\\fence", "references resolve case- and separator-insensitively");
+    failures += Check(catalog.Resolve("prop\\missing").status ==
+        EditorTextureResolutionStatus::Missing, "absent textures are missing");
+    failures += Check(catalog.Resolve("..\\outside").status ==
+        EditorTextureResolutionStatus::InvalidReference, "traversal references are invalid");
+    EditorDdsTexture texture;
+    failures += Check(LoadEditorHistoricalTexture(catalog.Root(), fence.relativePath, texture) ==
+        EditorTextureLoadStatus::Loaded && texture.width == 4, "a resolved texture loads");
+    failures += Check(LoadEditorHistoricalTexture(catalog.Root(),
+        catalog.Resolve("broken").relativePath, texture) == EditorTextureLoadStatus::Malformed,
+        "a malformed texture reports Malformed");
+    failures += Check(LoadEditorHistoricalTexture(catalog.Root(), "..\\outside.dds", texture) ==
+        EditorTextureLoadStatus::InvalidReference, "loads cannot leave the texture root");
+    failures += Check(LoadEditorHistoricalTexture(catalog.Root(), root / "outside.dds", texture) ==
+        EditorTextureLoadStatus::InvalidReference, "absolute load paths are refused");
+    failures += Check(LoadEditorHistoricalTexture(catalog.Root(), "prop\\gone.dds", texture) ==
+        EditorTextureLoadStatus::Missing, "missing files report Missing");
+
+    const auto generation = catalog.Generation();
+    failures += Check(catalog.Build(second) && catalog.Generation() != generation &&
+        catalog.Resolve("prop\\fence").status == EditorTextureResolutionStatus::Missing &&
+        catalog.Resolve("prop\\other").status == EditorTextureResolutionStatus::Resolved,
+        "changing the root replaces the index and its generation");
+    failures += Check(!catalog.Build(root / "absent") && !catalog.IsBuilt(),
+        "an absent root leaves the catalog unbuilt");
+
+    catalog.BuildFromListing(first, {"prop\\Fence.dds", "PROP\\fence.dds", "a\\b.dds"});
+    failures += Check(catalog.Statistics().collisions == 1 &&
+        catalog.Resolve("prop\\fence").status == EditorTextureResolutionStatus::Ambiguous &&
+        catalog.Resolve("a\\b").status == EditorTextureResolutionStatus::Resolved,
+        "case-only collisions are ambiguous, never guessed");
+
+    std::error_code error;
+    std::filesystem::create_directory_symlink(second, first / "linked", error);
+    if (!error)
+    {
+        failures += Check(catalog.Build(first) && catalog.Statistics().skippedLinks == 1 &&
+            catalog.Resolve("linked\\prop\\other").status ==
+                EditorTextureResolutionStatus::Missing, "directory links are not followed");
+        std::filesystem::remove(first / "linked", error);
+    }
+    else
+        std::cout << "note: directory symlink test skipped (creation not permitted)\n";
+    return failures;
+}
+
+int GameDataRootTests(const std::filesystem::path& root)
+{
+    int failures = 0;
+    const Bytes dds = BuildDds(4, 4, "DXT1", 1, Bc1Block());
+    Write(root / "sdk" / "objects" / "a.object", Bytes{'x'});
+    Write(root / "sdk" / "gamedata" / "textures" / "det" / "grass.dds", dds);
+    Write(root / "sdk" / "gamedata_unpacked" / "textures" / "prop" / "fence.dds", dds);
+    Write(root / "sdk" / "gamedata_unpacked" / "shaders.xr",
+        editor_test_objects::StandardShaderLibrary());
+
+    const auto candidates = FindEditorGameDataRootCandidates(root / "sdk" / "objects");
+    failures += Check(candidates.size() == 2 &&
+        candidates[0].filename() == "gamedata_unpacked" && candidates[1].filename() == "gamedata",
+        "candidates with shaders.xr precede texture-only candidates");
+    failures += Check(FindEditorGameDataRootCandidates({}).empty(),
+        "no Object Library root means no candidates");
+
+    std::filesystem::path gameData, textures;
+    failures += Check(ResolveEditorGameDataRootSelection(root / "sdk" / "gamedata", gameData, textures) &&
+        textures.filename() == "textures" && gameData.filename() == "gamedata",
+        "a game-data folder resolves to its textures folder");
+    failures += Check(ResolveEditorGameDataRootSelection(root / "sdk" / "gamedata" / "textures",
+        gameData, textures) && gameData.filename() == "gamedata",
+        "selecting the textures folder itself resolves to its parent");
+    failures += Check(!ResolveEditorGameDataRootSelection(root / "sdk" / "objects", gameData, textures) &&
+        !ResolveEditorGameDataRootSelection(root / "absent", gameData, textures),
+        "folders without textures are rejected");
+
+    EditorGameDataRoot complete;
+    const auto& report = complete.Configure(root / "sdk" / "gamedata_unpacked");
+    failures += Check(report.Usable() && report.shadersLoaded && report.blenders == 8 &&
+        report.textures.textures == 1, "a complete root indexes textures and loads shaders.xr");
+    EditorHistoricalSurface surface;
+    surface.shader = "def_aref"; surface.texture = "prop\\fence";
+    failures += Check(complete.ResolveMaterial(surface).alphaMode == EditorMaterialAlphaMode::AlphaTest,
+        "materials resolve through the configured shaders.xr");
+
+    EditorGameDataRoot texturesOnly;
+    const std::size_t generation = texturesOnly.Generation();
+    texturesOnly.Configure(root / "sdk" / "gamedata");
+    failures += Check(texturesOnly.IsUsable() && !texturesOnly.Report().shadersLoaded &&
+        !texturesOnly.Report().shaderReason.empty() && texturesOnly.Generation() != generation,
+        "a root without shaders.xr keeps textures usable and says why");
+    failures += Check(texturesOnly.ResolveMaterial(surface).status ==
+        EditorMaterialStatus::NoShaderLibrary, "materials report the missing shader library");
+    texturesOnly.Configure({});
+    failures += Check(!texturesOnly.IsUsable() && !texturesOnly.Report().configured,
+        "an empty selection clears the root");
+    return failures;
+}
+
+int UvTests(const std::filesystem::path& root)
+{
+    int failures = 0;
+    std::vector<SurfaceSpec> surfaces(2);
+    surfaces[0].name = "wall"; surfaces[0].texture = "prop\\fence";
+    surfaces[1].name = "floor"; surfaces[1].texture = "floor\\tile"; surfaces[1].flags = 1;
+    MeshSpec quad{{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}}, {{0, 1, 2}, {0, 2, 3}}};
+    quad.cornerUvs = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+    MeshSpec seam = quad;
+    seam.cornerUvs = {{0, 0}, {1, 0}, {1, 1}, {0.5f, 0.5f}, {0.25f, 0.25f}, {0, 1}};
+    seam.faceSurface = {0, 1};
+    MeshSpec weighted = quad; weighted.weightMapFirst = true;
+    MeshSpec corrupt = quad; corrupt.corruptVmrefFace = 1;
+    MeshSpec unknown = quad; unknown.unknownSurfaceName = "nonexistent";
+    Write(root / "quad.object", BuildObject({quad}, false, 0x0011, surfaces));
+    Write(root / "seam.object", BuildObject({seam}, false, 0x0011, surfaces));
+    Write(root / "weighted.object", BuildObject({weighted}, false, 0x0011, surfaces));
+    Write(root / "corrupt.object", BuildObject({corrupt}, false, 0x0011, surfaces));
+    Write(root / "unknown.object", BuildObject({unknown}, false, 0x0011, surfaces));
+    Write(root / "legacy.object", BuildObject({quad}, false, 0x0011, surfaces, 0x0905));
+    Bytes mislabeled = BuildObject({quad}, false, 0x0011, surfaces);
+    mislabeled[8 + 10 + 12 + 16] = 0x06;  // SURFACES3 payload labelled SURFACES2
+    Write(root / "mislabeled.object", mislabeled);
+    Write(root / "plain.object", BuildObject({MeshSpec{quad.positions, quad.triangles}}));
+
+    EditorStaticMeshDecoder decoder;
+    std::string reason;
+    auto decode = [&](const char* id, const char* file, const MeshSpec& spec,
+        EditorStaticAssetGeometry& geometry)
+    { return decoder.Decode(root, Asset(id, file, {spec}), geometry, &reason); };
+
+    EditorStaticAssetGeometry geometry;
+    failures += Check(decode("quad", "quad.object", quad, geometry) ==
+        EditorStaticGeometryDecodeStatus::Decoded && geometry.surfaces.size() == 2 &&
+        geometry.uvMeshes == 1 && geometry.uvSplitMeshes == 0, "one-surface UV quad decodes");
+    if (geometry.meshes.size() == 1)
+    {
+        const auto& mesh = geometry.meshes[0];
+        failures += Check(mesh.uvStatus == EditorMeshUvStatus::Available &&
+            mesh.uvMapCount == 1 && mesh.buffer.cornerUvs.size() == 6 &&
+            mesh.buffer.renderVertices.size() == 4, "shared UVs keep vertices shared");
+        const auto& corner = mesh.buffer.renderVertices[mesh.buffer.renderTriangles[1].c];
+        failures += Check(corner.uv.u == 0.0f && corner.uv.v == 1.0f &&
+            corner.position.y == 1.0f, "render vertices carry their corner UV");
+        failures += Check(mesh.faceSurfaces == std::vector<std::uint32_t>({0, 0}) &&
+            mesh.unassignedFaces == 0, "faces map to their SFACE surface");
+    }
+    EditorStaticAssetGeometry repeat;
+    decode("quad", "quad.object", quad, repeat);
+    failures += Check(repeat.meshes.size() == 1 && geometry.meshes.size() == 1 &&
+        repeat.meshes[0].buffer.renderVertices.size() == geometry.meshes[0].buffer.renderVertices.size() &&
+        std::memcmp(repeat.meshes[0].buffer.renderVertices.data(),
+            geometry.meshes[0].buffer.renderVertices.data(),
+            geometry.meshes[0].buffer.renderVertices.size() * sizeof(EditorGeometryRenderVertex)) == 0,
+        "UV decoding is deterministic");
+
+    failures += Check(decode("seam", "seam.object", seam, geometry) ==
+        EditorStaticGeometryDecodeStatus::Decoded && geometry.uvSplitMeshes == 1 &&
+        geometry.meshes.size() == 1 && geometry.meshes[0].buffer.renderVertices.size() == 6 &&
+        geometry.meshes[0].faceSurfaces == std::vector<std::uint32_t>({0, 1}),
+        "UV seams split render vertices and two surfaces stay separate");
+    failures += Check(decode("weighted", "weighted.object", weighted, geometry) ==
+        EditorStaticGeometryDecodeStatus::Decoded && geometry.uvMeshes == 1 &&
+        geometry.meshes.size() == 1 && geometry.meshes[0].buffer.cornerUvs.size() == 6 &&
+        geometry.meshes[0].buffer.cornerUvs[4].u == 1.0f,
+        "weight-map entries before the UV entry are skipped");
+    failures += Check(decode("corrupt", "corrupt.object", corrupt, geometry) ==
+        EditorStaticGeometryDecodeStatus::Decoded && geometry.uvFailedMeshes == 1 &&
+        geometry.meshes.size() == 1 && geometry.meshes[0].uvStatus == EditorMeshUvStatus::Invalid &&
+        geometry.meshes[0].buffer.cornerUvs.empty() && !geometry.diagnostics.empty(),
+        "an invalid VMREF disables UVs for the mesh but keeps its geometry");
+    failures += Check(decode("unknown", "unknown.object", unknown, geometry) ==
+        EditorStaticGeometryDecodeStatus::Decoded && geometry.unassignedFaces == 2 &&
+        geometry.meshes.size() == 1 && geometry.meshes[0].unknownSurfaceRecords == 1,
+        "unknown SFACE surfaces leave faces unassigned");
+    failures += Check(decode("legacy", "legacy.object", quad, geometry) ==
+        EditorStaticGeometryDecodeStatus::Decoded && geometry.surfaces.size() == 2 &&
+        geometry.surfaces[1].sourceChunk == 0x0905 && geometry.surfaces[1].TwoSided(),
+        "legacy surface chunks feed face assignment");
+    failures += Check(decode("mislabeled", "mislabeled.object", quad, geometry) ==
+        EditorStaticGeometryDecodeStatus::Decoded && geometry.surfaces.empty() &&
+        geometry.unassignedFaces == 2, "malformed surfaces leave geometry renderable");
+    failures += Check(decode("plain", "plain.object", MeshSpec{quad.positions, quad.triangles},
+        geometry) == EditorStaticGeometryDecodeStatus::Decoded && geometry.uvFailedMeshes == 1 &&
+        geometry.meshes.size() == 1 && geometry.meshes[0].uvStatus == EditorMeshUvStatus::Missing,
+        "corners without a UV entry report Missing");
+    return failures;
+}
+}
+
+int RunEditorMaterialTests()
+{
+    int failures = 0;
+    const auto unique = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+    const auto root = std::filesystem::temp_directory_path() /
+        ("xr-wx-materials-" + std::to_string(unique));
+    failures += SurfaceTests();
+    failures += ShaderLibraryTests();
+    failures += ReferenceTests();
+    failures += DdsTests();
+    failures += CatalogTests(root / "catalog");
+    failures += UvTests(root / "objects");
+    failures += GameDataRootTests(root / "roots");
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+    return failures;
+}

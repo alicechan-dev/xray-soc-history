@@ -8,6 +8,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include "editor_assets/EditorHistoricalMaterial.h"
 #include "editor_render/EditorRenderMeshMetadata.h"
 
 enum class EditorObjectKind { Static, Skeletal, Unknown };
@@ -34,6 +35,9 @@ struct EditorObjectLibraryEntry
     std::vector<std::string> textureReferences;
     std::vector<std::string> shaderReferences;
     std::vector<std::string> materialReferences;
+    // Surface records in serialized order (any of the three layouts); empty
+    // when the surface chunk is absent or malformed.
+    std::vector<EditorHistoricalSurface> surfaces;
     EditorObjectParseStatus parseStatus = EditorObjectParseStatus::Malformed;
     std::size_t unknownChunkCount = 0;
     std::vector<std::string> diagnostics;
