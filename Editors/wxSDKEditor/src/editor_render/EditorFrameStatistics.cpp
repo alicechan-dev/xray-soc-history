@@ -110,16 +110,17 @@ std::string EditorFrameStatisticsCapture::Summary() const
         [](const EditorFrameSample& s) { return s.rendererMilliseconds; }));
     const auto gpu = SummarizeEditorFrameValues(Collect(samples_,
         [](const EditorFrameSample& s) { return s.gpuFrameMilliseconds; }, true));
-    std::size_t cameraOnly = 0, uploads = 0, over50 = 0;
+    std::size_t cameraOnly = 0, uploads = 0, textureUploads = 0, over50 = 0;
     for (const auto& sample : samples_)
     {
         cameraOnly += sample.cameraOnly ? 1u : 0u;
         uploads += sample.geometryUploads;
+        textureUploads += sample.textureUploads;
         over50 += sample.intervalMilliseconds > 50.0 ? 1u : 0u;
     }
     const double fps = elapsedSeconds_ > 0.0 ?
         static_cast<double>(samples_.size()) / elapsedSeconds_ : 0.0;
-    char text[2048];
+    char text[2560];
     std::snprintf(text, sizeof(text),
         "%s: %zu frames in %.2f s (%.1f fps) | interval ms avg %.2f p50 %.2f p95 %.2f max %.2f (>50ms: %zu)"
         " | paint incl. present wait avg %.2f p95 %.2f max %.2f | renderer CPU incl. present avg %.2f p95 %.2f"
@@ -129,7 +130,9 @@ std::string EditorFrameStatisticsCapture::Summary() const
         " shadow-submit %.3f main-submit %.3f overlay-draw %.3f labels %.3f present %.3f"
         " | GPU shadow %.2f main %.2f"
         " | avg instances %.0f main draws %.1f shadow draws %.1f casters %.0f tris %.0f shadow tris %.0f"
-        " instance maps %.1f | camera-only %zu/%zu | geometry uploads %zu",
+        " instance maps %.1f | camera-only %zu/%zu | geometry uploads %zu"
+        " | material draws %.1f texture binds %.1f slots textured %.0f pending %.0f fallback %.0f"
+        " | texture uploads %zu",
         label_.c_str(), samples_.size(), elapsedSeconds_, fps,
         interval.average, interval.median, interval.p95, interval.maximum, over50,
         paint.average, paint.p95, paint.maximum, renderer.average, renderer.p95,
@@ -160,7 +163,13 @@ std::string EditorFrameStatisticsCapture::Summary() const
         AverageCount(samples_, &EditorFrameSample::triangles),
         AverageCount(samples_, &EditorFrameSample::shadowTriangles),
         AverageCount(samples_, &EditorFrameSample::instanceMaps),
-        cameraOnly, samples_.size(), uploads);
+        cameraOnly, samples_.size(), uploads,
+        AverageCount(samples_, &EditorFrameSample::materialDraws),
+        AverageCount(samples_, &EditorFrameSample::textureBinds),
+        AverageCount(samples_, &EditorFrameSample::texturedSlots),
+        AverageCount(samples_, &EditorFrameSample::pendingTextureSlots),
+        AverageCount(samples_, &EditorFrameSample::fallbackSlots),
+        textureUploads);
     return text;
 }
 

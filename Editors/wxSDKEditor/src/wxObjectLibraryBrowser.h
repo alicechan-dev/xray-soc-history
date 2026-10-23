@@ -3,6 +3,7 @@
 
 #include "editor_assets/EditorObjectLibrary.h"
 
+class EditorGameDataRoot;
 #include <functional>
 #include <vector>
 #include <unordered_set>
@@ -20,6 +21,9 @@ public:
     explicit wxObjectLibraryBrowser(wxWindow* parent);
     void SetLibrary(const EditorObjectLibrary* library);
     void SetCurrentSceneAssets(const std::vector<std::string>& assetIds);
+    // Resolves surface shaders and textures in the detail pane (may be null).
+    void SetGameDataRoot(const EditorGameDataRoot* root);
+    void RefreshDetails();
     void SetLoadHandler(std::function<void()> handler) { load_ = std::move(handler); }
     void SetClearHandler(std::function<void()> handler) { clear_ = std::move(handler); }
 
@@ -31,6 +35,7 @@ private:
     void OnActivate(wxCommandEvent&);
 
     const EditorObjectLibrary* library_ = nullptr;
+    const EditorGameDataRoot* gameData_ = nullptr;
     std::vector<const EditorObjectLibraryEntry*> visible_;
     wxTextCtrl* search_ = nullptr;
     wxListBox* entries_ = nullptr;

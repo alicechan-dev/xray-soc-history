@@ -2,6 +2,7 @@
 
 #include "editor_view/IEditorViewportRenderer.h"
 #include "editor_view/EditorTreePreviewAdapter.h"
+#include "editor_assets/EditorGameDataRoot.h"
 #include "editor_render/EditorRenderAssetRegistry.h"
 #include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_render/EditorStaticMeshPicking.h"
@@ -116,7 +117,56 @@ wxEditorViewport::wxEditorViewport(wxWindow* parent) :
     Bind(wxEVT_KEY_UP, &wxEditorViewport::OnKeyUp, this);
     Bind(wxEVT_TIMER, &wxEditorViewport::OnTimer, this);
     Bind(wxEVT_IDLE, &wxEditorViewport::OnIdle, this);
+    // Default preview: historical textures, studio lighting and shadows.
+    d3dOptions_.texturedPreview = true;
     timer_.Start(33);
+}
+
+const char* EditorViewportPreviewModeName(EditorViewportPreviewMode mode)
+{
+    switch (mode)
+    {
+    case EditorViewportPreviewMode::UnlitTextured: return "Unlit Textured";
+    case EditorViewportPreviewMode::ShadedTextured: return "Shaded Textured";
+    case EditorViewportPreviewMode::ShadedTexturedShadows: return "Shaded Textured + Shadows";
+    case EditorViewportPreviewMode::SolidClay: return "Solid Clay";
+    case EditorViewportPreviewMode::Wireframe: return "Wireframe";
+    }
+    return "Unknown";
+}
+
+void wxEditorViewport::SetGameDataRoot(const EditorGameDataRoot* root)
+{
+    textureSet_.Bind(root);
+    Refresh(false);
+}
+
+void wxEditorViewport::SetPreviewMode(EditorViewportPreviewMode mode)
+{
+    auto& o = d3dOptions_;
+    o.filledMeshes = mode != EditorViewportPreviewMode::Wireframe;
+    o.wireframeOverlay = mode == EditorViewportPreviewMode::Wireframe;
+    o.texturedPreview = mode != EditorViewportPreviewMode::SolidClay &&
+        mode != EditorViewportPreviewMode::Wireframe;
+    o.shadedMeshes = mode != EditorViewportPreviewMode::UnlitTextured;
+    const bool shadows = mode == EditorViewportPreviewMode::ShadedTexturedShadows ||
+        mode == EditorViewportPreviewMode::SolidClay;
+    o.shadows = shadows;
+    o.shadingMode = shadows ? EditorSolidShadingMode::SmoothSolidShadows :
+        EditorSolidShadingMode::SmoothSolid;
+    Refresh(false);
+}
+
+EditorViewportPreviewMode wxEditorViewport::PreviewMode() const
+{
+    const auto& o = d3dOptions_;
+    if (!o.filledMeshes) return EditorViewportPreviewMode::Wireframe;
+    if (!o.texturedPreview) return EditorViewportPreviewMode::SolidClay;
+    if (!o.shadedMeshes || o.shadingMode == EditorSolidShadingMode::Unlit)
+        return EditorViewportPreviewMode::UnlitTextured;
+    return o.shadows && o.shadingMode == EditorSolidShadingMode::SmoothSolidShadows ?
+        EditorViewportPreviewMode::ShadedTexturedShadows :
+        EditorViewportPreviewMode::ShadedTextured;
 }
 
 wxEditorViewport::~wxEditorViewport()
@@ -179,8 +229,25 @@ void wxEditorViewport::SetRenderScene(EditorRenderScene scene,
     }
     renderAssets_ = assets;
     geometryCache_ = geometryCache;
+    // A different set of assets (another level, or objects added or removed)
+    // starts a new texture working set: queued and decoded-but-unuploaded
+    // textures of the previous scene are dropped; resident ones stay.
+    std::vector<std::string> assetIds;
+    for (const auto& instance : renderScene_.Instances())
+        if (!instance.assetId.empty()) assetIds.push_back(instance.assetId);
+    std::sort(assetIds.begin(), assetIds.end());
+    assetIds.erase(std::unique(assetIds.begin(), assetIds.end()), assetIds.end());
+    std::size_t signature = assetIds.size();
+    for (const auto& id : assetIds)
+        signature = signature * 1099511628211ull ^ std::hash<std::string>()(id);
+    if (signature != textureSceneSignature_)
+    {
+        textureSceneSignature_ = signature;
+        textureSet_.Reset();
+    }
     PrepareActiveSceneGeometry();
     d3dRenderer_.Bind(renderAssets_, geometryCache_);
+    d3dRenderer_.BindTextures(&textureSet_);
     d3dRenderer_.SetScene(renderScene_);
     Refresh(false);
 }
@@ -272,6 +339,7 @@ bool wxEditorViewport::EnsureD3D11()
     if (d3dAvailable_)
     {
         d3dRenderer_.Bind(renderAssets_, geometryCache_);
+        d3dRenderer_.BindTextures(&textureSet_);
         d3dRenderer_.SetScene(renderScene_);
     }
     return d3dAvailable_;
@@ -368,6 +436,13 @@ void wxEditorViewport::ReportAssetProgress()
     const std::size_t inFlight = decodeWorker_.InFlight();
     progress.geometryDecoded = queue.completed > inFlight ? queue.completed - inFlight : 0;
     progress.gpuResident = d3dRenderer_.Diagnostics().residentAssets;
+    const auto& textures = textureSet_.Statistics();
+    progress.texturesRequested = textures.records;
+    progress.texturesPending = textures.queued + textures.loading;
+    progress.texturesLoaded = textures.ready + textures.resident;
+    progress.texturesFailed = textures.missing + textures.unsupported +
+        textures.malformed + textures.invalid;
+    progress.texturesUnavailable = textures.unavailable != 0;
     assetProgressHandler_(progress);
 }
 
@@ -982,6 +1057,9 @@ void wxEditorViewport::AdvanceCamera()
 
 void wxEditorViewport::OnTimer(wxTimerEvent&)
 {
+    // Texture files are read and decoded on the working set thread; this
+    // only stores finished results and hands out queued work.
+    if (textureSet_.Pump()) ReportAssetProgress();
     ProcessGeometryDecodeBatch();
     Refresh(false);
 }
@@ -1019,8 +1097,8 @@ void wxEditorViewport::TogglePerObjectSubmission()
 
 std::string wxEditorViewport::CaptureLabel(const char* kind) const
 {
-    return std::string(kind)+" ["+(IsPerObjectSubmissionEnabled()?
-        "per-object":"instanced")+", shadows "+
+    return std::string(kind)+" ["+EditorViewportPreviewModeName(PreviewMode())+", "+
+        (IsPerObjectSubmissionEnabled()?"per-object":"instanced")+", shadows "+
         (d3dOptions_.shadows?"on":"off")+", small-cull "+
         (d3dOptions_.smallObjectCulling?"on":"off")+", "+
         std::to_string(controller_.State().width)+"x"+
@@ -1092,6 +1170,13 @@ void wxEditorViewport::RecordFrameSample(
     sample.shadowTriangles=d.shadowTrianglesSubmitted;
     sample.geometryUploads=d.uploadsThisFrame;
     sample.instanceMaps=d.instanceMaps;
+    sample.materialDraws=d.materialDraws;
+    sample.textureBinds=d.textureBinds;
+    sample.texturedSlots=d.texturedSlots;
+    sample.pendingTextureSlots=d.pendingTextureSlots;
+    sample.fallbackSlots=d.missingTextureSlots+d.unsupportedTextureSlots+
+        d.unsupportedMaterialSlots+d.noUvSlots+d.unassignedSlots;
+    sample.textureUploads=d.textureUploadsThisFrame;
     sample.cameraOnly=d.cameraOnlyFrame;
     sample.paintMilliseconds=Milliseconds(paintStarted,std::chrono::steady_clock::now());
     frameHistory_.Add(sample);
@@ -1151,6 +1236,23 @@ void wxEditorViewport::AppendPerformanceLabels(EditorRenderOverlayBatch& overlay
         d.instanceBufferFailures));
     add(wxString::Format("GPU resident %zu/%zu, uploads this frame %zu",
         d.residentAssets,d.workingSetAssets,d.uploadsThisFrame));
+    add(wxString::Format("Preview: %s",EditorViewportPreviewModeName(PreviewMode())));
+    if(d.texturedPreview)
+    {
+        const auto& t=textureSet_.Statistics();
+        add(wxString::Format("Slots textured %zu pending %zu clay %zu alpha-test %zu blend %zu",
+            d.texturedSlots,d.pendingTextureSlots,d.claySlots,d.alphaTestSlots,d.blendSlots));
+        add(wxString::Format("Fallback missing %zu unsupported %zu blender %zu no-UV %zu",
+            d.missingTextureSlots,d.unsupportedTextureSlots,d.unsupportedMaterialSlots,
+            d.noUvSlots+d.unassignedSlots));
+        add(wxString::Format("Material draws %zu binds %zu textures %zu cutout shadows %zu",
+            d.materialDraws,d.materialBinds,d.textureBinds,d.shadowCutoutDraws));
+        add(wxString::Format("Textures GPU %zu (%.1f MB) uploads %zu | CPU queued %zu ready %zu",
+            d.texturesResident,static_cast<double>(d.textureGpuBytes)/(1024.0*1024.0),
+            d.textureUploadsThisFrame,t.queued+t.loading,t.ready));
+        if(t.unavailable)
+            add("Textures: no game-data root configured (Tools > SDK Data Paths)");
+    }
     if(frameCapture_.Active())
         lines.push_back(wxString::Format("Capturing frame statistics: %.0f%%",
             frameCapture_.Progress(SecondsNow())*100.0).ToStdString());

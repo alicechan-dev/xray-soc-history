@@ -40,6 +40,13 @@ struct EditorFrameSample
     std::size_t shadowTriangles = 0;
     std::size_t geometryUploads = 0;
     std::size_t instanceMaps = 0;
+    // Textured preview (zero in solid clay).
+    std::size_t materialDraws = 0;
+    std::size_t textureBinds = 0;
+    std::size_t texturedSlots = 0;
+    std::size_t pendingTextureSlots = 0;
+    std::size_t fallbackSlots = 0;
+    std::size_t textureUploads = 0;
     bool cameraOnly = false;
 };
 

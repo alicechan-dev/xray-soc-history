@@ -1,5 +1,7 @@
 #include "wxObjectLibraryBrowser.h"
 
+#include "editor_assets/EditorGameDataRoot.h"
+
 #include <algorithm>
 #include <cctype>
 #include <sstream>
@@ -56,6 +58,16 @@ void wxObjectLibraryBrowser::SetLibrary(const EditorObjectLibrary* library)
     library_ = library; RefreshEntries();
 }
 
+void wxObjectLibraryBrowser::SetGameDataRoot(const EditorGameDataRoot* root)
+{
+    gameData_ = root; RefreshDetails();
+}
+
+void wxObjectLibraryBrowser::RefreshDetails()
+{
+    if (entries_->GetSelection() != wxNOT_FOUND) UpdateDetails();
+}
+
 void wxObjectLibraryBrowser::RefreshEntries()
 {
     visible_.clear(); entries_->Clear();
@@ -101,6 +113,38 @@ void wxObjectLibraryBrowser::UpdateDetails()
         << "\nParse Status: " << ToString(e.parseStatus)
         << "\nUnknown Chunks: " << e.unknownChunkCount
         << "\nRead-Only: yes";
+    std::size_t uvMeshes = 0;
+    for (const auto& mesh : e.meshes) uvMeshes += mesh.uvMapCount != 0 ? 1u : 0u;
+    out << "\nUV Maps: " << uvMeshes << " of " << e.meshes.size()
+        << " meshes have a UV vertex map";
+    const bool textures = gameData_ && gameData_->IsUsable();
+    out << "\nGame-Data Root: " << (textures ? gameData_->Report().Summary() :
+        std::string("not configured; textures cannot be resolved"));
+    out << "\nSurfaces: " << e.surfaces.size();
+    for (std::size_t i = 0; i < e.surfaces.size(); ++i)
+    {
+        const EditorHistoricalSurface& s = e.surfaces[i];
+        const EditorHistoricalMaterial material = gameData_ ?
+            gameData_->ResolveMaterial(s) : ResolveEditorHistoricalMaterial(s, nullptr);
+        out << "\n  [" << i << "] " << s.name << (s.TwoSided() ? " (two-sided)" : "")
+            << "\n      Shader: " << s.shader;
+        if (!material.blenderClass.empty())
+            out << " -> " << material.blenderClass << ", " << ToString(material.alphaMode);
+        else out << " (" << ToString(material.status) << ")";
+        out << "\n      Texture: " << s.texture << " -> ";
+        if (s.texture.empty()) out << "no texture reference";
+        else if (!textures) out << "unresolved (no game-data root)";
+        else
+        {
+            const EditorTextureResolution resolved = gameData_->Textures().Resolve(s.texture);
+            if (resolved.status == EditorTextureResolutionStatus::Resolved)
+                out << "resolved: " << resolved.relativePath.generic_string();
+            else out << ToString(resolved.status) << " (" << resolved.reason << ")";
+        }
+        out << "\n      UV Map: " << (s.vmap.empty() ? "(unnamed)" : s.vmap);
+        if (!s.compilerShader.empty()) out << " | xrLC: " << s.compilerShader;
+        if (!s.gameMaterial.empty()) out << " | Game Material: " << s.gameMaterial;
+    }
     for (const auto& diagnostic : e.diagnostics) out << "\nDiagnostic: " << diagnostic;
     details_->SetValue(wxString::FromUTF8(out.str()));
 }

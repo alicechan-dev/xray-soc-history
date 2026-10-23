@@ -8,6 +8,7 @@
 #include "editor_scene/EditorSceneManifest.h"
 #include "editor_scene/EditorHistoricalSceneDocument.h"
 #include "editor_assets/EditorObjectLibraryIndexer.h"
+#include "editor_assets/EditorGameDataRoot.h"
 #include "editor_app/EditorStartupTimeline.h"
 
 #include <memory>
@@ -81,6 +82,13 @@ private:
     bool ConfigureObjectLibraryRoot(const std::filesystem::path& dataRoot,
         bool persist, bool reportErrors = true);
     void RestoreObjectLibraryConfiguration();
+    void OnConfigureGameDataRoot();
+    bool ConfigureGameDataRoot(const std::filesystem::path& selected, bool persist,
+        bool reportErrors = true);
+    void ClearGameDataRoot();
+    bool AutoDetectGameDataRoot(bool persist);
+    void EnsureGameDataRootForScene();
+    void ShowSdkDataPathsDialog();
     void EnsureObjectLibraryForScene(const std::filesystem::path& scenePath);
     void OnBackgroundTimer(wxTimerEvent& event);
     void OnFirstIdle(wxIdleEvent& event);
@@ -157,6 +165,18 @@ private:
     std::size_t geometryQueued_ = 0;
     std::size_t geometryDecoded_ = 0;
     std::size_t gpuResident_ = 0;
+    std::size_t texturesRequested_ = 0;
+    std::size_t texturesPending_ = 0;
+    std::size_t texturesLoaded_ = 0;
+    std::size_t texturesFailed_ = 0;
+    bool texturesUnavailable_ = false;
+    bool texturesReadyReported_ = true;
+    // Game-data root (textures, shaders.xr) for the textured preview.  It
+    // is configured once and persisted, or detected beside the Object
+    // Library root; the user is asked at most once per session.
+    EditorGameDataRoot gameDataRoot_;
+    std::filesystem::path objectLibraryRoot_;
+    bool gameDataRootPrompted_ = false;
     bool geometryReadyReported_ = true;
     std::size_t reportedStartupTimings_ = 0;
     bool closing_ = false;

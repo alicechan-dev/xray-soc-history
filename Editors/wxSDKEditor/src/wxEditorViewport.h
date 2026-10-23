@@ -13,6 +13,7 @@
 #include "editor_render/EditorGeometryDecodeWorker.h"
 #include "editor_render/EditorRenderOverlay.h"
 #include "editor_render/EditorSoftwareWireframeRenderer.h"
+#include "editor_render/EditorTextureWorkingSet.h"
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 
 #include <chrono>
@@ -23,6 +24,7 @@
 #include <wx/timer.h>
 
 class EditorTreeModel;
+class EditorGameDataRoot;
 class EditorRenderAssetRegistry;
 class EditorRenderGeometryCache;
 
@@ -38,7 +40,26 @@ struct EditorViewportAssetProgress
     std::size_t geometryQueued = 0;
     std::size_t geometryDecoded = 0;
     std::size_t gpuResident = 0;
+    // Textures requested by drawn surfaces of the current scene.
+    std::size_t texturesRequested = 0;
+    std::size_t texturesPending = 0;   // queued or loading
+    std::size_t texturesLoaded = 0;    // decoded or resident
+    std::size_t texturesFailed = 0;    // missing, unsupported, malformed
+    bool texturesUnavailable = false;  // no game-data root
 };
+
+// View -> Textured Preview.  Each mode sets the renderer options it needs;
+// PreviewMode() reports the mode those options currently amount to.
+enum class EditorViewportPreviewMode
+{
+    UnlitTextured,
+    ShadedTextured,
+    ShadedTexturedShadows,
+    SolidClay,
+    Wireframe
+};
+
+const char* EditorViewportPreviewModeName(EditorViewportPreviewMode mode);
 
 class wxEditorViewport final : public wxPanel
 {
@@ -88,6 +109,13 @@ public:
     void SetBackend(EditorViewportBackend backend);
     EditorViewportBackend Backend() const { return backend_; }
     bool IsDirect3D11Available() const { return d3dAvailable_; }
+    // Game-data root (textures and shaders.xr) for the textured preview;
+    // null shows surfaces as clay.  The root outlives the viewport.
+    void SetGameDataRoot(const EditorGameDataRoot* root);
+    void SetPreviewMode(EditorViewportPreviewMode mode);
+    EditorViewportPreviewMode PreviewMode() const;
+    const EditorTextureWorkingSetStatistics& TextureStatistics() const
+    { return textureSet_.Statistics(); }
     void ToggleFilledMeshes();
     bool AreFilledMeshesVisible() const { return d3dOptions_.filledMeshes; }
     void ToggleShadedMeshes();
@@ -202,6 +230,8 @@ private:
     EditorAssetWorkQueue geometryWorkQueue_;
     std::size_t geometryWorkGeneration_ = 0;
     EditorGeometryDecodeWorker decodeWorker_;
+    EditorTextureWorkingSet textureSet_;
+    std::size_t textureSceneSignature_ = 0;
     double assetWorkMilliseconds_ = 0.0;
     EditorViewportController controller_;
     wxTimer timer_;

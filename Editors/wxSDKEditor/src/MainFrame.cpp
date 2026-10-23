@@ -21,8 +21,10 @@
 #include <iterator>
 #include <vector>
 #include <wx/artprov.h>
+#include <wx/button.h>
 #include <wx/choicdlg.h>
 #include <wx/config.h>
+#include <wx/dialog.h>
 #include <wx/dirdlg.h>
 #include <wx/filedlg.h>
 #include <wx/menu.h>
@@ -114,6 +116,12 @@ enum
     ,IdCaptureFrameStatistics
     ,IdCameraSweepBenchmark
     ,IdKeyLightFollowsCamera
+    ,IdPreviewUnlitTextured
+    ,IdPreviewShadedTextured
+    ,IdPreviewShadedTexturedShadows
+    ,IdPreviewSolidClay
+    ,IdPreviewWireframe
+    ,IdSdkDataPaths
 };
 
 const char* SceneTreePane = "scene_tree";
@@ -128,6 +136,8 @@ const char* InvertHorizontalKey = "/camera/invert_horizontal";
 const char* InvertVerticalKey = "/camera/invert_vertical";
 const char* MouseSensitivityKey = "/camera/mouse_sensitivity";
 const char* SdkDataRootKey = "/object_library/sdk_data_root";
+const char* GameDataRootKey = "/textures/game_data_root";
+const char* PreviewModeKey = "/viewport/preview_mode";
 const char* ShadingModeKey = "/viewport/shading_mode";
 const char* StudioSpecularKey = "/viewport/studio_specular";
 const char* KeyLightFollowsCameraKey = "/viewport/key_light_follows_camera";
@@ -247,6 +257,14 @@ void wxSDKEditorFrame::CreateMenus()
     backendMenu->AppendRadioItem(IdBackendSoftwareDiagnostic,
         "&Software Diagnostic");
     viewMenu->AppendSubMenu(backendMenu, "Renderer &Backend");
+    auto* previewMenu=new wxMenu();
+    previewMenu->AppendRadioItem(IdPreviewUnlitTextured,"&Unlit Textured");
+    previewMenu->AppendRadioItem(IdPreviewShadedTextured,"&Shaded Textured");
+    previewMenu->AppendRadioItem(IdPreviewShadedTexturedShadows,
+        "Shaded Textured + Sha&dows");
+    previewMenu->AppendRadioItem(IdPreviewSolidClay,"Solid &Clay");
+    previewMenu->AppendRadioItem(IdPreviewWireframe,"&Wireframe");
+    viewMenu->AppendSubMenu(previewMenu,"&Textured Preview");
     viewMenu->AppendCheckItem(IdToggleFilledMeshes, "&Filled Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadedMeshes, "&Shaded Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadows, "&Shadows");
@@ -292,6 +310,7 @@ void wxSDKEditorFrame::CreateMenus()
     toolsMenu->Append(IdHistoricalConversionSummary,
         "Historical Conversion &Summary...");
     toolsMenu->Append(IdObjectLibrarySummary, "Object Library &Summary...");
+    toolsMenu->Append(IdSdkDataPaths, "SDK &Data Paths...");
     toolsMenu->AppendSeparator();
     toolsMenu->Append(wxID_PREFERENCES, "&Options")->Enable(false);
     menuBar->Append(toolsMenu, "&Tools");
@@ -446,6 +465,19 @@ void wxSDKEditorFrame::CreateMenus()
         const int first=IdShadingUnlit;
         event.Check(event.GetId()-first==static_cast<int>(viewport_->ShadingMode()));
     },IdShadingUnlit,IdShadingSmoothShadows);
+    Bind(wxEVT_MENU,[this](wxCommandEvent& event){
+        const auto mode=static_cast<EditorViewportPreviewMode>(
+            event.GetId()-IdPreviewUnlitTextured);
+        viewport_->SetPreviewMode(mode);
+        wxConfig config("wxSDKEditor");
+        config.Write(PreviewModeKey,static_cast<long>(mode));config.Flush();
+        SetStatusText(wxString("Preview: ")+EditorViewportPreviewModeName(mode));
+    },IdPreviewUnlitTextured,IdPreviewWireframe);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(event.GetId()-IdPreviewUnlitTextured==
+            static_cast<int>(viewport_->PreviewMode()));
+    },IdPreviewUnlitTextured,IdPreviewWireframe);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){ ShowSdkDataPathsDialog(); },IdSdkDataPaths);
     Bind(wxEVT_MENU,[this](wxCommandEvent& event){
         const auto debug=event.GetId()==IdDebugNormalRgb?EditorShadingDebugMode::NormalRgb:
             event.GetId()==IdDebugFlatNormals?EditorShadingDebugMode::FlatNormals:
@@ -691,7 +723,13 @@ void wxSDKEditorFrame::CreateWorkspace()
         bool followCamera=false;
         config.Read(KeyLightFollowsCameraKey,&followCamera,false);
         viewport_->SetKeyLightFollowsCamera(followCamera);
+        long previewMode=-1;
+        config.Read(PreviewModeKey,&previewMode,previewMode);
+        if(previewMode>=static_cast<long>(EditorViewportPreviewMode::UnlitTextured)&&
+            previewMode<=static_cast<long>(EditorViewportPreviewMode::Wireframe))
+            viewport_->SetPreviewMode(static_cast<EditorViewportPreviewMode>(previewMode));
     }
+    viewport_->SetGameDataRoot(&gameDataRoot_);
     viewport_->SetSelectionHandler([this](const std::string& logicalPath) {
         treePresenter_->SelectLogicalPath(logicalPath);
     });
@@ -703,6 +741,7 @@ void wxSDKEditorFrame::CreateWorkspace()
         wxDefaultSize, wxTE_MULTILINE | wxTE_READONLY);
     assetBrowser_ = new wxAssetBrowser(this);
     objectLibraryBrowser_ = new wxObjectLibraryBrowser(this);
+    objectLibraryBrowser_->SetGameDataRoot(&gameDataRoot_);
     sceneInspector_ = new wxSceneInspector(this);
 
     auiManager_.AddPane(treePanel, wxAuiPaneInfo().Name(SceneTreePane)
@@ -790,6 +829,11 @@ void wxSDKEditorFrame::CreateWorkspace()
         geometryQueued_ = progress.geometryQueued;
         geometryDecoded_ = progress.geometryDecoded;
         gpuResident_ = progress.gpuResident;
+        texturesRequested_ = progress.texturesRequested;
+        texturesPending_ = progress.texturesPending;
+        texturesLoaded_ = progress.texturesLoaded;
+        texturesFailed_ = progress.texturesFailed;
+        texturesUnavailable_ = progress.texturesUnavailable;
     });
     viewport_->SetPerformanceReportHandler([this](const std::string& summary) {
         SetStatusText("Viewport frame statistics captured (see Output).");
@@ -925,6 +969,7 @@ void wxSDKEditorFrame::OnOpenHistoricalScene(wxCommandEvent&)
     }
 
     EnsureObjectLibraryForScene(historicalDocument_.GetSourcePath());
+    EnsureGameDataRootForScene();
 
     SetToolMode(EditorToolMode::Select);
     const EditorSceneManifest& source = historicalDocument_.GetManifest();
@@ -1078,6 +1123,10 @@ bool wxSDKEditorFrame::ConfigureObjectLibraryRoot(
         config.Write(SdkDataRootKey, wxString(canonical.wstring()));
         config.Flush();
     }
+    objectLibraryRoot_ = libraryRoot;
+    // Textures follow the Object Library without another question when a
+    // game-data folder sits beside it and none was chosen explicitly.
+    if (!gameDataRoot_.IsUsable()) AutoDetectGameDataRoot(false);
     const bool started = objectLibraryIndexer_.Request(libraryRoot);
     const auto snapshot = objectLibraryIndexer_.Snapshot();
     SetStatusText(wxString::Format("%s: %zu / %zu files",
@@ -1087,10 +1136,155 @@ bool wxSDKEditorFrame::ConfigureObjectLibraryRoot(
     return true;
 }
 
+void wxSDKEditorFrame::OnConfigureGameDataRoot()
+{
+    wxDirDialog dialog(this,
+        "Choose the game-data root (folder containing textures and shaders.xr)",
+        wxEmptyString, wxDD_DIR_MUST_EXIST);
+    if (dialog.ShowModal() != wxID_OK) return;
+    ConfigureGameDataRoot(std::filesystem::path(dialog.GetPath().ToStdWstring()), true);
+}
+
+bool wxSDKEditorFrame::ConfigureGameDataRoot(const std::filesystem::path& selected,
+    bool persist, bool reportErrors)
+{
+    const auto started = std::chrono::steady_clock::now();
+    const EditorGameDataRootReport& report = gameDataRoot_.Configure(selected);
+    const double milliseconds = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - started).count();
+    output_->AppendText(wxString::Format("\nGame-data root %s: %s (%.1f ms)\n",
+        wxString(selected.wstring()), wxString::FromUTF8(report.Summary()), milliseconds));
+    objectLibraryBrowser_->RefreshDetails();
+    viewport_->Refresh(false);
+    if (!report.Usable())
+    {
+        if (reportErrors) dialogService_.Error("Game-data root configuration failed",
+            report.textureReason.c_str());
+        SetStatusText("Textures: game-data root unusable");
+        return false;
+    }
+    if (persist)
+    {
+        wxConfig config("wxSDKEditor");
+        config.Write(GameDataRootKey, wxString(selected.wstring()));
+        config.Flush();
+    }
+    SetStatusText(wxString::FromUTF8("Textures: " + report.Summary()));
+    return true;
+}
+
+void wxSDKEditorFrame::ClearGameDataRoot()
+{
+    gameDataRoot_.Clear();
+    wxConfig config("wxSDKEditor");
+    config.DeleteEntry(GameDataRootKey);
+    config.Flush();
+    objectLibraryBrowser_->RefreshDetails();
+    viewport_->Refresh(false);
+    output_->AppendText("\nGame-data root cleared; surfaces draw as clay.\n");
+}
+
+bool wxSDKEditorFrame::AutoDetectGameDataRoot(bool persist)
+{
+    const auto candidates = FindEditorGameDataRootCandidates(objectLibraryRoot_);
+    for (const auto& candidate : candidates)
+        if (ConfigureGameDataRoot(candidate, persist, false))
+        {
+            output_->AppendText("Game-data root detected beside the Object Library "
+                "(change it in Tools > SDK Data Paths).\n");
+            return true;
+        }
+    return false;
+}
+
+void wxSDKEditorFrame::EnsureGameDataRootForScene()
+{
+    // The Object Library prompt comes first; once it is configured, a
+    // game-data folder beside it is picked up without a second question.
+    if (gameDataRoot_.IsUsable() || gameDataRootPrompted_ || objectLibraryRoot_.empty())
+        return;
+    if (AutoDetectGameDataRoot(false)) return;
+    gameDataRootPrompted_ = true;
+    if (wxMessageBox("Surfaces of this level reference textures, but no game-data root "
+            "(a folder containing textures and shaders.xr) is configured. Without it "
+            "surfaces are drawn as clay.\n\nConfigure the game-data root now?",
+            "Textures unavailable", wxYES_NO | wxICON_INFORMATION, this) == wxYES)
+        OnConfigureGameDataRoot();
+}
+
+void wxSDKEditorFrame::ShowSdkDataPathsDialog()
+{
+    wxDialog dialog(this, wxID_ANY, "SDK Data Paths", wxDefaultPosition,
+        wxSize(720, 330), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+    auto* root = new wxBoxSizer(wxVERTICAL);
+    const auto pathField = [&dialog]()
+    {
+        return new wxTextCtrl(&dialog, wxID_ANY, wxEmptyString, wxDefaultPosition,
+            wxDefaultSize, wxTE_READONLY);
+    };
+    auto* libraryPath = pathField();
+    auto* libraryStatus = new wxStaticText(&dialog, wxID_ANY, wxEmptyString);
+    auto* gamePath = pathField();
+    auto* gameStatus = new wxStaticText(&dialog, wxID_ANY, wxEmptyString);
+    auto* libraryBrowse = new wxButton(&dialog, wxID_ANY, "Browse...");
+    auto* gameBrowse = new wxButton(&dialog, wxID_ANY, "Browse...");
+    auto* gameDetect = new wxButton(&dialog, wxID_ANY, "Detect");
+    auto* gameClear = new wxButton(&dialog, wxID_ANY, "Clear");
+    const auto refresh = [&]()
+    {
+        libraryPath->SetValue(wxString(objectLibraryRoot_.wstring()));
+        const auto index = objectLibraryIndexer_.Snapshot();
+        libraryStatus->SetLabel(objectLibraryRoot_.empty() ? wxString("Not configured.") :
+            treePresenter_->ObjectLibrary().IsLoaded() ? wxString::Format(
+                "Indexed: %zu entries.", treePresenter_->ObjectLibrary().Entries().size()) :
+            wxString::Format("Indexing: %zu / %zu files.", index.filesIndexed,
+                index.totalEstimate));
+        const auto& report = gameDataRoot_.Report();
+        gamePath->SetValue(wxString(report.selected.wstring()));
+        gameStatus->SetLabel(wxString::FromUTF8(report.Summary()));
+        gameDetect->Enable(!objectLibraryRoot_.empty());
+        dialog.Layout();
+    };
+    const auto row = [&](const char* label, wxTextCtrl* path,
+        std::initializer_list<wxButton*> buttons, wxStaticText* status)
+    {
+        root->Add(new wxStaticText(&dialog, wxID_ANY, label), 0, wxLEFT | wxRIGHT | wxTOP, 10);
+        auto* line = new wxBoxSizer(wxHORIZONTAL);
+        line->Add(path, 1, wxALIGN_CENTER_VERTICAL);
+        for (wxButton* button : buttons) line->Add(button, 0, wxLEFT, 6);
+        root->Add(line, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 6);
+        root->Add(status, 0, wxLEFT | wxRIGHT | wxTOP, 8);
+    };
+    row("Object Library (SDK data root containing objects):", libraryPath,
+        {libraryBrowse}, libraryStatus);
+    row("Game-data root (textures and shaders.xr; used read-only):", gamePath,
+        {gameBrowse, gameDetect, gameClear}, gameStatus);
+    root->AddStretchSpacer();
+    root->Add(dialog.CreateSeparatedButtonSizer(wxCLOSE), 0, wxEXPAND | wxALL, 10);
+    dialog.SetSizer(root);
+    libraryBrowse->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { OnLoadObjectLibrary(); refresh(); });
+    gameBrowse->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { OnConfigureGameDataRoot(); refresh(); });
+    gameDetect->Bind(wxEVT_BUTTON, [&](wxCommandEvent&)
+    {
+        if (!AutoDetectGameDataRoot(true))
+            dialogService_.Warning("Game-data root", "No gamedata or gamedata_unpacked folder "
+                "with a textures folder was found beside the Object Library.");
+        refresh();
+    });
+    gameClear->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { ClearGameDataRoot(); refresh(); });
+    dialog.Bind(wxEVT_BUTTON, [&dialog](wxCommandEvent&) { dialog.EndModal(wxID_CLOSE); },
+        wxID_CLOSE);
+    refresh();
+    dialog.ShowModal();
+}
+
 void wxSDKEditorFrame::RestoreObjectLibraryConfiguration()
 {
     EditorStartupPhaseScope configTiming(EditorStartupPhase::WxConfigRestore);
     wxConfig config("wxSDKEditor");
+    wxString gameData;
+    if (config.Read(GameDataRootKey, &gameData) && !gameData.empty())
+        ConfigureGameDataRoot(std::filesystem::path(gameData.ToStdWstring()), false, false);
     wxString root;
     if (!config.Read(SdkDataRootKey, &root) || root.empty() ||
         !ConfigureObjectLibraryRoot(std::filesystem::path(root.ToStdWstring()),
@@ -1202,6 +1396,20 @@ void wxSDKEditorFrame::UpdateBackgroundStatus()
             "Geometry decoded: %zu / %zu; GPU resident: %zu",
             geometryDecoded_, geometryQueued_, gpuResident_));
         geometryReadyReported_ = true;
+    }
+    else if (texturesPending_ != 0)
+    {
+        SetStatusText(wxString::Format("Loading Textures: %zu / %zu (failed %zu)",
+            texturesLoaded_, texturesRequested_, texturesFailed_));
+        texturesReadyReported_ = false;
+    }
+    else if (!texturesReadyReported_)
+    {
+        SetStatusText(texturesUnavailable_ ?
+            wxString("Textures unavailable: configure Tools > SDK Data Paths") :
+            wxString::Format("Textures loaded: %zu / %zu (failed %zu)",
+                texturesLoaded_, texturesRequested_, texturesFailed_));
+        texturesReadyReported_ = true;
     }
 }
 
