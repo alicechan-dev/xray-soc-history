@@ -70,7 +70,12 @@ if(BUILD_XR_WX_SDK_EDITOR AND WIN32)
   add_executable(wxSDKEditorRenderBenchmark
     EditorRenderBenchmark.cpp)
   target_link_libraries(wxSDKEditorRenderBenchmark PRIVATE wxSDKEditorRenderTestSupport)
-  foreach(target IN ITEMS wxSDKEditorD3D11Tests wxSDKEditorRenderBenchmark)
+  # Read-only production audit of surfaces, UVs, materials and textures.
+  add_executable(wxSDKEditorMaterialAudit
+    EditorMaterialAudit.cpp)
+  target_link_libraries(wxSDKEditorMaterialAudit PRIVATE wxSDKEditorRenderTestSupport)
+  foreach(target IN ITEMS wxSDKEditorD3D11Tests wxSDKEditorRenderBenchmark
+      wxSDKEditorMaterialAudit)
     set_target_properties(${target} PROPERTIES
       CXX_STANDARD 17 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO
       RUNTIME_OUTPUT_DIRECTORY "${XRAY_RUNTIME_DIR}")
@@ -82,7 +87,7 @@ if(BUILD_XR_WX_SDK_EDITOR AND WIN32)
   endforeach()
   if(MSVC)
     foreach(target IN ITEMS wxSDKEditorRenderTestSupport wxSDKEditorD3D11Tests
-        wxSDKEditorRenderBenchmark)
+        wxSDKEditorRenderBenchmark wxSDKEditorMaterialAudit)
       target_compile_options(${target} PRIVATE /W4 /permissive- /EHsc /GR)
     endforeach()
   endif()

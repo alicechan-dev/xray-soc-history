@@ -1,12 +1,17 @@
 // Headless viewport benchmark for a historical .level and its Object Library.
 //
-//   wxSDKEditorRenderBenchmark --level <file.level> --library <sdk data root>
-//       [--frames N] [--size WxH] [--camera x,y,z,yaw,pitch] [--warp]
+//   wxSDKEditorRenderBenchmark --level <file.level> --library <objects dir>
+//       [--game-data <root>] [--frames N] [--size WxH]
+//       [--camera x,y,z,yaw,pitch] [--warp]
 //
 // Inputs are opened read-only through the same probe, loader, registry,
-// geometry cache and production D3D11 renderer the editor uses.  Rendering
-// goes to an offscreen target; nothing is presented, exported or written.
+// geometry cache, texture working set and production D3D11 renderer the
+// editor uses.  Rendering goes to an offscreen target; nothing is presented,
+// exported or written.  With --game-data the solid-clay modes are followed
+// by textured modes: the first measures the cold texture load (background
+// decoding while the camera turns), the measured frames run warm.
 
+#include "editor_assets/EditorGameDataRoot.h"
 #include "editor_assets/EditorObjectLibraryLoader.h"
 #include "editor_render/EditorFrameStatistics.h"
 #include "editor_render/EditorRenderAssetRegistry.h"
@@ -15,6 +20,7 @@
 #include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_render/EditorRenderScene.h"
 #include "editor_render/EditorSolidShading.h"
+#include "editor_render/EditorTextureWorkingSet.h"
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 #include "editor_scene/EditorHistoricalSceneDocument.h"
 #include "editor_scene/EditorHistoricalSceneProbe.h"
@@ -33,6 +39,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -46,6 +53,7 @@ struct Arguments
 {
     std::filesystem::path level;
     std::filesystem::path library;
+    std::filesystem::path gameData;
     int frames = 240;
     int width = 1280;
     int height = 720;
@@ -84,6 +92,7 @@ bool Parse(int argc, char** argv, Arguments& result)
             }
             result.haveCamera = true;
         }
+        else if (option == "--game-data" && hasValue) result.gameData = argv[++i];
         else if (option == "--warp") result.warp = true;
         else return false;
     }
@@ -154,7 +163,7 @@ int main(int argc, char** argv)
     if (!Parse(argc, argv, arguments))
     {
         std::cerr << "usage: wxSDKEditorRenderBenchmark --level <file.level> "
-            "--library <sdk data root> [--frames N>=8] [--size WxH] "
+            "--library <objects dir> [--game-data <root>] [--frames N>=8] [--size WxH] "
             "[--camera x,y,z,yaw,pitch] [--warp]\n";
         return 2;
     }
@@ -309,39 +318,96 @@ int main(int argc, char** argv)
     renderer.Bind(&registry, &cache);
     renderer.SetScene(scene);
 
-    struct Mode { const char* name; EditorD3D11SubmissionMode submission; bool shadows; };
-    const Mode modes[] = {
-        {"instanced, shadows on", EditorD3D11SubmissionMode::Instanced, true},
-        {"per-object A/B, shadows on", EditorD3D11SubmissionMode::PerObjectDiagnostic, true},
-        {"instanced, shadows off", EditorD3D11SubmissionMode::Instanced, false},
-        {"per-object A/B, shadows off", EditorD3D11SubmissionMode::PerObjectDiagnostic, false}};
+    EditorGameDataRoot gameData;
+    EditorTextureWorkingSet textures;
+    const bool textured = !arguments.gameData.empty();
+    if (textured)
+    {
+        const auto configureStarted = Clock::now();
+        const auto& report = gameData.Configure(arguments.gameData);
+        std::printf("Game-data root: %s (%.1f ms)\n", report.Summary().c_str(),
+            Milliseconds(configureStarted, Clock::now()));
+        if (!report.Usable()) { std::cerr << "Game-data root unusable\n"; return 8; }
+        textures.Bind(&gameData);
+        renderer.BindTextures(&textures);
+    }
+
+    struct Mode
+    {
+        const char* name;
+        EditorD3D11SubmissionMode submission;
+        bool shadows;
+        bool textured;
+    };
+    std::vector<Mode> modes = {
+        {"clay instanced, shadows on", EditorD3D11SubmissionMode::Instanced, true, false},
+        {"clay per-object A/B, shadows on", EditorD3D11SubmissionMode::PerObjectDiagnostic, true, false},
+        {"clay instanced, shadows off", EditorD3D11SubmissionMode::Instanced, false, false},
+        {"clay per-object A/B, shadows off", EditorD3D11SubmissionMode::PerObjectDiagnostic, false, false}};
+    if (textured)
+    {
+        modes.push_back({"textured instanced, shadows on", EditorD3D11SubmissionMode::Instanced, true, true});
+        modes.push_back({"textured instanced, shadows off", EditorD3D11SubmissionMode::Instanced, false, true});
+    }
     std::vector<ModeResult> results;
+    bool coldReported = false;
     for (const Mode& mode : modes)
     {
         EditorD3D11RenderOptions options;
         options.submissionMode = mode.submission;
         options.shadows = mode.shadows;
+        options.texturedPreview = mode.textured;
         EditorViewportState frameState = state;
         // Warm up: upload every resident asset and fill the GPU timer ring.
-        double slowestUploadFrame = 0.0;
-        std::size_t uploadFrames = 0;
-        for (int frame = 0, quiet = 0; frame < 2000 && quiet < 8; ++frame)
+        // Textured modes also wait for every texture the turning camera
+        // requests; the first one reports that cold load.
+        double slowestUploadFrame = 0.0, slowestTextureFrame = 0.0;
+        std::size_t uploadFrames = 0, textureFrames = 0;
+        const auto warmStarted = Clock::now();
+        int warmFrames = 0;
+        for (int quiet = 0; warmFrames < 20000 && quiet < 72; ++warmFrames)
         {
-            frameState.camera.yaw = state.camera.yaw + 360.0f * frame / 64.0f;
+            frameState.camera.yaw = state.camera.yaw + 360.0f * warmFrames / 64.0f;
+            if (mode.textured) textures.Pump();
             if (!renderer.Render(frameState, options))
             { std::cerr << "Render failed during warm-up\n"; return 6; }
             const auto& d = renderer.Diagnostics();
-            quiet = d.uploadsThisFrame == 0 ? quiet + 1 : 0;
+            const bool busy = d.uploadsThisFrame != 0 || (mode.textured &&
+                (d.textureUploadsThisFrame != 0 || d.pendingTextureSlots != 0 ||
+                    textures.HasPendingWork()));
+            // A full turn (64 frames) without work ends the warm-up.
+            quiet = busy ? 0 : quiet + 1;
             if (d.uploadsThisFrame != 0)
             {
                 ++uploadFrames;
                 slowestUploadFrame = (std::max)(slowestUploadFrame,
                     d.geometryUploadMilliseconds);
             }
+            if (d.textureUploadsThisFrame != 0)
+            {
+                ++textureFrames;
+                slowestTextureFrame = (std::max)(slowestTextureFrame,
+                    d.textureUploadMilliseconds);
+            }
+            if (busy && mode.textured && textures.InFlight() != 0)
+                std::this_thread::yield();
         }
         if (uploadFrames != 0)
             std::printf("[%s] warm-up: %zu frames uploaded geometry (up to 4 assets each), "
                 "slowest upload frame %.1f ms\n", mode.name, uploadFrames, slowestUploadFrame);
+        if (mode.textured && !coldReported)
+        {
+            coldReported = true;
+            const auto& t = textures.Statistics();
+            std::printf("[%s] cold textures: %.0f ms over %d frames | %zu textures loaded on the "
+                "loader thread (%.0f ms total, slowest %.1f ms) | %zu upload frames, slowest "
+                "texture upload frame %.2f ms | peak decoded-not-uploaded %.1f MB | resident %zu,"
+                " missing %zu, unsupported %zu, malformed %zu\n", mode.name,
+                Milliseconds(warmStarted, Clock::now()), warmFrames, t.loads,
+                t.loadMilliseconds, t.maximumLoadMilliseconds, textureFrames,
+                slowestTextureFrame, static_cast<double>(t.peakReadyBytes) / (1024.0 * 1024.0),
+                t.resident, t.missing, t.unsupported, t.malformed);
+        }
         ModeResult result;
         result.name = mode.name;
         auto previous = Clock::now();
@@ -381,6 +447,13 @@ int main(int argc, char** argv)
             sample.shadowTriangles = d.shadowTrianglesSubmitted;
             sample.geometryUploads = d.uploadsThisFrame;
             sample.instanceMaps = d.instanceMaps;
+            sample.materialDraws = d.materialDraws;
+            sample.textureBinds = d.textureBinds;
+            sample.texturedSlots = d.texturedSlots;
+            sample.pendingTextureSlots = d.pendingTextureSlots;
+            sample.fallbackSlots = d.missingTextureSlots + d.unsupportedTextureSlots +
+                d.unsupportedMaterialSlots + d.noUvSlots + d.unassignedSlots;
+            sample.textureUploads = d.textureUploadsThisFrame;
             sample.cameraOnly = d.cameraOnlyFrame;
             result.samples.push_back(sample);
             result.last = d;
@@ -415,6 +488,23 @@ int main(int argc, char** argv)
             AverageCount(s, &EditorFrameSample::triangles),
             AverageCount(s, &EditorFrameSample::shadowTriangles),
             AverageCount(s, &EditorFrameSample::instanceMaps));
+        if (d.texturedPreview)
+        {
+            std::size_t textureUploads = 0;
+            for (const auto& sample : s) textureUploads += sample.textureUploads;
+            std::printf("    material draws %.1f | texture binds %.1f | slots textured %.0f "
+                "pending %.0f fallback %.0f | cutout shadow draws %zu, blend draws %zu (last "
+                "frame) | textures resident %zu (%.1f MB), uploads during frames %zu | "
+                "geometry %.1f MB\n",
+                AverageCount(s, &EditorFrameSample::materialDraws),
+                AverageCount(s, &EditorFrameSample::textureBinds),
+                AverageCount(s, &EditorFrameSample::texturedSlots),
+                AverageCount(s, &EditorFrameSample::pendingTextureSlots),
+                AverageCount(s, &EditorFrameSample::fallbackSlots),
+                d.shadowCutoutDraws, d.blendDrawCalls, d.texturesResident,
+                static_cast<double>(d.textureGpuBytes) / (1024.0 * 1024.0), textureUploads,
+                static_cast<double>(d.gpuBytes) / (1024.0 * 1024.0));
+        }
         PrintDistribution("wall frame interval ms", s,
             &EditorFrameSample::intervalMilliseconds);
         PrintDistribution("renderer CPU ms", s, &EditorFrameSample::rendererMilliseconds);
