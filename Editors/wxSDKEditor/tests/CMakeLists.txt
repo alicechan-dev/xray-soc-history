@@ -64,6 +64,7 @@ if(BUILD_XR_WX_SDK_EDITOR AND WIN32)
 
   add_executable(wxSDKEditorD3D11Tests
     EditorD3D11IntegrationTests.cpp
+    EditorD3D11TexturedTests.cpp
     EditorTestObjectFiles.h)
   target_link_libraries(wxSDKEditorD3D11Tests PRIVATE wxSDKEditorRenderTestSupport)
   add_executable(wxSDKEditorRenderBenchmark

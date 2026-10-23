@@ -13,6 +13,7 @@
 
 class EditorRenderAssetRegistry;
 class EditorRenderGeometryCache;
+class EditorTextureWorkingSet;
 class EditorRenderScene;
 struct EditorViewportState;
 
@@ -28,6 +29,10 @@ enum class EditorD3D11SubmissionMode
 struct EditorD3D11RenderOptions
 {
     bool filledMeshes = true;
+    // Historical surfaces with their textures and alpha modes (needs
+    // BindTextures for textures; without it slots draw as clay).  false is
+    // the solid-clay preview: one draw per batch over the whole asset.
+    bool texturedPreview = false;
     bool shadedMeshes = true;
     bool shadows = true;
     EditorSolidShadingMode shadingMode =
@@ -165,6 +170,34 @@ struct EditorD3D11Diagnostics
     std::size_t labelPixelsUpdated = 0;
     std::size_t overlayDrawCalls = 0;
     std::size_t gpuBytes = 0;
+
+    // Textured preview.  Slot counts are per drawn batch: one asset drawn in
+    // one batch with three material slots counts three slots.
+    bool texturedPreview = false;
+    std::size_t materialDraws = 0;
+    std::size_t blendDrawCalls = 0;
+    std::size_t blendBatches = 0;
+    std::size_t shadowCutoutDraws = 0;
+    std::size_t materialBinds = 0;
+    std::size_t textureBinds = 0;
+    std::size_t materialConstantUpdates = 0;
+    std::size_t texturedSlots = 0;
+    std::size_t pendingTextureSlots = 0;
+    std::size_t claySlots = 0;
+    std::size_t missingTextureSlots = 0;
+    std::size_t unsupportedTextureSlots = 0;
+    std::size_t unsupportedMaterialSlots = 0;
+    std::size_t noUvSlots = 0;
+    std::size_t unassignedSlots = 0;
+    std::size_t alphaTestSlots = 0;
+    std::size_t blendSlots = 0;
+    std::size_t twoSidedSlots = 0;
+    std::size_t texturesResident = 0;
+    std::size_t textureGpuBytes = 0;
+    std::size_t textureUploadsThisFrame = 0;
+    std::size_t textureUploadFailures = 0;
+    std::size_t textureEvictions = 0;
+    double textureUploadMilliseconds = 0.0;
     std::string status;
 };
 
@@ -177,6 +210,9 @@ struct EditorD3D11TestHooks
     // Rewrites the whole label texture every frame (the path before label
     // regions) so tests can compare both pixel for pixel.
     bool fullViewportLabels = false;
+    bool failTextureCreation = false;
+    // GPU texture budget override (0: production budget).
+    std::size_t maximumTextureBytes = 0;
 };
 
 class EditorD3D11Renderer
@@ -198,6 +234,10 @@ public:
     bool Resize(int width, int height, std::string* reason = nullptr);
     void Bind(EditorRenderAssetRegistry* assets,
         EditorRenderGeometryCache* geometryCache);
+    // Texture source for the textured preview (null: none).  The renderer
+    // requests textures in draw-priority order, uploads decoded ones within
+    // a per-frame budget and reports residency back.
+    void BindTextures(EditorTextureWorkingSet* textures);
     void SetScene(const EditorRenderScene& scene);
     void ClearGeometryCache();
     bool Render(const EditorViewportState& state,

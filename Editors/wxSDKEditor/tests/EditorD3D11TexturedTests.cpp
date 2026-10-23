@@ -1,0 +1,622 @@
+#include "editor_assets/EditorGameDataRoot.h"
+#include "editor_assets/EditorObjectLibraryLoader.h"
+#include "editor_render/EditorRenderAssetRegistry.h"
+#include "editor_render/EditorRenderGeometryCache.h"
+#include "editor_render/EditorRenderProjection.h"
+#include "editor_render/EditorRenderScene.h"
+#include "editor_render/EditorTextureWorkingSet.h"
+#include "editor_render/d3d11/EditorD3D11Renderer.h"
+#include "editor_view/EditorViewportState.h"
+
+#include "EditorTestObjectFiles.h"
+
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+// Textured preview on the production D3D11 renderer (WARP, offscreen).  The
+// game-data root, its DDS files, shaders.xr and the objects are synthetic and
+// live in a temporary directory.
+
+namespace
+{
+using namespace editor_test_objects;
+
+constexpr int Width = 320;
+constexpr int Height = 240;
+
+bool Check(bool condition, const char* message)
+{
+    if (condition) return true;
+    std::cerr << "D3D11 textured test failed: " << message << '\n';
+    return false;
+}
+
+struct Rgba { int r = 0, g = 0, b = 0, a = 0; };
+
+struct Image
+{
+    std::vector<std::uint32_t> pixels;
+    int width = 0, height = 0;
+    Rgba At(int x, int y) const
+    {
+        if (x < 0 || y < 0 || x >= width || y >= height) return {};
+        const std::uint32_t value = pixels[static_cast<std::size_t>(y) * width + x];
+        return {static_cast<int>(value & 255u), static_cast<int>((value >> 8) & 255u),
+            static_cast<int>((value >> 16) & 255u), static_cast<int>(value >> 24)};
+    }
+};
+
+bool Close(const Rgba& value, int r, int g, int b, int tolerance = 3)
+{
+    return std::abs(value.r - r) <= tolerance && std::abs(value.g - g) <= tolerance &&
+        std::abs(value.b - b) <= tolerance;
+}
+bool IsBackground(const Rgba& value) { return Close(value, 14, 17, 19, 2); }
+
+void Report(const char* label, const Rgba& value)
+{
+    std::cerr << "  " << label << " = (" << value.r << ", " << value.g << ", " << value.b << ")\n";
+}
+
+EditorViewportState View(float x = 0, float y = 0, float z = -10, float yaw = 0,
+    float pitch = 0, int width = Width, int height = Height)
+{
+    EditorViewportState state;
+    state.width = width; state.height = height;
+    state.camera.x = x; state.camera.y = y; state.camera.z = z;
+    state.camera.yaw = yaw; state.camera.pitch = pitch;
+    return state;
+}
+
+Rgba Projected(const Image& image, const EditorViewportState& state, float x, float y, float z)
+{
+    const auto point = ProjectEditorWorldPoint({x, y, z}, MakeEditorRenderFrameContext(state));
+    return image.At(static_cast<int>(point.screenX), static_cast<int>(point.screenY));
+}
+
+EditorD3D11RenderOptions Textured(bool shaded = false)
+{
+    EditorD3D11RenderOptions options;
+    options.texturedPreview = true;
+    options.shadedMeshes = shaded;
+    options.shadingMode = EditorSolidShadingMode::SmoothSolid;
+    options.shadows = false;
+    options.smallObjectCulling = false;
+    // Specular is added after the albedo multiply; without it shaded pixels
+    // compare directly with clay.
+    options.studioLighting.specularEnabled = false;
+    return options;
+}
+
+// --- texels (BGRA) ----------------------------------------------------------
+
+Bytes Fill(std::uint32_t width, std::uint32_t height, unsigned char b, unsigned char g,
+    unsigned char r, unsigned char a)
+{
+    Bytes texels;
+    for (std::uint32_t i = 0; i < width * height; ++i)
+        texels.insert(texels.end(), {b, g, r, a});
+    return texels;
+}
+
+// 8x8 quadrants: top-left red, top-right green, bottom-left blue,
+// bottom-right white.
+Bytes Quadrants(bool swapped = false)
+{
+    Bytes texels;
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+        {
+            const int quadrant = (y >= 4 ? 2 : 0) + (x >= 4 ? 1 : 0);
+            static const unsigned char colors[4][4] = {
+                {0, 0, 255, 255}, {0, 255, 0, 255}, {255, 0, 0, 255}, {255, 255, 255, 255}};
+            const auto& c = colors[swapped ? 3 - quadrant : quadrant];
+            texels.insert(texels.end(), {c[0], c[1], c[2], c[3]});
+        }
+    return texels;
+}
+
+// 8x8 yellow; the left half has alpha 0.
+Bytes Cutout()
+{
+    Bytes texels;
+    for (int y = 0; y < 8; ++y)
+        for (int x = 0; x < 8; ++x)
+            texels.insert(texels.end(), {0, 255, 255, static_cast<unsigned char>(x < 4 ? 0 : 255)});
+    return texels;
+}
+
+// --- meshes -----------------------------------------------------------------
+
+// Faces the default camera (clockwise on screen is the D3D front face);
+// `reversed` faces away from it.
+MeshSpec UvQuad(bool reversed = false)
+{
+    MeshSpec quad{{{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}},
+        reversed ? std::vector<Triangle>{{0, 1, 2}, {0, 2, 3}} :
+            std::vector<Triangle>{{0, 2, 1}, {0, 3, 2}}};
+    for (const Triangle& face : quad.triangles)
+        for (std::uint32_t index : {face.a, face.b, face.c})
+        {
+            const Position& p = quad.positions[index];
+            quad.cornerUvs.push_back({(p.x + 1.0f) * 0.5f, (1.0f - p.y) * 0.5f});
+        }
+    return quad;
+}
+
+// Horizontal square in the XZ plane, front face up.
+MeshSpec UvPlate(float half, float tiles)
+{
+    MeshSpec plate{{{-half, 0, -half}, {half, 0, -half}, {half, 0, half}, {-half, 0, half}},
+        {{0, 2, 1}, {0, 3, 2}}};
+    for (const Triangle& face : plate.triangles)
+        for (std::uint32_t index : {face.a, face.b, face.c})
+        {
+            const Position& p = plate.positions[index];
+            plate.cornerUvs.push_back({(p.x + half) / (2 * half) * tiles,
+                (p.z + half) / (2 * half) * tiles});
+        }
+    return plate;
+}
+
+SurfaceSpec Surface(const char* name, const char* shader, const char* texture,
+    std::uint32_t flags = 0)
+{
+    SurfaceSpec surface;
+    surface.name = name; surface.shader = shader; surface.texture = texture;
+    surface.flags = flags;
+    return surface;
+}
+
+struct Fixture
+{
+    std::filesystem::path root;
+    EditorObjectLibrary library;
+    EditorRenderAssetRegistry registry;
+    EditorRenderGeometryCache cache;
+    EditorGameDataRoot gameData;
+
+    bool Create()
+    {
+        const auto unique = std::chrono::high_resolution_clock::now().time_since_epoch().count();
+        root = std::filesystem::temp_directory_path() /
+            ("xr-wx-d3d11-textured-" + std::to_string(unique));
+        const auto textures = root / "gamedata" / "textures" / "test";
+        Bytes dxt1Chain;
+        const Bytes redBlock = {0x00, 0xf8, 0x00, 0xf8, 0, 0, 0, 0};
+        for (int i = 0; i < 4 + 1 + 1 + 1; ++i)
+            dxt1Chain.insert(dxt1Chain.end(), redBlock.begin(), redBlock.end());
+        bool ok = Write(root / "gamedata" / "shaders.xr", StandardShaderLibrary()) &&
+            Write(textures / "checker.dds", BuildBgraDds(8, 8, Quadrants())) &&
+            Write(textures / "red.dds", BuildBgraDds(4, 4, Fill(4, 4, 0, 0, 255, 255))) &&
+            Write(textures / "blue.dds", BuildBgraDds(4, 4, Fill(4, 4, 255, 0, 0, 255))) &&
+            Write(textures / "gray.dds", BuildBgraDds(4, 4, Fill(4, 4, 128, 128, 128, 255))) &&
+            Write(textures / "half.dds", BuildBgraDds(4, 4, Fill(4, 4, 255, 255, 255, 128))) &&
+            Write(textures / "clear.dds", BuildBgraDds(4, 4, Fill(4, 4, 0, 0, 255, 0))) &&
+            Write(textures / "cutout.dds", BuildBgraDds(8, 8, Cutout())) &&
+            Write(textures / "dxt1.dds", BuildDds(8, 8, "DXT1", 4, dxt1Chain)) &&
+            Write(textures / "cube.dds", BuildDds(4, 4, "DXT1", 1, redBlock, 0, 0, 0, 0, 0, 0xfe00)) &&
+            Write(textures / "broken.dds", Bytes(64, 0)) &&
+            // A second game-data root with the checker colors swapped.
+            Write(root / "gamedata2" / "shaders.xr", StandardShaderLibrary()) &&
+            Write(root / "gamedata2" / "textures" / "test" / "checker.dds",
+                BuildBgraDds(8, 8, Quadrants(true)));
+        const auto objects = root / "objects";
+        const auto object = [&](const char* name, const MeshSpec& mesh,
+            const std::vector<SurfaceSpec>& surfaces)
+        { ok = ok && Write(objects / (std::string(name) + ".object"),
+            BuildObject({mesh}, false, 0x0011, surfaces)); };
+        MeshSpec twoMaterials = UvQuad();
+        twoMaterials.faceSurface = {0, 1};
+        object("checker", UvQuad(), {Surface("s", "default", "test\\checker")});
+        object("twomat", twoMaterials, {Surface("red", "default", "test\\red"),
+            Surface("blue", "default", "test\\blue")});
+        object("shared", UvQuad(), {Surface("s", "default", "test\\red")});
+        object("missing", UvQuad(), {Surface("s", "default", "test\\nothing")});
+        object("cube", UvQuad(), {Surface("s", "default", "test\\cube")});
+        object("broken", UvQuad(), {Surface("s", "default", "test\\broken")});
+        object("additive", UvQuad(), {Surface("s", "def_add", "test\\red")});
+        object("cutout", UvQuad(), {Surface("s", "def_aref", "test\\cutout")});
+        object("opaquealpha", UvQuad(), {Surface("s", "default", "test\\cutout")});
+        object("blend", UvQuad(), {Surface("s", "def_trans", "test\\half")});
+        object("twosided", UvQuad(true), {Surface("s", "default", "test\\gray", 1)});
+        object("onesided", UvQuad(true), {Surface("s", "default", "test\\gray")});
+        object("gray", UvQuad(), {Surface("s", "default", "test\\gray")});
+        object("dxt1", UvQuad(), {Surface("s", "default", "test\\dxt1")});
+        object("ground", UvPlate(12, 4), {Surface("s", "default", "test\\gray")});
+        object("plateclear", UvPlate(1.5f, 1), {Surface("s", "def_aref", "test\\clear")});
+        object("plateopaque", UvPlate(1.5f, 1), {Surface("s", "default", "test\\clear")});
+        object("platehalf", UvPlate(1.5f, 1), {Surface("s", "def_aref", "test\\cutout")});
+        object("nouv", MeshSpec{UvQuad().positions, UvQuad().triangles},
+            {Surface("s", "default", "test\\red")});
+        if (!ok) return false;
+        std::string reason;
+        EditorObjectLibraryLoadStatistics statistics;
+        if (!EditorObjectLibraryLoader().Load(objects, library, statistics, &reason) ||
+            !registry.Build(library, &reason))
+        {
+            std::cerr << reason << '\n';
+            return false;
+        }
+        cache.Bind(library.Root(), &registry);
+        for (const auto& asset : registry.Assets())
+            if (!cache.Request(asset, &reason)) { std::cerr << asset.assetId << ": " << reason << '\n'; return false; }
+        return gameData.Configure(root / "gamedata").Usable();
+    }
+
+    EditorRenderInstance Instance(const char* id, float x, float y, float z,
+        bool selected = false) const
+    {
+        EditorRenderInstance instance;
+        instance.assetId = id;
+        instance.logicalPath = std::string(id) + "@" + std::to_string(x) + "," +
+            std::to_string(y) + "," + std::to_string(z);
+        instance.transform.x = x; instance.transform.y = y; instance.transform.z = z;
+        instance.selected = selected;
+        if (const auto* asset = registry.Find(id))
+        {
+            instance.objectBounds = asset->bounds;
+            instance.readiness = asset->readiness;
+            instance.fallback = !asset->bounds.valid;
+        }
+        return instance;
+    }
+
+    ~Fixture()
+    {
+        std::error_code ignored;
+        if (!root.empty()) std::filesystem::remove_all(root, ignored);
+    }
+};
+
+// Renders until geometry and textures stop changing: requested textures are
+// loaded synchronously between frames.
+bool Settle(EditorD3D11Renderer& renderer, EditorTextureWorkingSet& textures,
+    const EditorViewportState& state, const EditorD3D11RenderOptions& options,
+    Image* image = nullptr)
+{
+    bool ok = false;
+    for (int frame = 0; frame < 32; ++frame)
+    {
+        ok = renderer.Render(state, options);
+        if (!ok) break;
+        const auto& d = renderer.Diagnostics();
+        const bool busy = d.uploadsThisFrame != 0 || d.textureUploadsThisFrame != 0 ||
+            d.pendingTextureSlots != 0 || textures.HasPendingWork();
+        textures.LoadQueuedNow();
+        if (!busy) break;
+    }
+    if (ok && image) ok = renderer.ReadPixels(image->pixels, image->width, image->height);
+    return ok;
+}
+
+std::size_t Count(const Image& image, bool (*predicate)(const Rgba&))
+{
+    std::size_t count = 0;
+    for (int y = 0; y < image.height; ++y)
+        for (int x = 0; x < image.width; ++x)
+            count += predicate(image.At(x, y)) ? 1u : 0u;
+    return count;
+}
+}
+
+bool RunTexturedRendererTests()
+{
+    bool ok = true;
+    Fixture fixture;
+    ok &= Check(fixture.Create(), "synthetic game-data root, textures, shaders.xr and objects");
+    if (!ok) return false;
+    const auto& report = fixture.gameData.Report();
+    ok &= Check(report.texturesIndexed && report.shadersLoaded && report.textures.textures == 10 &&
+        report.blenders == 8, "game-data root indexes textures and loads shaders.xr");
+
+    EditorD3D11Renderer renderer;
+    std::string reason;
+    ok &= Check(renderer.InitializeOffscreen(Width, Height, true, &reason),
+        "production renderer initializes offscreen on WARP");
+    if (!ok) { std::cerr << reason << '\n'; return false; }
+    renderer.Bind(&fixture.registry, &fixture.cache);
+    EditorTextureWorkingSet textures;
+    textures.Bind(&fixture.gameData);
+    renderer.BindTextures(&textures);
+    const EditorViewportState front = View();
+
+    const auto render = [&](std::initializer_list<EditorRenderInstance> instances,
+        const EditorD3D11RenderOptions& options, Image& image,
+        const EditorViewportState& state)
+    {
+        EditorRenderScene scene;
+        for (const auto& instance : instances) scene.Add(instance);
+        renderer.SetScene(scene);
+        return Settle(renderer, textures, state, options, &image);
+    };
+
+    // One mesh, one surface, one UV map, one DDS, one textured draw.
+    {
+        Image image;
+        ok &= Check(render({fixture.Instance("checker", 0, 0, 0)}, Textured(), image, front),
+            "textured checker frame renders");
+        const auto& d = renderer.Diagnostics();
+        const Rgba tl = Projected(image, front, -0.5f, 0.5f, 0);
+        const Rgba tr = Projected(image, front, 0.5f, 0.5f, 0);
+        const Rgba bl = Projected(image, front, -0.5f, -0.5f, 0);
+        const Rgba br = Projected(image, front, 0.5f, -0.5f, 0);
+        const bool regions = Close(tl, 255, 0, 0) && Close(tr, 0, 255, 0) &&
+            Close(bl, 0, 0, 255) && Close(br, 255, 255, 255);
+        ok &= Check(regions, "UV regions sample the expected checker quadrants");
+        if (!regions) { Report("tl", tl); Report("tr", tr); Report("bl", bl); Report("br", br); }
+        ok &= Check(d.texturedPreview && d.texturedSlots == 1 && d.materialDraws == 1 &&
+            d.texturesResident == 1 && d.textureGpuBytes == 8 * 8 * 4 &&
+            d.pendingTextureSlots == 0 && d.drawCalls == 1,
+            "one textured slot, one draw, one resident texture");
+        ok &= Check(d.normalInputLayout.find("TEXCOORD0@24") != std::string::npos,
+            "the input layout carries TEXCOORD0 at byte 24");
+        ok &= Check(textures.Statistics().resident == 1 && textures.Statistics().readyBytes == 0,
+            "uploaded textures release their CPU texels");
+    }
+
+    // Selection stays visible on a textured surface.
+    {
+        Image image;
+        render({fixture.Instance("checker", 0, 0, 0, true)}, Textured(), image, front);
+        const Rgba tl = Projected(image, front, -0.5f, 0.5f, 0);
+        ok &= Check(Close(tl, 255, 37, 7, 4), "selected textured surfaces blend toward the selection color");
+        if (!Close(tl, 255, 37, 7, 4)) Report("selected", tl);
+    }
+
+    // Two surfaces on one mesh, a texture shared with another asset, and
+    // instancing kept per asset (one draw per material slot per batch).
+    {
+        Image image;
+        ok &= Check(render({fixture.Instance("twomat", -2.5f, 0, 0),
+            fixture.Instance("shared", 2.5f, 0, 0)}, Textured(), image, front),
+            "two-material and shared-texture frame renders");
+        const auto& d = renderer.Diagnostics();
+        ok &= Check(Close(Projected(image, front, -2.0f, -0.5f, 0), 255, 0, 0) &&
+            Close(Projected(image, front, -3.0f, 0.5f, 0), 0, 0, 255),
+            "each face draws with its own surface texture");
+        ok &= Check(Close(Projected(image, front, 2.5f, 0, 0), 255, 0, 0),
+            "a second asset reuses the same red texture");
+        ok &= Check(d.texturedSlots == 3 && d.materialDraws == 3 && d.texturesResident >= 2,
+            "three slots draw from two textures");
+        const std::size_t loadsBefore = textures.Statistics().loads;
+        EditorRenderScene many;
+        for (int i = 0; i < 50; ++i)
+        {
+            EditorRenderInstance instance = fixture.Instance("twomat",
+                static_cast<float>(i % 10) * 0.5f - 2.5f, static_cast<float>(i / 10) * 0.5f - 1.0f, 4.0f);
+            instance.transform.sx = instance.transform.sy = instance.transform.sz = 0.2f;
+            many.Add(instance);
+        }
+        renderer.SetScene(many);
+        ok &= Check(Settle(renderer, textures, front, Textured()), "50 instances render");
+        const auto& m = renderer.Diagnostics();
+        ok &= Check(m.mainBatches == 1 && m.instancesDrawn == 50 && m.materialDraws == 2 &&
+            m.instanceMaps == 1 && textures.Statistics().loads == loadsBefore,
+            "fifty instances of a two-material asset are two instanced draws without reloads");
+        EditorD3D11RenderOptions clay = Textured();
+        clay.texturedPreview = false;
+        ok &= Check(renderer.Render(front, clay) && renderer.Diagnostics().drawCalls == 1 &&
+            renderer.Diagnostics().materialDraws == 0,
+            "solid clay draws each batch once over all its surfaces");
+    }
+
+    // Fallbacks: missing, unsupported and malformed textures, an unsupported
+    // blender, faces without UVs.
+    {
+        Image image;
+        render({fixture.Instance("missing", -2.5f, 1.2f, 0), fixture.Instance("cube", 0, 1.2f, 0),
+            fixture.Instance("broken", 2.5f, 1.2f, 0), fixture.Instance("additive", -2.5f, -1.2f, 0),
+            fixture.Instance("nouv", 0, -1.2f, 0)}, Textured(), image, front);
+        const auto& d = renderer.Diagnostics();
+        const auto magenta = [](const Rgba& p) { return p.r > 100 && p.b > 80 && p.g < p.r / 2; };
+        const auto orange = [](const Rgba& p) { return p.r > 110 && p.g > p.b + 30 && p.b < 60; };
+        const Rgba missing = Projected(image, front, -2.5f, 1.2f, 0);
+        const Rgba cube = Projected(image, front, 0, 1.2f, 0);
+        const Rgba broken = Projected(image, front, 2.5f, 1.2f, 0);
+        const Rgba additive = Projected(image, front, -2.5f, -1.2f, 0);
+        const Rgba noUv = Projected(image, front, 0, -1.2f, 0);
+        ok &= Check(magenta(missing), "missing textures draw the magenta checker");
+        ok &= Check(orange(cube) && orange(broken), "unsupported and malformed textures draw orange");
+        ok &= Check(additive.b > additive.r + 50 && additive.g > additive.r + 40,
+            "an unsupported blender draws the cyan checker");
+        ok &= Check(Close(noUv, 217, 204, 77), "faces without UVs draw flat yellow");
+        if (!magenta(missing) || !orange(cube) || !orange(broken))
+        { Report("missing", missing); Report("cube", cube); Report("broken", broken); Report("additive", additive); Report("nouv", noUv); }
+        ok &= Check(d.missingTextureSlots == 1 && d.unsupportedTextureSlots == 2 &&
+            d.unsupportedMaterialSlots == 1 && d.noUvSlots == 1 && d.texturedSlots == 0,
+            "fallback slots are counted by cause");
+        ok &= Check(textures.Statistics().missing >= 1 && textures.Statistics().unsupported >= 1 &&
+            textures.Statistics().malformed >= 1, "the working set records each failure");
+    }
+
+    // Alpha test (LM_AREF, D3DCMP_GREATER at 33) versus an opaque blender
+    // with the same alpha-bearing texture.
+    {
+        Image image;
+        render({fixture.Instance("cutout", -1.5f, 0, 0), fixture.Instance("opaquealpha", 1.5f, 0, 0)},
+            Textured(), image, front);
+        ok &= Check(IsBackground(Projected(image, front, -2.0f, 0, 0)) &&
+            Close(Projected(image, front, -1.0f, 0, 0), 255, 255, 0),
+            "alpha-tested surfaces discard texels at or below the reference");
+        ok &= Check(Close(Projected(image, front, 1.0f, 0, 0), 255, 255, 0) &&
+            Close(Projected(image, front, 2.0f, 0, 0), 255, 255, 0),
+            "an opaque blender ignores the texture's alpha channel");
+        ok &= Check(renderer.Diagnostics().alphaTestSlots == 1, "one alpha-test slot");
+    }
+
+    // Blending (LM_AREF, reference 0, Alpha-blend) after opaque geometry.
+    {
+        Image image;
+        render({fixture.Instance("blend", 0, 0, 0), fixture.Instance("shared", 0.5f, 0, 1.0f)},
+            Textured(), image, front);
+        const Rgba overBackground = Projected(image, front, -0.6f, 0.6f, 0);
+        const Rgba overRed = Projected(image, front, 0.6f, 0, 0);
+        ok &= Check(Close(overBackground, 135, 136, 137, 3),
+            "a half-transparent texel blends over the background");
+        ok &= Check(Close(overRed, 255, 128, 128, 3),
+            "blending runs after opaque surfaces behind it");
+        if (!Close(overBackground, 135, 136, 137, 3) || !Close(overRed, 255, 128, 128, 3))
+        { Report("over background", overBackground); Report("over red", overRed); }
+        ok &= Check(renderer.Diagnostics().blendDrawCalls == 1 &&
+            renderer.Diagnostics().blendBatches == 1, "one blended draw");
+    }
+
+    // Two-sided surfaces are not culled and light the side facing the camera.
+    {
+        Image image;
+        render({fixture.Instance("twosided", -1.5f, 0, 0), fixture.Instance("onesided", 1.5f, 0, 0),
+            fixture.Instance("gray", 0, 2.5f, 0)}, Textured(true), image, front);
+        const Rgba twoSided = Projected(image, front, -1.5f, 0, 0);
+        const Rgba facing = Projected(image, front, 0, 2.5f, 0);
+        ok &= Check(!IsBackground(twoSided) && IsBackground(Projected(image, front, 1.5f, 0, 0)),
+            "back faces of two-sided surfaces draw; one-sided ones are culled");
+        ok &= Check(Close(twoSided, facing.r, facing.g, facing.b, 4),
+            "two-sided back faces shade like front faces");
+        if (!Close(twoSided, facing.r, facing.g, facing.b, 4)) { Report("two-sided", twoSided); Report("front", facing); }
+        ok &= Check(renderer.Diagnostics().twoSidedSlots == 1, "one two-sided slot");
+    }
+
+    // Studio lighting modulates the texture exactly as it does clay.
+    {
+        Image textured, clay;
+        render({fixture.Instance("gray", 0, 0, 0)}, Textured(true), textured, front);
+        EditorD3D11RenderOptions clayOptions = Textured(true);
+        clayOptions.texturedPreview = false;
+        render({fixture.Instance("gray", 0, 0, 0)}, clayOptions, clay, front);
+        const Rgba t = Projected(textured, front, 0, 0, 0);
+        const Rgba c = Projected(clay, front, 0, 0, 0);
+        const int expected = static_cast<int>(std::lround(c.r * 128.0 / 138.0));
+        ok &= Check(t.r > 0 && std::abs(t.r - expected) <= 3 && t.r == t.g && t.g == t.b,
+            "shaded texels scale with the same light as clay");
+        if (std::abs(t.r - expected) > 3) { Report("textured", t); Report("clay", c); }
+    }
+
+    // A block-compressed mip chain uploads as BC1.
+    {
+        Image image;
+        render({fixture.Instance("dxt1", 0, 0, 0)}, Textured(), image, front);
+        ok &= Check(Close(Projected(image, front, 0, 0, 0), 255, 0, 0) &&
+            renderer.Diagnostics().textureUploadFailures == 0,
+            "DXT1 with four mips samples red");
+    }
+
+    // Cutout shadows: alpha-tested casters keep their holes in the shadow map.
+    {
+        const EditorViewportState state = View(0, 6, -9, 0, -28);
+        EditorD3D11RenderOptions factor = Textured(true);
+        factor.shadingMode = EditorSolidShadingMode::SmoothSolidShadows;
+        factor.shadows = true;
+        factor.backfaceCulling = false;
+        factor.debugMode = EditorShadingDebugMode::ShadowFactor;
+        const auto shadowed = [](const Rgba& p)
+        { return p.r < 100 && p.g < 100 && !IsBackground(p); };
+        Image none, clear, opaque, half;
+        render({fixture.Instance("ground", 0, 0, 2)}, factor, none, state);
+        render({fixture.Instance("ground", 0, 0, 2), fixture.Instance("plateclear", 0, 2, 2)},
+            factor, clear, state);
+        const std::size_t cutoutDraws = renderer.Diagnostics().shadowCutoutDraws;
+        render({fixture.Instance("ground", 0, 0, 2), fixture.Instance("plateopaque", 0, 2, 2)},
+            factor, opaque, state);
+        render({fixture.Instance("ground", 0, 0, 2), fixture.Instance("platehalf", 0, 2, 2)},
+            factor, half, state);
+        const std::size_t base = Count(none, shadowed);
+        const std::size_t fullyClipped = Count(clear, shadowed);
+        const std::size_t solid = Count(opaque, shadowed);
+        const std::size_t partial = Count(half, shadowed);
+        ok &= Check(cutoutDraws >= 1, "alpha-tested casters use the cutout shadow shader");
+        ok &= Check(fullyClipped <= base + 10 && solid > base + 300,
+            "a fully transparent cutout casts no shadow; the same plate opaque does");
+        ok &= Check(partial > base + 100 && partial + 100 < solid,
+            "a half-cut plate casts about half the shadow");
+        if (!(partial > base + 100 && partial + 100 < solid))
+            std::cerr << "  shadow pixels: none " << base << " clear " << fullyClipped
+                << " half " << partial << " opaque " << solid << '\n';
+    }
+
+    // Texture creation failure falls back without losing the frame.
+    {
+        EditorD3D11TestHooks hooks;
+        hooks.failTextureCreation = true;
+        renderer.SetTestHooks(hooks);
+        renderer.ClearGeometryCache();
+        EditorTextureWorkingSet fresh;
+        fresh.Bind(&fixture.gameData);
+        renderer.BindTextures(&fresh);
+        EditorRenderScene scene;
+        scene.Add(fixture.Instance("checker", 0, 0, 0));
+        renderer.SetScene(scene);
+        Image image;
+        ok &= Check(Settle(renderer, fresh, front, Textured(), &image) &&
+            renderer.Diagnostics().unsupportedTextureSlots == 1 &&
+            Projected(image, front, 0, 0, 0).r > 110,
+            "a refused texture draws the unsupported fallback");
+        renderer.SetTestHooks({});
+        renderer.BindTextures(&textures);
+    }
+
+    // GPU texture budget: the least recently drawn texture is evicted and
+    // reloaded on demand.
+    {
+        EditorD3D11TestHooks hooks;
+        hooks.maximumTextureBytes = 300;  // one 8x8 BGRA texture
+        renderer.SetTestHooks(hooks);
+        Image image;
+        render({fixture.Instance("checker", -1.5f, 0, 0), fixture.Instance("opaquealpha", 1.5f, 0, 0)},
+            Textured(), image, front);
+        render({fixture.Instance("checker", -1.5f, 0, 0)}, Textured(), image, front);
+        ok &= Check(renderer.Diagnostics().texturesResident == 1 &&
+            renderer.Diagnostics().textureGpuBytes <= 300,
+            "textures not drawn this frame are evicted beyond the budget");
+        render({fixture.Instance("opaquealpha", 1.5f, 0, 0)}, Textured(), image, front);
+        ok &= Check(Close(Projected(image, front, 1.5f, 0, 0), 255, 255, 0) &&
+            renderer.Diagnostics().texturedSlots == 1,
+            "an evicted texture reloads when drawn again");
+        renderer.SetTestHooks({});
+    }
+
+    // Resize and full device re-creation keep the textured preview.
+    {
+        Image image;
+        const EditorViewportState small = View(0, 0, -10, 0, 0, 200, 150);
+        ok &= Check(renderer.Resize(200, 150, &reason) &&
+            render({fixture.Instance("checker", 0, 0, 0)}, Textured(), image, small) &&
+            Close(Projected(image, small, -0.5f, 0.5f, 0), 255, 0, 0),
+            "resized targets keep textures");
+        renderer.Shutdown();
+        ok &= Check(textures.Statistics().resident == 0,
+            "releasing the device forgets resident textures");
+        ok &= Check(renderer.InitializeOffscreen(Width, Height, true, &reason),
+            "renderer re-initializes");
+        renderer.Bind(&fixture.registry, &fixture.cache);
+        renderer.BindTextures(&textures);
+        ok &= Check(render({fixture.Instance("checker", 0, 0, 0)}, Textured(), image, front) &&
+            Close(Projected(image, front, -0.5f, 0.5f, 0), 255, 0, 0),
+            "textures reload after device re-creation");
+    }
+
+    // A different game-data root replaces every material and texture.
+    {
+        Image image;
+        fixture.gameData.Configure(fixture.root / "gamedata2");
+        ok &= Check(render({fixture.Instance("checker", 0, 0, 0)}, Textured(), image, front) &&
+            Close(Projected(image, front, -0.5f, 0.5f, 0), 255, 255, 255),
+            "reconfiguring the root reloads textures from the new root");
+        fixture.gameData.Clear();
+        ok &= Check(render({fixture.Instance("checker", 0, 0, 0)}, Textured(), image, front) &&
+            Close(Projected(image, front, -0.5f, 0.5f, 0), 138, 138, 138) &&
+            renderer.Diagnostics().claySlots == 1,
+            "without a game-data root textured slots draw as clay");
+        renderer.BindTextures(nullptr);
+        ok &= Check(render({fixture.Instance("checker", 0, 0, 0)}, Textured(), image, front) &&
+            Close(Projected(image, front, -0.5f, 0.5f, 0), 138, 138, 138),
+            "without a texture source textured slots draw as clay");
+    }
+    renderer.Shutdown();
+    return ok;
+}

@@ -1,6 +1,8 @@
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 
+#include "editor_assets/EditorGameDataRoot.h"
 #include "editor_render/EditorRenderAssetRegistry.h"
+#include "editor_render/EditorTextureWorkingSet.h"
 #include "editor_render/EditorRenderBatch.h"
 #include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_app/EditorStartupTimeline.h"
@@ -36,6 +38,9 @@ constexpr std::size_t MaximumGpuBytes = 512ull * 1024ull * 1024ull;
 constexpr std::size_t MaximumAssetBytes = 128ull * 1024ull * 1024ull;
 constexpr std::size_t MaximumUploadsPerFrame = 4;
 constexpr double UploadMillisecondsBudget = 4.0;
+constexpr std::size_t MaximumTextureBytes = 512ull * 1024ull * 1024ull;
+constexpr std::size_t MaximumTextureUploadsPerFrame = 8;
+constexpr double TextureUploadMillisecondsBudget = 4.0;
 constexpr std::size_t MaximumDrawCalls = 8192;
 constexpr std::size_t MaximumMainInstances = 8192;
 constexpr std::size_t MaximumShadowCasterInstances = 4096;
@@ -67,15 +72,24 @@ cbuffer FrameConstants : register(b0) {
 cbuffer PassConstants : register(b1) {
     float4 passColorOverride;
 };
+// Per material slot.  materialTint.a selects the base color: 0 clay
+// (instance color), 1 texture, 2 flat tint (fallback).  materialParameters:
+// x alpha threshold, y alpha mode (0 opaque, 1 alpha test, 2 blend),
+// z two-sided, w fallback checker.
+cbuffer MaterialConstants : register(b2) {
+    float4 materialTint;
+    float4 materialParameters;
+};
 struct VSInput {
-    float3 position : POSITION; float3 normal : NORMAL;
+    float3 position : POSITION; float3 normal : NORMAL; float2 uv : TEXCOORD0;
     float4 world0 : INSTANCEWORLD0; float4 world1 : INSTANCEWORLD1;
     float4 world2 : INSTANCEWORLD2; float4 world3 : INSTANCEWORLD3;
     float4 normal0 : INSTANCENORMAL0; float4 normal1 : INSTANCENORMAL1;
     float4 normal2 : INSTANCENORMAL2; float4 normal3 : INSTANCENORMAL3;
     float4 instanceColor : INSTANCECOLOR; uint instanceFlags : INSTANCEFLAGS;
 };
-struct VSOutput { float4 position : SV_POSITION; float3 worldNormal : NORMAL; float3 worldPosition : TEXCOORD0; float4 shadowPosition : TEXCOORD1; nointerpolation float4 instanceColor : COLOR0; };
+struct VSOutput { float4 position : SV_POSITION; float3 worldNormal : NORMAL; float3 worldPosition : TEXCOORD0; float4 shadowPosition : TEXCOORD1; float2 uv : TEXCOORD2; nointerpolation float4 instanceColor : COLOR0; nointerpolation float selected : COLOR1; };
+struct ShadowOutput { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 struct OverlayInput { float3 position : POSITION; float4 color : COLOR; };
 struct OverlayOutput { float4 position : SV_POSITION; float4 color : COLOR; };
 struct ScreenInput { float2 position : POSITION; float2 uv : TEXCOORD; };
@@ -89,13 +103,37 @@ VSOutput VSMain(VSInput value) {
     output.worldNormal = normalize(mul(float4(value.normal, 0.0), instanceNormal).xyz);
     output.worldPosition = worldPosition.xyz;
     output.shadowPosition = mul(worldPosition, lightViewProjection);
+    output.uv = value.uv;
     // The wireframe overlay recolors unselected instances only.
     bool overrideColor = passColorOverride.w > 0.5 && (value.instanceFlags & 1u) == 0u;
     output.instanceColor = overrideColor ? float4(passColorOverride.rgb, 1.0) : value.instanceColor;
+    output.selected = (value.instanceFlags & 1u) != 0u ? 1.0 : 0.0;
     return output;
 }
+Texture2D baseTexture : register(t0);
+SamplerState baseSampler : register(s0);
 Texture2D shadowMap : register(t1);
 SamplerComparisonState shadowSampler : register(s1);
+// Base color of a material slot.  Alpha test follows build-1935
+// D3DCMP_GREATER: a texel survives when alpha * 255 > reference, encoded as
+// alpha >= (reference + 0.5) / 255 in materialParameters.x.
+float4 MaterialColor(VSOutput value) {
+    float4 albedo = value.instanceColor;
+    if (materialTint.a > 1.5) albedo = float4(materialTint.rgb, 1.0);
+    else if (materialTint.a > 0.5) albedo = baseTexture.Sample(baseSampler, value.uv);
+    if (materialParameters.y > 0.5 && materialParameters.y < 1.5 && albedo.a < materialParameters.x)
+        discard;
+    if (materialTint.a > 0.5) {
+        if (materialParameters.y < 1.5) albedo.a = 1.0;
+        if (materialParameters.w > 0.5) {
+            float2 cell = floor(value.uv * 8.0);
+            albedo.rgb *= fmod(abs(cell.x + cell.y), 2.0) > 0.5 ? 1.0 : 0.55;
+        }
+        // Selection stays visible on textured surfaces.
+        albedo.rgb = lerp(albedo.rgb, value.instanceColor.rgb, value.selected * 0.35);
+    }
+    return albedo;
+}
 float ShadowFactor(float4 position) {
     float3 projected = position.xyz / max(position.w, 0.00001);
     float2 uv = float2(projected.x * 0.5 + 0.5, -projected.y * 0.5 + 0.5);
@@ -109,13 +147,20 @@ float ShadowFactor(float4 position) {
 float4 PSMain(VSOutput value) : SV_TARGET {
     float3 smoothNormal = normalize(value.worldNormal);
     float3 flatNormal = normalize(cross(ddx(value.worldPosition), ddy(value.worldPosition)));
+    float3 viewDirection = normalize(cameraAndShadow.xyz - value.worldPosition);
+    // Two-sided surfaces light the side facing the camera; the screen-space
+    // geometric normal decides the side, so winding and mirroring do not.
+    if (materialParameters.z > 0.5 &&
+        dot(smoothNormal, flatNormal) * dot(flatNormal, viewDirection) < 0.0)
+        smoothNormal = -smoothNormal;
     if (dot(flatNormal, smoothNormal) < 0.0) flatNormal = -flatNormal;
+    float4 albedo = MaterialColor(value);
     int mode = (int)(specularAndMode.z + 0.5);
     int debugMode = (int)(specularAndMode.w + 0.5);
     float3 normal = mode == 1 || debugMode == 2 ? flatNormal : smoothNormal;
     if (debugMode == 1 || debugMode == 2 || debugMode == 3)
         return float4(normal * 0.5 + 0.5, 1.0);
-    if (mode == 0) return value.instanceColor;
+    if (mode == 0) return albedo;
     float hemisphere = lerp(hemisphereAndWrap.y, hemisphereAndWrap.x,
         saturate(normal.y * 0.5 + 0.5));
     float ndl = dot(normal, -lightDirectionKey.xyz);
@@ -124,7 +169,6 @@ float4 PSMain(VSOutput value) : SV_TARGET {
     float shadow = cameraAndShadow.w > 0.5 ? ShadowFactor(value.shadowPosition) : 1.0;
     diffuse *= shadow;
     float specular = 0.0;
-    float3 viewDirection = normalize(cameraAndShadow.xyz - value.worldPosition);
     float cameraFill = shadowParameters.z * saturate(dot(normal, viewDirection));
     if (specularAndMode.y > 0.5) {
         float3 halfVector = normalize(viewDirection - lightDirectionKey.xyz);
@@ -134,12 +178,19 @@ float4 PSMain(VSOutput value) : SV_TARGET {
     if (debugMode == 4) return float4((hemisphere + cameraFill + diffuse + specular).xxx, 1.0);
     if (debugMode == 5) return float4(hemisphere.xxx, 1.0);
     if (debugMode == 6) return float4(shadow.xxx, 1.0);
-    return float4(saturate(value.instanceColor.rgb * (hemisphere + cameraFill + diffuse) + specular), value.instanceColor.a);
+    return float4(saturate(albedo.rgb * (hemisphere + cameraFill + diffuse) + specular), albedo.a);
 }
 float4 FlatPS(VSOutput value) : SV_TARGET { return value.instanceColor; }
-float4 ShadowVS(VSInput value) : SV_POSITION {
+ShadowOutput ShadowVS(VSInput value) {
+    ShadowOutput output;
     float4x4 instanceWorld=float4x4(value.world0,value.world1,value.world2,value.world3);
-    return mul(mul(float4(value.position, 1.0), instanceWorld), lightViewProjection);
+    output.position = mul(mul(float4(value.position, 1.0), instanceWorld), lightViewProjection);
+    output.uv = value.uv;
+    return output;
+}
+// Alpha-tested casters keep their cutouts in the shadow map.
+void ShadowCutoutPS(ShadowOutput value) {
+    if (baseTexture.Sample(baseSampler, value.uv).a < materialParameters.x) discard;
 }
 OverlayOutput OverlayVS(OverlayInput value) {
     OverlayOutput output;
@@ -170,7 +221,9 @@ struct FrameConstants
     XMFLOAT4 shadowParameters;
 };
 struct PassConstants { XMFLOAT4 colorOverride; };
-struct MeshVertex { EditorGeometryPosition position; EditorGeometryNormal normal; };
+struct MaterialConstants { XMFLOAT4 tint; XMFLOAT4 parameters; };
+struct MeshVertex { EditorGeometryPosition position; EditorGeometryNormal normal; EditorGeometryUv uv; };
+static_assert(sizeof(MeshVertex) == 32, "TEXCOORD0 sits at byte 24 of a 32-byte vertex");
 using InstanceGpuData = EditorRenderInstanceData;
 static_assert(sizeof(InstanceGpuData) == 160, "per-instance stride");
 struct OverlayVertex { XMFLOAT3 position; XMFLOAT4 color; };
@@ -212,6 +265,7 @@ struct FrameSignature
     int width = 0;
     int height = 0;
     bool filledMeshes = false;
+    bool texturedPreview = false;
     bool shadedMeshes = false;
     bool shadows = false;
     bool wireframeOverlay = false;
@@ -232,6 +286,7 @@ struct FrameSignature
             deviceGeneration == other.deviceGeneration &&
             width == other.width && height == other.height &&
             filledMeshes == other.filledMeshes &&
+            texturedPreview == other.texturedPreview &&
             shadedMeshes == other.shadedMeshes && shadows == other.shadows &&
             wireframeOverlay == other.wireframeOverlay &&
             backfaceCulling == other.backfaceCulling &&
@@ -360,11 +415,48 @@ void MergeLabelRegions(std::vector<RECT>& regions)
 class EditorD3D11Renderer::Impl
 {
 public:
+    // How a material slot is drawn this frame.  Settled states stay until
+    // the texture cache or the working set changes (materialEpoch).
+    enum class SlotDisplay : std::uint8_t
+    {
+        Unresolved, Clay, Textured, Pending, MissingTexture, UnsupportedTexture,
+        UnsupportedBlender, NoUv, Unassigned
+    };
+
+    struct GpuTexture
+    {
+        ComPtr<ID3D11ShaderResourceView> view;
+        std::size_t bytes = 0;
+        std::uint64_t lastUsedFrame = 0;
+        bool failed = false;  // device refused the texture; drawn as unsupported
+    };
+
+    // Index range drawn with one material: faces of one surface, split by
+    // whether their mesh has usable UVs.
+    struct MaterialSlot
+    {
+        EditorHistoricalMaterial material;
+        bool assigned = false;
+        bool uvs = false;
+        int category = 0;  // 0 opaque, 1 alpha test, 2 blend
+        UINT startIndex = 0;
+        UINT indexCount = 0;
+        ComPtr<ID3D11Buffer> constants;
+        SlotDisplay display = SlotDisplay::Unresolved;
+        std::size_t epoch = 0;
+        GpuTexture* texture = nullptr;  // element of `textures`, valid for `epoch`
+    };
+
     struct Geometry
     {
         ComPtr<ID3D11Buffer> vertices;
         ComPtr<ID3D11Buffer> indices;
         UINT indexCount = 0;
+        // Slots ordered opaque, alpha test, blend; the opaque prefix
+        // [0, opaqueIndexCount) is one shadow-caster draw.
+        std::vector<MaterialSlot> slots;
+        UINT opaqueIndexCount = 0;
+        UINT casterIndexCount = 0;  // opaque plus alpha-test indices
         std::size_t bytes = 0;
         EditorGeometryNormal normalMinimum{};
         EditorGeometryNormal normalMaximum{};
@@ -480,12 +572,13 @@ public:
     {
         const auto shaderStarted = Clock::now();
         std::string compileReason;
-        ComPtr<ID3DBlob> vs, ps, flatPs, shadowVs, overlayVs, overlayPs,
+        ComPtr<ID3DBlob> vs, ps, flatPs, shadowVs, shadowCutoutPs, overlayVs, overlayPs,
             screenVs, screenPs;
         if (!Compile("VSMain", "vs_4_0", vs, compileReason) ||
             !Compile("PSMain", "ps_4_0", ps, compileReason) ||
             !Compile("FlatPS", "ps_4_0", flatPs, compileReason) ||
             !Compile("ShadowVS", "vs_4_0", shadowVs, compileReason) ||
+            !Compile("ShadowCutoutPS", "ps_4_0", shadowCutoutPs, compileReason) ||
             !Compile("OverlayVS", "vs_4_0", overlayVs, compileReason) ||
             !Compile("OverlayPS", "ps_4_0", overlayPs, compileReason) ||
             !Compile("ScreenVS", "vs_4_0", screenVs, compileReason) ||
@@ -499,7 +592,9 @@ public:
         if (FAILED(device->CreatePixelShader(flatPs->GetBufferPointer(),
                 flatPs->GetBufferSize(), nullptr, &flatPixelShader)) ||
             FAILED(device->CreateVertexShader(shadowVs->GetBufferPointer(),
-                shadowVs->GetBufferSize(), nullptr, &shadowVertexShader)))
+                shadowVs->GetBufferSize(), nullptr, &shadowVertexShader)) ||
+            FAILED(device->CreatePixelShader(shadowCutoutPs->GetBufferPointer(),
+                shadowCutoutPs->GetBufferSize(), nullptr, &shadowCutoutPixelShader)))
             return Fail("D3D11 lighting/shadow shader creation failed.", reason);
         if (FAILED(device->CreateVertexShader(overlayVs->GetBufferPointer(),
                 overlayVs->GetBufferSize(), nullptr, &overlayVertexShader)) ||
@@ -514,12 +609,15 @@ public:
         GetEditorStartupTimeline().RecordOnce(
             EditorStartupPhase::ShaderCreationCompilation,
             Milliseconds(shaderStarted, Clock::now()));
-        // Slot 0: shared mesh geometry.  Slot 1: one InstanceGpuData per
-        // instance (world rows, normal-matrix rows, semantic color, flags).
+        // Slot 0: shared mesh geometry (position, normal, TEXCOORD0).  Slot 1:
+        // one InstanceGpuData per instance (world rows, normal-matrix rows,
+        // semantic color, flags).
         const D3D11_INPUT_ELEMENT_DESC input[] = {{"POSITION", 0,
             DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
             D3D11_INPUT_PER_VERTEX_DATA, 0}, {"NORMAL", 0,
             DXGI_FORMAT_R32G32B32_FLOAT, 0, 12,
+            D3D11_INPUT_PER_VERTEX_DATA, 0}, {"TEXCOORD", 0,
+            DXGI_FORMAT_R32G32_FLOAT, 0, 24,
             D3D11_INPUT_PER_VERTEX_DATA, 0},
             {"INSTANCEWORLD",0,DXGI_FORMAT_R32G32B32A32_FLOAT,1,0,D3D11_INPUT_PER_INSTANCE_DATA,1},
             {"INSTANCEWORLD",1,DXGI_FORMAT_R32G32B32A32_FLOAT,1,16,D3D11_INPUT_PER_INSTANCE_DATA,1},
@@ -589,6 +687,12 @@ public:
         passData.pSysMem=&wirePass;
         if(FAILED(device->CreateBuffer(&buffer,&passData,&wirePassConstants)))
             return Fail("D3D11 wireframe pass constant-buffer creation failed.",reason);
+        // Shared clay material: instance color, opaque, no checker.
+        const MaterialConstants clay{{0.0f,0.0f,0.0f,0.0f},{0.0f,0.0f,0.0f,0.0f}};
+        buffer.ByteWidth=sizeof(MaterialConstants);
+        passData.pSysMem=&clay;
+        if(FAILED(device->CreateBuffer(&buffer,&passData,&clayMaterialConstants)))
+            return Fail("D3D11 material constant-buffer creation failed.",reason);
         D3D11_DEPTH_STENCIL_DESC depth{};
         depth.DepthEnable = TRUE; depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
         depth.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
@@ -617,6 +721,12 @@ public:
         sampler.MaxLOD=D3D11_FLOAT32_MAX;
         if(FAILED(device->CreateSamplerState(&sampler,&labelSampler)))
             return Fail("D3D11 label sampler creation failed.",reason);
+        // Surface textures repeat like the historical D3DTADDRESS_WRAP stages.
+        sampler.Filter=D3D11_FILTER_ANISOTROPIC;
+        sampler.MaxAnisotropy=8;
+        sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D11_TEXTURE_ADDRESS_WRAP;
+        if(FAILED(device->CreateSamplerState(&sampler,&materialSampler)))
+            return Fail("D3D11 material sampler creation failed.",reason);
         D3D11_SAMPLER_DESC shadowSamplerDescriptor{};
         shadowSamplerDescriptor.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
         shadowSamplerDescriptor.AddressU = shadowSamplerDescriptor.AddressV =
@@ -765,6 +875,9 @@ public:
     void Shutdown()
     {
         geometry.clear(); gpuBytes = 0;
+        ClearTextures();
+        materialSampler.Reset(); clayMaterialConstants.Reset();
+        shadowCutoutPixelShader.Reset();
         if (context) context->ClearState();
         for (GpuTimer& timer : gpuTimers) timer = {};
         gpuTimingAvailable = false; gpuTimerIndex = 0; lastGpu = {};
@@ -811,6 +924,35 @@ public:
 
     void ClearGeometry() { geometry.clear(); gpuBytes = 0; }
 
+    void BindTextures(EditorTextureWorkingSet* value)
+    {
+        if (value == textureSet) return;
+        ClearTextures();
+        textureSet = value;
+        // Material slots were resolved against the previous root.
+        ClearGeometry();
+        materialRootGeneration = CurrentRootGeneration();
+    }
+
+    std::size_t CurrentRootGeneration() const
+    {
+        return textureSet && textureSet->Root() ? textureSet->Root()->Generation() : 0;
+    }
+
+    void ClearTextures()
+    {
+        textures.clear();
+        textureBytes = 0;
+        ++materialEpoch;
+        if (textureSet) textureSet->MarkAllEvicted();
+    }
+
+    EditorHistoricalMaterial ResolveMaterial(const EditorHistoricalSurface& surface) const
+    {
+        if (textureSet && textureSet->Root()) return textureSet->Root()->ResolveMaterial(surface);
+        return ResolveEditorHistoricalMaterial(surface, nullptr);
+    }
+
     bool Upload(const std::string& assetId, const EditorStaticAssetGeometry& source)
     {
         const auto uploadStarted = Clock::now();
@@ -819,38 +961,110 @@ public:
         if (source.normalGenerationFailures != 0)
             ++diagnostics.failedNormalAssets;
         std::vector<MeshVertex> vertices;
-        std::vector<std::uint32_t> indices;
         vertices.reserve(source.totalVertices);
-        indices.reserve(source.totalTriangles * 3);
+        // Faces grouped by (surface, mesh has UVs); EditorUnassignedSurface
+        // collects faces no SFACE record assigns.
+        std::vector<std::pair<std::uint64_t, std::vector<std::uint32_t>>> groups;
+        std::uint64_t lastKey = ~std::uint64_t{0};
+        std::size_t lastGroup = 0;
+        const auto group = [&](std::uint32_t surface, bool uvs) -> std::vector<std::uint32_t>&
+        {
+            // Faces of one surface are usually contiguous.
+            const std::uint64_t key = (static_cast<std::uint64_t>(surface) << 1) | (uvs ? 1u : 0u);
+            if (key == lastKey) return groups[lastGroup].second;
+            lastKey = key;
+            for (lastGroup = 0; lastGroup < groups.size(); ++lastGroup)
+                if (groups[lastGroup].first == key) return groups[lastGroup].second;
+            groups.emplace_back(key, std::vector<std::uint32_t>());
+            return groups.back().second;
+        };
         for (const auto& mesh : source.meshes)
         {
             const std::uint32_t base = static_cast<std::uint32_t>(vertices.size());
+            const bool uvs = mesh.uvStatus == EditorMeshUvStatus::Available &&
+                !mesh.buffer.cornerUvs.empty() && !mesh.buffer.renderVertices.empty();
             if (!mesh.buffer.renderVertices.empty())
             {
                 for (const auto& vertex : mesh.buffer.renderVertices)
-                    vertices.push_back({vertex.position, vertex.normal});
+                    vertices.push_back({vertex.position, vertex.normal, vertex.uv});
             }
             else for (std::size_t i = 0; i < mesh.buffer.positions.size(); ++i)
             {
                 const EditorGeometryNormal normal = i < mesh.buffer.normals.size()
                     ? mesh.buffer.normals[i] : EditorGeometryNormal{0.0f, 1.0f, 0.0f};
-                vertices.push_back({mesh.buffer.positions[i], normal});
+                vertices.push_back({mesh.buffer.positions[i], normal, {}});
             }
             const auto& triangles = mesh.buffer.renderTriangles.empty()
                 ? mesh.buffer.triangles : mesh.buffer.renderTriangles;
-            for (const auto& triangle : triangles)
+            for (std::size_t face = 0; face < triangles.size(); ++face)
             {
+                std::uint32_t surface = face < mesh.faceSurfaces.size() ?
+                    mesh.faceSurfaces[face] : EditorUnassignedSurface;
+                if (surface >= source.surfaces.size()) surface = EditorUnassignedSurface;
+                auto& indices = group(surface, uvs);
+                const auto& triangle = triangles[face];
                 indices.push_back(base + triangle.a);
                 indices.push_back(base + triangle.b);
                 indices.push_back(base + triangle.c);
             }
         }
+        Geometry resource;
+        for (const auto& entry : groups)
+        {
+            MaterialSlot slot;
+            const std::uint32_t surface = static_cast<std::uint32_t>(entry.first >> 1);
+            slot.uvs = (entry.first & 1u) != 0;
+            slot.assigned = surface != EditorUnassignedSurface;
+            if (slot.assigned) slot.material = ResolveMaterial(source.surfaces[surface]);
+            // Cutouts and blending need UVs to sample alpha.
+            const auto mode = slot.material.alphaMode;
+            slot.category = !slot.assigned || !slot.uvs ? 0 :
+                mode == EditorMaterialAlphaMode::AlphaTest ||
+                mode == EditorMaterialAlphaMode::AlphaTestBlend ? 1 :
+                mode == EditorMaterialAlphaMode::Blend ? 2 : 0;
+            slot.indexCount = static_cast<UINT>(entry.second.size());
+            resource.slots.push_back(std::move(slot));
+        }
+        std::vector<std::size_t> order(groups.size());
+        for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b)
+        {
+            if (resource.slots[a].category != resource.slots[b].category)
+                return resource.slots[a].category < resource.slots[b].category;
+            return groups[a].first < groups[b].first;
+        });
+        std::vector<std::uint32_t> indices;
+        indices.reserve(source.totalTriangles * 3);
+        std::vector<MaterialSlot> ordered;
+        ordered.reserve(order.size());
+        for (std::size_t index : order)
+        {
+            MaterialSlot slot = std::move(resource.slots[index]);
+            slot.startIndex = static_cast<UINT>(indices.size());
+            indices.insert(indices.end(), groups[index].second.begin(), groups[index].second.end());
+            if (slot.category == 0) resource.opaqueIndexCount = static_cast<UINT>(indices.size());
+            if (slot.category <= 1) resource.casterIndexCount = static_cast<UINT>(indices.size());
+            ordered.push_back(std::move(slot));
+        }
+        resource.slots = std::move(ordered);
         const std::size_t bytes = vertices.size() * sizeof(MeshVertex) +
-            indices.size() * sizeof(std::uint32_t);
+            indices.size() * sizeof(std::uint32_t) +
+            resource.slots.size() * sizeof(MaterialConstants);
         if (vertices.empty() || indices.empty() || bytes > MaximumAssetBytes ||
             bytes > MaximumGpuBytes - gpuBytes) return false;
-        Geometry resource; resource.bytes = bytes;
+        resource.bytes = bytes;
         resource.indexCount = static_cast<UINT>(indices.size());
+        {
+            D3D11_BUFFER_DESC constants{};
+            constants.ByteWidth = sizeof(MaterialConstants);
+            constants.Usage = D3D11_USAGE_DEFAULT;
+            constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            const MaterialConstants clay{};
+            D3D11_SUBRESOURCE_DATA initial{&clay, 0, 0};
+            for (MaterialSlot& slot : resource.slots)
+                if (FAILED(device->CreateBuffer(&constants, &initial, &slot.constants)))
+                    return false;
+        }
         D3D11_BUFFER_DESC descriptor{};
         descriptor.Usage = D3D11_USAGE_IMMUTABLE;
         descriptor.ByteWidth = static_cast<UINT>(vertices.size() * sizeof(MeshVertex));
@@ -933,6 +1147,258 @@ public:
         if (cpu && Upload(assetId, *cpu)) ++diagnostics.uploadsThisFrame;
     }
 
+    static DXGI_FORMAT TextureFormat(EditorTextureFormat format)
+    {
+        switch (format)
+        {
+        case EditorTextureFormat::BC1: return DXGI_FORMAT_BC1_UNORM;
+        case EditorTextureFormat::BC2: return DXGI_FORMAT_BC2_UNORM;
+        case EditorTextureFormat::BC3: return DXGI_FORMAT_BC3_UNORM;
+        case EditorTextureFormat::BGRA8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        }
+        return DXGI_FORMAT_UNKNOWN;
+    }
+
+    // Immutable texture with every decoded mip level.  Texels stay in the
+    // DDS's own encoding (no sRGB conversion), as the historical renderer
+    // sampled them.
+    bool CreateTexture(const EditorDdsTexture& texture, GpuTexture& gpu)
+    {
+        if (testHooks.failTextureCreation || texture.mips.empty() || texture.bytes.empty())
+            return false;
+        D3D11_TEXTURE2D_DESC descriptor{};
+        descriptor.Width = texture.width;
+        descriptor.Height = texture.height;
+        descriptor.MipLevels = static_cast<UINT>(texture.mips.size());
+        descriptor.ArraySize = 1;
+        descriptor.Format = TextureFormat(texture.format);
+        descriptor.SampleDesc.Count = 1;
+        descriptor.Usage = D3D11_USAGE_IMMUTABLE;
+        descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        std::vector<D3D11_SUBRESOURCE_DATA> data(texture.mips.size());
+        for (std::size_t level = 0; level < texture.mips.size(); ++level)
+        {
+            const EditorTextureMip& mip = texture.mips[level];
+            if (mip.offset + mip.size > texture.bytes.size()) return false;
+            data[level] = {texture.bytes.data() + mip.offset, mip.rowPitch,
+                static_cast<UINT>(mip.size)};
+        }
+        ComPtr<ID3D11Texture2D> resource;
+        if (FAILED(device->CreateTexture2D(&descriptor, data.data(), &resource)) ||
+            FAILED(device->CreateShaderResourceView(resource.Get(), nullptr, &gpu.view)))
+            return false;
+        gpu.bytes = texture.MemoryBytes();
+        return true;
+    }
+
+    bool TextureUploadBudgetAvailable() const
+    {
+        if (diagnostics.textureUploadsThisFrame >= MaximumTextureUploadsPerFrame) return false;
+        return diagnostics.textureUploadsThisFrame == 0 ||
+            Milliseconds(textureUploadStarted, Clock::now()) < TextureUploadMillisecondsBudget;
+    }
+
+    MaterialConstants SlotConstants(const MaterialSlot& slot, SlotDisplay display) const
+    {
+        MaterialConstants constants{};
+        const float twoSided = slot.material.twoSided ? 1.0f : 0.0f;
+        const float checker = slot.uvs ? 1.0f : 0.0f;
+        constants.parameters = {0.0f, 0.0f, twoSided, 0.0f};
+        switch (display)
+        {
+        case SlotDisplay::Textured:
+            constants.tint = {0.0f, 0.0f, 0.0f, 1.0f};
+            constants.parameters.x = slot.material.alphaReference + 0.5f / 255.0f;
+            constants.parameters.y = static_cast<float>(slot.category);
+            break;
+        case SlotDisplay::MissingTexture:
+            constants.tint = {0.85f, 0.25f, 0.75f, 2.0f}; constants.parameters.w = checker; break;
+        case SlotDisplay::UnsupportedTexture:
+            constants.tint = {0.95f, 0.55f, 0.15f, 2.0f}; constants.parameters.w = checker; break;
+        case SlotDisplay::UnsupportedBlender:
+            constants.tint = {0.2f, 0.75f, 0.85f, 2.0f}; constants.parameters.w = checker; break;
+        case SlotDisplay::NoUv:
+            constants.tint = {0.85f, 0.8f, 0.3f, 2.0f}; break;
+        case SlotDisplay::Unassigned:
+            constants.tint = {0.4f, 0.4f, 0.43f, 2.0f}; break;
+        default: break;  // clay and pending use the instance color
+        }
+        return constants;
+    }
+
+    // Decides how a slot draws this frame, requesting or uploading its
+    // texture when needed.  Settled slots return immediately until the
+    // texture cache changes.
+    void ResolveSlot(MaterialSlot& slot, bool selected, std::uint32_t rank)
+    {
+        if (slot.epoch == materialEpoch && slot.display != SlotDisplay::Pending &&
+            slot.display != SlotDisplay::Unresolved)
+        {
+            if (slot.display == SlotDisplay::Textured) slot.texture->lastUsedFrame = frameIndex;
+            return;
+        }
+        const EditorHistoricalMaterial& material = slot.material;
+        SlotDisplay display = SlotDisplay::Pending;
+        slot.texture = nullptr;
+        if (!slot.assigned) display = SlotDisplay::Unassigned;
+        else if (material.status == EditorMaterialStatus::MissingTexture ||
+            material.status == EditorMaterialStatus::InvalidTexture)
+            display = SlotDisplay::MissingTexture;
+        else if (material.alphaMode == EditorMaterialAlphaMode::Unsupported)
+            display = SlotDisplay::UnsupportedBlender;
+        else if (!slot.uvs) display = SlotDisplay::NoUv;
+        else if (!textureSet) display = SlotDisplay::Clay;
+        else if (const auto found = textures.find(material.textureId); found != textures.end())
+        {
+            display = found->second.failed ? SlotDisplay::UnsupportedTexture : SlotDisplay::Textured;
+            if (!found->second.failed) slot.texture = &found->second;
+        }
+        else
+        {
+            const EditorTextureRecord* record = textureSet->Find(material.textureId);
+            if (!record || record->state == EditorTextureState::Queued)
+            {
+                textureSet->Request(material.textureId, selected, rank);
+                record = textureSet->Find(material.textureId);
+            }
+            if (record && record->state == EditorTextureState::Resident)
+            {
+                // The working set believes a GPU copy exists that this
+                // renderer no longer has: load it again.
+                textureSet->MarkEvicted(material.textureId);
+                textureSet->Request(material.textureId, selected, rank);
+                record = textureSet->Find(material.textureId);
+            }
+            switch (record ? record->state : EditorTextureState::Queued)
+            {
+            case EditorTextureState::Ready:
+                if (TextureUploadBudgetAvailable())
+                {
+                    const auto uploadStarted = Clock::now();
+                    GpuTexture gpu;
+                    gpu.lastUsedFrame = frameIndex;
+                    gpu.failed = !CreateTexture(record->texture, gpu);
+                    if (gpu.failed) ++diagnostics.textureUploadFailures;
+                    else { textureBytes += gpu.bytes; ++diagnostics.textureUploadsThisFrame; }
+                    diagnostics.textureUploadMilliseconds += Milliseconds(uploadStarted, Clock::now());
+                    auto& stored = textures[material.textureId] = std::move(gpu);
+                    textureSet->MarkResident(material.textureId);
+                    display = stored.failed ? SlotDisplay::UnsupportedTexture : SlotDisplay::Textured;
+                    if (!stored.failed) slot.texture = &stored;
+                }
+                break;
+            case EditorTextureState::Missing:
+            case EditorTextureState::Ambiguous:
+            case EditorTextureState::InvalidReference:
+                display = SlotDisplay::MissingTexture; break;
+            case EditorTextureState::Unsupported:
+            case EditorTextureState::Malformed:
+                display = SlotDisplay::UnsupportedTexture; break;
+            case EditorTextureState::Unavailable:
+                display = SlotDisplay::Clay; break;
+            default: break;
+            }
+        }
+        if (display != slot.display)
+        {
+            const MaterialConstants constants = SlotConstants(slot, display);
+            context->UpdateSubresource(slot.constants.Get(), 0, nullptr, &constants, 0, 0);
+            ++diagnostics.materialConstantUpdates;
+        }
+        slot.display = display;
+        slot.epoch = materialEpoch;
+    }
+
+    struct BoundState
+    {
+        ID3D11RasterizerState* rasterizer = nullptr;
+        ID3D11Buffer* material = nullptr;
+        ID3D11ShaderResourceView* view = nullptr;
+        ID3D11PixelShader* pixelShader = nullptr;
+    };
+
+    ID3D11RasterizerState* BatchRasterizer(const EditorRenderBatch& batch) const
+    {
+        return batch.key.cullMode == EditorRenderCullMode::None ? solidNoCull.Get() :
+            batch.key.cullMode == EditorRenderCullMode::BackMirrored ?
+                solidCullMirrored.Get() : solidCull.Get();
+    }
+
+    // Binds a slot's material constants, texture and culling.  Two-sided
+    // surfaces (CSurface sf2Sided) are never culled.  A null `rasterizer`
+    // keeps the current one (shadow pass).
+    void BindSlot(const MaterialSlot& slot, ID3D11RasterizerState* rasterizer,
+        BoundState& bound)
+    {
+        ID3D11RasterizerState* wanted = !rasterizer ? nullptr :
+            slot.material.twoSided ? solidNoCull.Get() : rasterizer;
+        if (wanted && wanted != bound.rasterizer)
+        { context->RSSetState(wanted); bound.rasterizer = wanted; }
+        ID3D11Buffer* constants = slot.constants.Get();
+        if (constants != bound.material)
+        {
+            context->PSSetConstantBuffers(2, 1, &constants);
+            bound.material = constants;
+            ++diagnostics.materialBinds;
+        }
+        ID3D11ShaderResourceView* view = slot.display == SlotDisplay::Textured &&
+            slot.texture ? slot.texture->view.Get() : nullptr;
+        if (view != bound.view)
+        {
+            context->PSSetShaderResources(0, 1, &view);
+            bound.view = view;
+            if (view) ++diagnostics.textureBinds;
+        }
+    }
+
+    // Per-frame counts of drawn slots by how they were drawn.
+    void CountSlots(const Geometry& resource, bool blendPass)
+    {
+        for (const MaterialSlot& slot : resource.slots)
+        {
+            if ((slot.category == 2) != blendPass) continue;
+            switch (slot.display)
+            {
+            case SlotDisplay::Textured: ++diagnostics.texturedSlots; break;
+            case SlotDisplay::MissingTexture: ++diagnostics.missingTextureSlots; break;
+            case SlotDisplay::UnsupportedTexture: ++diagnostics.unsupportedTextureSlots; break;
+            case SlotDisplay::UnsupportedBlender: ++diagnostics.unsupportedMaterialSlots; break;
+            case SlotDisplay::NoUv: ++diagnostics.noUvSlots; break;
+            case SlotDisplay::Unassigned: ++diagnostics.unassignedSlots; break;
+            case SlotDisplay::Pending: ++diagnostics.pendingTextureSlots; break;
+            default: ++diagnostics.claySlots; break;
+            }
+            if (slot.category == 1) ++diagnostics.alphaTestSlots;
+            if (slot.category == 2) ++diagnostics.blendSlots;
+            if (slot.material.twoSided) ++diagnostics.twoSidedSlots;
+        }
+    }
+
+    // Least recently drawn textures beyond the budget are released; their
+    // working-set records are forgotten so a later request reloads them.
+    void EvictTextures()
+    {
+        const std::size_t budget = testHooks.maximumTextureBytes != 0 ?
+            testHooks.maximumTextureBytes : MaximumTextureBytes;
+        if (textureBytes <= budget) return;
+        std::vector<std::pair<std::uint64_t, std::string>> candidates;
+        for (const auto& entry : textures)
+            if (entry.second.lastUsedFrame < frameIndex)
+                candidates.emplace_back(entry.second.lastUsedFrame, entry.first);
+        std::sort(candidates.begin(), candidates.end());
+        for (const auto& candidate : candidates)
+        {
+            if (textureBytes <= budget) break;
+            const auto found = textures.find(candidate.second);
+            textureBytes -= found->second.bytes;
+            textures.erase(found);
+            if (textureSet) textureSet->MarkEvicted(candidate.second);
+            ++diagnostics.textureEvictions;
+        }
+        // Slots may point at erased textures.
+        if (diagnostics.textureEvictions != 0) ++materialEpoch;
+    }
+
     std::size_t InstanceCapacityLimit() const
     {
         return testHooks.maximumInstanceCapacity != 0 ?
@@ -998,26 +1464,34 @@ public:
         return true;
     }
 
-    // Draws `count` instances of `batch` starting at `first`.  The bulk path
-    // offsets StartInstanceLocation; the fallback path maps the fixed chunk
-    // buffer once per chunk (chunk size 1 reproduces per-object submission).
-    // `draws` receives the number of API draw calls issued.
-    bool DrawBatchInstances(const Geometry& resource,
+    // Draws `count` instances of `batch` for each index range that `range`
+    // accepts (it binds that range's state and returns start and count).
+    // The bulk path offsets StartInstanceLocation; the fallback path maps the
+    // fixed chunk buffer once per chunk (chunk size 1 reproduces per-object
+    // submission) and draws every range from it.  `draws` receives the
+    // number of API draw calls issued.
+    template <typename Range>
+    bool DrawBatchRanges(const Geometry& resource,
         const EditorRenderBatchCollection& collection, const EditorRenderBatch& batch,
         std::size_t count, UINT bulkBase, bool bulk, std::size_t chunkSize,
-        std::size_t& draws)
+        std::size_t rangeCount, Range&& range, std::size_t& draws)
     {
         draws = 0;
         const UINT strides[] = {sizeof(MeshVertex), sizeof(InstanceGpuData)};
         const UINT offsets[] = {0, 0};
+        UINT start = 0, indexCount = 0;
         if (bulk)
         {
             ID3D11Buffer* buffers[] = {resource.vertices.Get(), instanceBuffer.Get()};
             context->IASetVertexBuffers(0, 2, buffers, strides, offsets);
             context->IASetIndexBuffer(resource.indices.Get(), DXGI_FORMAT_R32_UINT, 0);
-            context->DrawIndexedInstanced(resource.indexCount, static_cast<UINT>(count),
-                0, 0, bulkBase + batch.firstInstance);
-            draws = 1;
+            for (std::size_t index = 0; index < rangeCount; ++index)
+            {
+                if (!range(index, start, indexCount) || indexCount == 0) continue;
+                context->DrawIndexedInstanced(indexCount, static_cast<UINT>(count),
+                    start, 0, bulkBase + batch.firstInstance);
+                ++draws;
+            }
             return true;
         }
         ID3D11Buffer* buffers[] = {resource.vertices.Get(), chunkInstanceBuffer.Get()};
@@ -1036,11 +1510,25 @@ public:
             ++diagnostics.instanceMaps;
             ++diagnostics.instanceFallbackChunks;
             diagnostics.instanceBufferBytesUpdated += chunk * sizeof(InstanceGpuData);
-            context->DrawIndexedInstanced(resource.indexCount, static_cast<UINT>(chunk),
-                0, 0, 0);
-            ++draws;
+            for (std::size_t index = 0; index < rangeCount; ++index)
+            {
+                if (!range(index, start, indexCount) || indexCount == 0) continue;
+                context->DrawIndexedInstanced(indexCount, static_cast<UINT>(chunk),
+                    start, 0, 0);
+                ++draws;
+            }
         }
         return true;
+    }
+
+    bool DrawBatchInstances(const Geometry& resource,
+        const EditorRenderBatchCollection& collection, const EditorRenderBatch& batch,
+        std::size_t count, UINT bulkBase, bool bulk, std::size_t chunkSize,
+        std::size_t& draws)
+    {
+        return DrawBatchRanges(resource, collection, batch, count, bulkBase, bulk,
+            chunkSize, 1, [&](std::size_t, UINT& start, UINT& indexCount)
+            { start = 0; indexCount = resource.indexCount; return true; }, draws);
     }
 
     void DrawOverlayLines(const EditorRenderOverlayBatch& overlay,
@@ -1218,7 +1706,21 @@ public:
         diagnostics.status = status;
         diagnostics.submissionMode = options.submissionMode;
         diagnostics.workingSetAssets = workingSet.Statistics().uniqueAssets;
-        diagnostics.normalInputLayout="stride=24 POSITION@0 NORMAL@12; instance stride=160 @slot1";
+        diagnostics.normalInputLayout="stride=32 POSITION@0 NORMAL@12 TEXCOORD0@24; instance stride=160 @slot1";
+        diagnostics.texturedPreview = options.texturedPreview;
+        ++frameIndex;
+        // A different game-data root changes every material and texture.
+        if (CurrentRootGeneration() != materialRootGeneration)
+        {
+            ClearTextures();
+            ClearGeometry();
+            materialRootGeneration = CurrentRootGeneration();
+        }
+        if (textureSet && textureSet->Generation() != textureSetGeneration)
+        {
+            textureSetGeneration = textureSet->Generation();
+            ++materialEpoch;
+        }
         diagnostics.residentAssets = geometry.size(); diagnostics.gpuBytes = gpuBytes;
         const auto& recordStatistics = records.Statistics();
         diagnostics.totalSceneInstances = recordStatistics.sceneInstances;
@@ -1367,6 +1869,36 @@ public:
         }
         diagnostics.geometryUploadMilliseconds = Milliseconds(uploadPhaseStarted, Clock::now());
 
+        // Textured preview: settle every visible material slot (selected and
+        // nearest batches first), then alpha-tested shadow casters.  Texture
+        // requests carry that order as their priority; uploads have their own
+        // per-frame budget.
+        const bool textured = options.texturedPreview && options.filledMeshes;
+        textureUploadStarted = Clock::now();
+        if (textured)
+        {
+            std::uint32_t rank = 0;
+            for (const EditorRenderBatch& batch : mainBatches.batches)
+            {
+                ++rank;
+                const auto found = geometry.find(records.AssetId(batch.key.assetSlot));
+                if (found == geometry.end()) continue;
+                for (MaterialSlot& slot : found->second.slots)
+                    ResolveSlot(slot, batch.containsSelected, rank);
+            }
+            if (useShadows)
+                for (const EditorRenderBatch& batch : shadowBatches.batches)
+                {
+                    ++rank;
+                    const auto found = geometry.find(records.AssetId(batch.key.assetSlot));
+                    if (found == geometry.end()) continue;
+                    for (MaterialSlot& slot : found->second.slots)
+                        if (slot.category == 1) ResolveSlot(slot, false, rank);
+                }
+        }
+        ID3D11SamplerState* materialState = materialSampler.Get();
+        context->PSSetSamplers(0, 1, &materialState);
+
         const bool perObject =
             options.submissionMode == EditorD3D11SubmissionMode::PerObjectDiagnostic;
         const auto instanceStarted = Clock::now();
@@ -1395,6 +1927,8 @@ public:
             context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context->VSSetShader(shadowVertexShader.Get(), nullptr, 0);
             context->PSSetShader(nullptr, nullptr, 0);
+            BoundState shadowBound;
+            shadowBound.rasterizer = shadowRasterizer.Get();
             diagnostics.shadowReceivers=mainBatches.records.size();
             const auto shadowSubmitStarted=Clock::now();
             std::size_t shadowBatchesDrawn=0;
@@ -1409,10 +1943,15 @@ public:
                 const auto found = geometry.find(records.AssetId(batch.key.assetSlot));
                 if (found == geometry.end()) continue;
                 const Geometry& resource = found->second;
+                // Textured: blended surfaces cast no shadow; alpha-tested
+                // ones cast their cutouts once their texture is resident.
+                const UINT casterIndices = textured ? resource.casterIndexCount :
+                    resource.indexCount;
+                if (casterIndices == 0) continue;
                 // Batches are priority ordered and instances inside a batch
                 // are nearest-first, so the triangle budget trims far casters.
                 const std::size_t triangles=(std::max)(std::size_t{1},
-                    static_cast<std::size_t>(resource.indexCount/3));
+                    static_cast<std::size_t>(casterIndices/3));
                 const std::size_t remaining=MaximumShadowTriangles-
                     diagnostics.shadowTrianglesSubmitted;
                 const std::size_t count=(std::min)(
@@ -1420,8 +1959,34 @@ public:
                 diagnostics.shadowInstancesSkipped+=batch.instanceCount-count;
                 if(count==0){++diagnostics.shadowBatchesSkipped;continue;}
                 std::size_t draws=0;
-                const bool drawn=DrawBatchInstances(resource,shadowBatches,batch,count,
-                    shadowInstanceBase,bulk,chunkSize,draws);
+                const bool drawn = !textured ?
+                    DrawBatchInstances(resource,shadowBatches,batch,count,
+                        shadowInstanceBase,bulk,chunkSize,draws) :
+                    DrawBatchRanges(resource,shadowBatches,batch,count,shadowInstanceBase,
+                        bulk,chunkSize,resource.slots.size()+1,
+                        [&](std::size_t index, UINT& first, UINT& indexCount)
+                        {
+                            ID3D11PixelShader* wanted = nullptr;
+                            if (index == 0) { first = 0; indexCount = resource.opaqueIndexCount; }
+                            else
+                            {
+                                const MaterialSlot& slot = resource.slots[index - 1];
+                                if (slot.category != 1) return false;
+                                first = slot.startIndex; indexCount = slot.indexCount;
+                                if (slot.display == SlotDisplay::Textured)
+                                {
+                                    wanted = shadowCutoutPixelShader.Get();
+                                    BindSlot(slot, nullptr, shadowBound);
+                                    ++diagnostics.shadowCutoutDraws;
+                                }
+                            }
+                            if (wanted != shadowBound.pixelShader)
+                            {
+                                context->PSSetShader(wanted, nullptr, 0);
+                                shadowBound.pixelShader = wanted;
+                            }
+                            return true;
+                        }, draws);
                 diagnostics.shadowDrawCalls+=draws;
                 if(!drawn) { ++diagnostics.instanceBufferFailures; continue; }
                 ++shadowBatchesDrawn;
@@ -1446,16 +2011,26 @@ public:
         context->PSSetShaderResources(1, 1, &shadowView);
         context->PSSetSamplers(1, 1, &shadowState);
 
+        // Blended slots are drawn after every opaque and cutout slot, far
+        // batches first, without depth writes.
+        std::vector<std::pair<std::size_t, Geometry*>>& blendBatches = blendScratch;
+        blendBatches.clear();
         auto drawPass = [&](bool wireframe)
         {
             ID3D11Buffer* pass[] = {wireframe ? wirePassConstants.Get() :
                 solidPassConstants.Get()};
             context->VSSetConstantBuffers(1, 1, pass);
-            ID3D11RasterizerState* boundState = nullptr;
+            BoundState bound;
+            bound.material = clayMaterialConstants.Get();
+            context->PSSetConstantBuffers(2, 1, &bound.material);
+            context->PSSetShaderResources(0, 1, &bound.view);
+            const bool materials = textured && !wireframe;
+            ID3D11RasterizerState*& boundState = bound.rasterizer;
             const auto submitStarted=Clock::now();
             std::size_t batchesDrawn = 0;
-            for (const EditorRenderBatch& batch : mainBatches.batches)
+            for (std::size_t batchIndex = 0; batchIndex < mainBatches.batches.size(); ++batchIndex)
             {
+                const EditorRenderBatch& batch = mainBatches.batches[batchIndex];
                 if (batchesDrawn >= MaximumDrawCalls) break;
                 const std::string& assetId = records.AssetId(batch.key.assetSlot);
                 const auto found = geometry.find(assetId);
@@ -1484,14 +2059,33 @@ public:
                     diagnostics.selectedNormalAverage=resource.normalAverage;
                 }
                 ID3D11RasterizerState* wanted = wireframe ? wireNoCull.Get() :
-                    batch.key.cullMode == EditorRenderCullMode::None ? solidNoCull.Get() :
-                    batch.key.cullMode == EditorRenderCullMode::BackMirrored ?
-                        solidCullMirrored.Get() : solidCull.Get();
-                if (wanted != boundState)
-                { context->RSSetState(wanted); boundState = wanted; }
+                    BatchRasterizer(batch);
                 std::size_t draws = 0;
-                const bool drawn = DrawBatchInstances(resource, mainBatches, batch,
-                    batch.instanceCount, 0, bulk, chunkSize, draws);
+                bool drawn = false;
+                if (!materials)
+                {
+                    if (wanted != boundState)
+                    { context->RSSetState(wanted); boundState = wanted; }
+                    drawn = DrawBatchInstances(resource, mainBatches, batch,
+                        batch.instanceCount, 0, bulk, chunkSize, draws);
+                }
+                else
+                {
+                    bool blended = false;
+                    drawn = DrawBatchRanges(resource, mainBatches, batch,
+                        batch.instanceCount, 0, bulk, chunkSize, resource.slots.size(),
+                        [&](std::size_t index, UINT& first, UINT& indexCount)
+                        {
+                            const MaterialSlot& slot = resource.slots[index];
+                            if (slot.category == 2) { blended = true; return false; }
+                            BindSlot(slot, wanted, bound);
+                            first = slot.startIndex; indexCount = slot.indexCount;
+                            return true;
+                        }, draws);
+                    diagnostics.materialDraws += draws;
+                    if (drawn) CountSlots(resource, false);
+                    if (blended) blendBatches.emplace_back(batchIndex, &resource);
+                }
                 diagnostics.drawCalls += draws;
                 if (!wireframe) diagnostics.mainInstancedDrawCalls += draws;
                 if (!drawn)
@@ -1515,6 +2109,46 @@ public:
             else diagnostics.mainSubmissionMilliseconds = elapsed;
         };
         if (options.filledMeshes) drawPass(false);
+        if (!blendBatches.empty())
+        {
+            const auto blendStarted = Clock::now();
+            std::stable_sort(blendBatches.begin(), blendBatches.end(),
+                [&](const auto& a, const auto& b)
+                {
+                    return mainBatches.batches[a.first].nearestDistance >
+                        mainBatches.batches[b.first].nearestDistance;
+                });
+            const float blendFactor[4]{};
+            context->OMSetDepthStencilState(depthReadState.Get(), 0);
+            context->OMSetBlendState(alphaBlend.Get(), blendFactor, 0xffffffffu);
+            BoundState bound;
+            for (const auto& entry : blendBatches)
+            {
+                const EditorRenderBatch& batch = mainBatches.batches[entry.first];
+                const Geometry& resource = *entry.second;
+                ID3D11RasterizerState* wanted = BatchRasterizer(batch);
+                std::size_t draws = 0;
+                DrawBatchRanges(resource, mainBatches, batch, batch.instanceCount, 0, bulk,
+                    chunkSize, resource.slots.size(),
+                    [&](std::size_t index, UINT& first, UINT& indexCount)
+                    {
+                        const MaterialSlot& slot = resource.slots[index];
+                        if (slot.category != 2) return false;
+                        BindSlot(slot, wanted, bound);
+                        first = slot.startIndex; indexCount = slot.indexCount;
+                        return true;
+                    }, draws);
+                CountSlots(resource, true);
+                diagnostics.materialDraws += draws;
+                diagnostics.blendDrawCalls += draws;
+                diagnostics.drawCalls += draws;
+                diagnostics.mainInstancedDrawCalls += draws;
+            }
+            context->OMSetBlendState(nullptr, blendFactor, 0xffffffffu);
+            context->OMSetDepthStencilState(depthState.Get(), 0);
+            diagnostics.blendBatches = blendBatches.size();
+            diagnostics.mainSubmissionMilliseconds += Milliseconds(blendStarted, Clock::now());
+        }
         if (options.wireframeOverlay) drawPass(true);
         if (timer) context->End(timer->main.Get());
         const auto overlayStarted = Clock::now();
@@ -1528,6 +2162,9 @@ public:
         ID3D11ShaderResourceView* nullShadow = nullptr;
         context->PSSetShaderResources(1, 1, &nullShadow);
         diagnostics.labelsDrawn=overlay.labels.size();
+        EvictTextures();
+        diagnostics.texturesResident = textures.size();
+        diagnostics.textureGpuBytes = textureBytes;
         if (timer)
         {
             context->End(timer->end.Get());
@@ -1558,6 +2195,7 @@ public:
         signature.deviceGeneration = deviceGeneration;
         signature.width = state.width; signature.height = state.height;
         signature.filledMeshes = options.filledMeshes;
+        signature.texturedPreview = options.texturedPreview;
         signature.shadedMeshes = options.shadedMeshes;
         signature.shadows = options.shadows;
         signature.wireframeOverlay = options.wireframeOverlay;
@@ -1579,7 +2217,8 @@ public:
         diagnostics.recordsRebuilt = !haveLastFrame ||
             lastSignature.recordGeneration != signature.recordGeneration;
         diagnostics.cameraOnlyFrame = haveLastFrame && cameraChanged &&
-            signature == lastSignature && diagnostics.uploadsThisFrame == 0;
+            signature == lastSignature && diagnostics.uploadsThisFrame == 0 &&
+            diagnostics.textureUploadsThisFrame == 0;
         lastCamera = state.camera; lastSignature = signature; haveLastFrame = true;
         diagnostics.cpuFrameMilliseconds = Milliseconds(start, Clock::now());
         if (FAILED(present)) diagnostics.status = "D3D11 present/device failure";
@@ -1629,7 +2268,20 @@ public:
     ComPtr<ID3D11VertexShader> vertexShader,shadowVertexShader,
         overlayVertexShader,screenVertexShader;
     ComPtr<ID3D11PixelShader> pixelShader,flatPixelShader,
-        overlayPixelShader,screenPixelShader;
+        overlayPixelShader,screenPixelShader,shadowCutoutPixelShader;
+    ComPtr<ID3D11SamplerState> materialSampler;
+    ComPtr<ID3D11Buffer> clayMaterialConstants;
+    EditorTextureWorkingSet* textureSet = nullptr;
+    std::unordered_map<std::string, GpuTexture> textures;
+    std::size_t textureBytes = 0;
+    // Bumped whenever GPU textures are released or the working set restarts;
+    // material slots re-resolve when their epoch differs.
+    std::size_t materialEpoch = 1;
+    std::size_t materialRootGeneration = 0;
+    std::size_t textureSetGeneration = 0;
+    std::uint64_t frameIndex = 0;
+    Clock::time_point textureUploadStarted;
+    std::vector<std::pair<std::size_t, Geometry*>> blendScratch;
     ComPtr<ID3D11InputLayout> inputLayout,shadowInputLayout,overlayInputLayout,
         screenInputLayout;
     ComPtr<ID3D11Buffer> frameConstants,solidPassConstants,wirePassConstants,
@@ -1679,6 +2331,7 @@ bool EditorD3D11Renderer::InitializeOffscreen(int w,int h,bool warp,std::string*
 void EditorD3D11Renderer::Shutdown(){impl_->Shutdown();}
 bool EditorD3D11Renderer::Resize(int w,int h,std::string* r){return impl_->Resize(w,h,r);}
 void EditorD3D11Renderer::Bind(EditorRenderAssetRegistry* a,EditorRenderGeometryCache* c){impl_->Bind(a,c);}
+void EditorD3D11Renderer::BindTextures(EditorTextureWorkingSet* t){impl_->BindTextures(t);}
 void EditorD3D11Renderer::SetScene(const EditorRenderScene& s){impl_->SetScene(s);}
 void EditorD3D11Renderer::ClearGeometryCache(){impl_->ClearGeometry();}
 bool EditorD3D11Renderer::Render(const EditorViewportState& s,const EditorD3D11RenderOptions& o,const EditorRenderOverlayBatch& v){return impl_->Render(s,o,v);}

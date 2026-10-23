@@ -764,6 +764,8 @@ bool RunProductionRendererTests(HWND window)
 }
 }
 
+bool RunTexturedRendererTests();
+
 int main()
 {
     bool ok = true;
@@ -780,12 +782,15 @@ int main()
     {
         ok &= RunMiniatureDeviceTest(window);
         ok &= RunProductionRendererTests(window);
+        ok &= RunTexturedRendererTests();
         DestroyWindow(window);
     }
     UnregisterClassW(windowClass.lpszClassName, windowClass.hInstance);
     if (!ok) return 1;
     std::cout << "PASS: wxSDKEditor D3D11 device features and production renderer "
         "(instancing, colors, transforms, winding, shadows, growth, overflow, "
-        "failure fallback, label regions, camera-only, GPU timing, resize/release) on WARP\n";
+        "failure fallback, label regions, camera-only, GPU timing, resize/release) and "
+        "textured preview (UV regions, materials, shared textures, fallbacks, alpha test, "
+        "blending, two-sided, cutout shadows, eviction, device re-creation) on WARP\n";
     return 0;
 }
