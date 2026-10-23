@@ -1,8 +1,17 @@
 # wxSDKEditor Viewport Host
 
-Smooth Solid is the clean default presentation: neutral filled geometry, grid,
-studio lighting, and shadows. Object bounds and real-mesh wireframe are off by
-default and remain explicit diagnostic toggles in the View menu.
+**Shaded Textured + Shadows** is now the default presentation: historical
+surface textures and alpha modes under studio lighting and the sun shadow.
+**View > Textured Preview** switches between Unlit Textured, Shaded Textured,
+Shaded Textured + Shadows, Solid Clay (the previous neutral presentation)
+and Wireframe. The choice persists. The viewport owns the CPU texture working
+set and pumps its loader from the 33 ms timer. The status bar reports texture
+loading, and the statistics overlay reports material slots, draws, binds,
+fallbacks and resident texture memory. See
+[Textured preview](wx-editor-d3d11-textured-preview.md).
+
+Object bounds and real-mesh wireframe are off by default and remain explicit
+diagnostic toggles in the View menu.
 
 During historical-scene resolution, real geometry appears progressively in
 selected/visible/nearest order. A large alphabetically early terrain asset can

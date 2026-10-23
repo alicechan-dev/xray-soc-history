@@ -3,6 +3,9 @@
 The existing Asset Browser continues to own synthetic descriptors and imported
 LTX spawn metadata. Historical `.object` entries live in the separate Object
 Library pane so the two provenance and placement models are not conflated.
+Surface, shader, texture and UV details of historical objects appear only in
+the Object Library detail pane (see
+[Object Library Browser](wx-editor-object-library-browser.md)).
 
 The Asset Browser is a modest concrete wxWidgets view over the wx-free
 synthetic catalog. It contains a search field, category selector, asset list,

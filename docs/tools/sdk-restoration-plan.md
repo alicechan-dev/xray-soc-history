@@ -1,8 +1,16 @@
 # SDK Restoration Plan
 
-The current standalone wxSDKEditor milestone includes smoothing-aware corner
-normals and Smooth Solid viewport shading. Historical materials/textures,
-skeletal rendering, animation, xrLC, and level export remain deferred.
+The current standalone wxSDKEditor milestone adds the historical material and
+texture preview: surfaces, UVs, `shaders.xr` alpha classification, bounded
+DDS decoding, a background texture working set, and material-aware instanced
+D3D11 rendering with cutout shadows. Detail textures, lightmaps, effect
+blenders, per-triangle transparency sorting, skeletal rendering, animation,
+xrLC and level export remain deferred. Next safe steps: detail-texture
+associations (`textures.ltx`) only once their editor use is confirmed from
+source, and per-surface diagnostics in the Scene Inspector.
+
+The previous milestone added smoothing-aware corner normals and Smooth Solid
+viewport shading.
 
 Current wx-only milestone: automatic per-level Object Library resolution and
 bounded decode/upload, modern camera controls, and basic standalone D3D11

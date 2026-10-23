@@ -18,6 +18,14 @@ NVIDIA GeForce RTX 3050; offscreen 1280x720 sweep) with shadows on:
 * renderer CPU: 0.95 ms (p95 1.24) instanced vs 1.38 ms (p95 2.00) per-object;
 * GPU: about 0.94 ms.
 
+The textured preview keeps instancing: the same sweep with textures and
+shadows draws 503.5 material-slot draws in 1.09 ms (p95 1.48), against
+1.01 ms (p95 1.21) for Solid Clay. Without shadows it is 0.56 ms against
+0.44 ms. The cold texture load (330 textures) finishes in 469 ms with no
+upload frame above 1.52 ms. See
+[Material batching](wx-editor-material-batching.md) and
+[Texture working set](wx-editor-texture-working-set.md).
+
 In the editor the viewport now renders at the display rate while the camera
 moves (about 150-165 FPS on the test display). The reported stutter came
 from UI-thread geometry decode, GPU upload hitches, timer pacing and duplicate

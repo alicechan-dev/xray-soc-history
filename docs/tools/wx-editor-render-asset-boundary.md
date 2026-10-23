@@ -8,7 +8,12 @@ metadata, and bounded diagnostics.
 
 The boundary deliberately owns no graphics API objects. It contains no device,
 buffer, texture, shader, material, thumbnail, renderer-module, or runtime-game
-handle. The current decoder also does not retain full geometry. This makes the
+handle. Decoded geometry (`EditorStaticAssetGeometry`) adds renderer-neutral
+surface records, per-face surface indices and per-corner UVs. Materials are
+resolved from those records and the game-data root's `shaders.xr`, and
+textures are decoded by the CPU-side
+[texture working set](wx-editor-texture-working-set.md). Only the D3D11
+backend creates GPU textures. The current decoder also does not retain full geometry. This makes the
 asset inventory testable without wxWidgets and prevents an experimental editor
 from coupling to `xrRender_R1`, `xrRender_R2`, or historical runtime ownership.
 

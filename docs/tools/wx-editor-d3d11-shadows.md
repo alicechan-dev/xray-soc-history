@@ -25,6 +25,13 @@ space. Casters are filtered by the exact orthographic light volume, distance
 and size, with independent instance, batch and triangle budgets, and are drawn
 instanced. See [Shadow Caster Filtering](wx-editor-shadow-caster-filtering.md).
 
+In the textured preview, opaque material slots cast as one range per batch.
+Alpha-tested slots (`LM_AREF`, `V_AREF`, `D_TREE`, `D_STILL`) cast through a
+cutout pixel shader once their texture is resident, so foliage cards cast
+leaf-shaped shadows. Blended slots do not cast. The WARP test compares a
+plate whose cutout texture is fully transparent (no shadow), half cut (510
+shadowed pixels) and opaque (991).
+
 The viewport diagnostic reports active state, caster and receiver counts, map
 size, world coverage, and world units per texel. `View > Shading Debug > Shadow
 Factor` displays the comparison result directly: white is lit and darker pixels

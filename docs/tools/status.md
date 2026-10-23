@@ -1,5 +1,19 @@
 # Tools and SDK Status
 
+The wx-only D3D11 viewport now previews historical materials. Build-1935
+surface records (all three layouts), per-corner UVs, `shaders.xr` blender
+classes and DDS textures (BC1-3 and uncompressed RGB) are decoded read-only.
+They render with alpha test, blending, two-sided surfaces and cutout shadows,
+while instancing is kept. A read-only audit classified 8,625 surfaces of the
+583 static objects; 929 of 936 referenced textures load (7 are absent from
+the data) across all 17 levels. Textures load automatically on a background
+thread from a game-data root configured once or detected beside the Object
+Library. Shaded Textured + Shadows costs 1.09 ms against 1.01 ms for Solid
+Clay on `l01_escape`. Detail textures, lightmaps and effect blenders such as
+`S_SET` are not supported. See
+[Textured preview](wx-editor-d3d11-textured-preview.md) and
+[Historical materials](wx-editor-historical-materials.md).
+
 The wx-only D3D11 viewport now instances repeated static meshes from cached
 scene records: on `l01_escape`, 820 visible instances take 49.5 instead of
 820 main draws, and 1,034 shadow casters take 71.8 instead of 1,034 shadow

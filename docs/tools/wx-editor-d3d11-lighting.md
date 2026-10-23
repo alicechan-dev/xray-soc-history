@@ -15,5 +15,11 @@ group chunk, but no confirmed explicit normal stream. Normals are generated
 once during bounded static-geometry decode by deterministic area-weighted
 accumulation over preserved winding. Zero-area triangles are ignored and
 invalid/non-finite input fails safely. This is a conservative preview policy,
-not historical material recovery. UVs, textures, tangents, specular maps,
-transparency, and historical shaders are not used.
+not historical material recovery.
+
+The textured preview multiplies the same light terms with the surface
+texel instead of the neutral clay color. Specular is still added on top,
+and two-sided surfaces are lit on the side facing the camera (see
+[Textured preview](wx-editor-d3d11-textured-preview.md)). Tangents, normal
+and specular maps, detail textures, lightmaps and historical lighting
+shaders are not used.

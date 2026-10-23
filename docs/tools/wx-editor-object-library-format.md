@@ -18,6 +18,10 @@ only far enough to prove counts and layout. See
 [Build-1935 Object Mesh Format](wx-editor-object-mesh-format.md).
 
 The optional static geometry stage retains position/index arrays only after a
-visible, bounded cache request. Textures, UV binding, materials, shaders,
-motions, thumbnails, sounds, skeletal payloads, and GPU renderer resources are
-not retained or loaded.
+visible, bounded cache request. Full surface records (all three layouts,
+including legacy v1) are now kept per entry for the textured preview and the
+detail pane. The geometry stage resolves corner UVs and face surfaces (see
+[Historical UV mapping](wx-editor-historical-uv-mapping.md) and
+[Historical materials](wx-editor-historical-materials.md)). Motions,
+thumbnails, sounds, skeletal payloads and GPU renderer resources are not
+retained or loaded.

@@ -11,3 +11,11 @@ level opens, discovery checks only five ancestors of that explicitly opened
 scene. A unique candidate requires confirmation before persistence; absence or
 ambiguity leaves the level open with fallbacks. No drive-wide/network scan or
 script, DLL, or plugin loading occurs.
+
+**Tools > SDK Data Paths** shows both roots with a validation status: the
+Object Library root (entries indexed) and the separate game-data root used
+for textures and `shaders.xr` (textures indexed, blenders loaded). The
+game-data root has Browse, Detect and Clear. It persists under
+`/textures/game_data_root` and is otherwise detected only from two fixed
+folder names beside the Object Library (see
+[Historical textures](wx-editor-historical-textures.md)).

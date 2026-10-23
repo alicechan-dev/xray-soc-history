@@ -22,11 +22,15 @@ one `DrawIndexedInstanced` from a single per-frame instance-buffer upload (see
 visibility, the compacted instance list, frame constants and draws; resident
 immutable geometry is reused.
 
-Rendering is opaque static triangles with semantic selection color, optional
+Rendering is static triangles with semantic selection color, optional
 wireframe overlay, configurable back-face culling (mirrored instances keep
-correct winding), and direct static-mesh triangle picking for selection.
-Historical textures, materials, shaders, skeletal meshes and animation are not
-implemented.
+correct winding), and direct static-mesh triangle picking for selection. With
+the textured preview (the default), each asset is drawn per material slot.
+Slots use the historical surface texture, the blender's alpha test or
+blending, and the two-sided flag. Fallback colors cover missing textures,
+unsupported textures or blenders, and faces without UVs (see
+[Textured preview](wx-editor-d3d11-textured-preview.md)). Skeletal meshes,
+animation, detail textures and lightmaps are not implemented.
 
 `InitializeOffscreen`/`ReadPixels` render the same pipeline into a texture for
 the WARP integration tests and the headless `wxSDKEditorRenderBenchmark`.

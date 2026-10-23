@@ -20,6 +20,14 @@ vertex, and triangle counts. These are metadata diagnostics, not thumbnails or
 real mesh rendering. Selection properties expose the resolved asset readiness
 and real bounds without loading referenced resources.
 
+The detail pane now lists, per selected entry, how many meshes carry a UV
+vertex map, the game-data root status, and every surface. For each surface
+it shows the name, two-sided flag, engine shader with blender class and
+alpha mode (or why it is unresolved), texture reference with its resolution
+(path relative to the texture root, `Missing`, `Ambiguous` or
+`InvalidReference`), UV map name, xrLC shader and game material. No texture
+is opened for the pane.
+
 The renderer builds a separate active-scene working set from catalog IDs; it
 does not upload all 627 catalog entries. Used/missing/deferred browser filters
 remain a follow-up UI refinement.
