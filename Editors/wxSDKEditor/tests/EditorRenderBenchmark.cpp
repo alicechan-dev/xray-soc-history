@@ -127,6 +127,12 @@ struct ModeResult
     std::string name;
     std::vector<EditorFrameSample> samples;
     EditorD3D11Diagnostics last;
+    // Material-state totals over the measured frames.
+    std::size_t blendStateChanges = 0;
+    std::size_t depthStateChanges = 0;
+    std::size_t sortedTransparent = 0;
+    std::size_t materialBinds = 0;
+    std::size_t samplerCreations = 0;  // during the measured frames
 };
 
 void PrintDistribution(const char* label, const std::vector<EditorFrameSample>& samples,
@@ -338,6 +344,7 @@ int main(int argc, char** argv)
         EditorD3D11SubmissionMode submission;
         bool shadows;
         bool textured;
+        EditorMaterialDebugMode debug = EditorMaterialDebugMode::Off;
     };
     std::vector<Mode> modes = {
         {"clay instanced, shadows on", EditorD3D11SubmissionMode::Instanced, true, false},
@@ -348,6 +355,8 @@ int main(int argc, char** argv)
     {
         modes.push_back({"textured instanced, shadows on", EditorD3D11SubmissionMode::Instanced, true, true});
         modes.push_back({"textured instanced, shadows off", EditorD3D11SubmissionMode::Instanced, false, true});
+        modes.push_back({"textured instanced, shadows on, Mip Level debug",
+            EditorD3D11SubmissionMode::Instanced, true, true, EditorMaterialDebugMode::MipLevel});
     }
     std::vector<ModeResult> results;
     bool coldReported = false;
@@ -357,6 +366,7 @@ int main(int argc, char** argv)
         options.submissionMode = mode.submission;
         options.shadows = mode.shadows;
         options.texturedPreview = mode.textured;
+        options.materialDebug = mode.debug;
         EditorViewportState frameState = state;
         // Warm up: upload every resident asset and fill the GPU timer ring.
         // Textured modes also wait for every texture the turning camera
@@ -410,6 +420,7 @@ int main(int argc, char** argv)
         }
         ModeResult result;
         result.name = mode.name;
+        const std::size_t samplersBefore = renderer.Diagnostics().samplerCreations;
         auto previous = Clock::now();
         for (int frame = 0; frame < arguments.frames; ++frame)
         {
@@ -456,8 +467,13 @@ int main(int argc, char** argv)
             sample.textureUploads = d.textureUploadsThisFrame;
             sample.cameraOnly = d.cameraOnlyFrame;
             result.samples.push_back(sample);
+            result.blendStateChanges += d.blendStateChanges;
+            result.depthStateChanges += d.depthStateChanges;
+            result.sortedTransparent += d.sortedTransparentInstances;
+            result.materialBinds += d.materialBinds;
             result.last = d;
         }
+        result.samplerCreations = renderer.Diagnostics().samplerCreations - samplersBefore;
         results.push_back(std::move(result));
     }
 
@@ -504,6 +520,19 @@ int main(int argc, char** argv)
                 d.shadowCutoutDraws, d.blendDrawCalls, d.texturesResident,
                 static_cast<double>(d.textureGpuBytes) / (1024.0 * 1024.0), textureUploads,
                 static_cast<double>(d.gpuBytes) / (1024.0 * 1024.0));
+            const double frames = s.empty() ? 1.0 : static_cast<double>(s.size());
+            const double textured = AverageCount(s, &EditorFrameSample::texturedSlots);
+            const double pending = AverageCount(s, &EditorFrameSample::pendingTextureSlots);
+            std::printf("    material binds %.1f | blend/depth state changes %.1f/%.1f | sorted "
+                "transparent instances %.1f | detail slots %zu | texture residency hit %.1f%% | "
+                "filter %s, mips %s, sampler creations while measuring %zu\n",
+                static_cast<double>(result.materialBinds) / frames,
+                static_cast<double>(result.blendStateChanges) / frames,
+                static_cast<double>(result.depthStateChanges) / frames,
+                static_cast<double>(result.sortedTransparent) / frames, d.detailSlots,
+                textured + pending > 0.0 ? 100.0 * textured / (textured + pending) : 100.0,
+                ToString(d.textureFilter), d.mipmapsEnabled ? "on" : "off",
+                result.samplerCreations);
         }
         PrintDistribution("wall frame interval ms", s,
             &EditorFrameSample::intervalMilliseconds);
