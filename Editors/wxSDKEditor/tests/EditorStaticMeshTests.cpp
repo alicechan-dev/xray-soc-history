@@ -197,14 +197,42 @@ int RunEditorStaticMeshTests()
     const auto down=EvaluateEditorStudioLight({0,-1,0},{0,0,1},false,1.0f,studio);
     failures += Check(lit.diffuse>away.diffuse&&up.ambient>down.ambient,
         "studio key and hemisphere distinguish toward/away and sky/ground");
-    EditorStudioLightingSettings fillOnly=studio;
-    fillOnly.keyIntensity=0.0f;fillOnly.specularEnabled=false;
-    const auto facingFill=EvaluateEditorStudioLight({0,0,1},{0,0,1},false,1.0f,
-        fillOnly);
-    const auto sideFill=EvaluateEditorStudioLight({1,0,0},{0,0,1},false,1.0f,
-        fillOnly);
-    failures += Check(facingFill.ambient>sideFill.ambient+0.1f,
-        "camera-facing studio fill preserves readable form");
+    EditorStudioLightingSettings matte=studio;matte.specularEnabled=false;
+    const auto keyFacing=EvaluateEditorStudioLight(toward,{0,0,1},false,1.0f,matte);
+    const float keyLight=keyFacing.ambient+keyFacing.diffuse;
+    failures += Check(keyLight>0.9f&&keyLight<=1.0001f,
+        "a surface facing the studio key reaches, but never exceeds, unlit brightness");
+    bool neverAboveUnlit=true;
+    for(int i=0;i<64;++i)
+    {
+        const float a=static_cast<float>(i)*0.3f,b=static_cast<float>(i)*0.7f;
+        const EditorGeometryNormal n{std::cos(a)*std::cos(b),std::sin(b),std::sin(a)*std::cos(b)};
+        const auto s=EvaluateEditorStudioLight(n,{0,0,1},false,1.0f,matte);
+        neverAboveUnlit=neverAboveUnlit&&s.ambient+s.diffuse<=1.0001f;
+    }
+    failures += Check(neverAboveUnlit,"normalized studio light never exceeds 1");
+    const auto shadowedKey=EvaluateEditorStudioLight(toward,{0,0,1},false,0.0f,matte);
+    failures += Check(shadowedKey.diffuse==0.0f&&shadowedKey.ambient>0.3f,
+        "shadow removes the key light only");
+    EditorStudioLightingSettings libraryRig=studio;
+    libraryRig.rig=EditorLightingRig::LibraryPreview;
+    const EditorGeometryNormal towardLibraryKey{-EditorLibraryKeyDirection.x,
+        -EditorLibraryKeyDirection.y,-EditorLibraryKeyDirection.z};
+    const auto libraryKey=EvaluateEditorStudioLight(towardLibraryKey,{0,0,1},false,1.0f,libraryRig);
+    const auto libraryAway=EvaluateEditorStudioLight({0,0,1},{0,0,1},false,1.0f,libraryRig);
+    const auto libraryDown=EvaluateEditorStudioLight({0,-1,0},{0,0,1},false,1.0f,libraryRig);
+    failures += Check(libraryKey.diffuse>0.999f&&libraryKey.ambient==0.0f&&
+        libraryKey.specular==0.0f&&libraryDown.diffuse==0.0f&&
+        libraryAway.diffuse<libraryKey.diffuse,
+        "library preview lights: key at 1.0 clamps, no ambient, unlit from below");
+    float azimuth=0.0f,elevation=0.0f;
+    EditorLightAnglesFromDirection(studio.keyDirection,azimuth,elevation);
+    const auto roundTrip=EditorLightDirectionFromAngles(azimuth,elevation);
+    failures += Check(std::abs(elevation-35.264f)<0.01f&&
+        std::abs(roundTrip.x-studio.keyDirection.x)<1e-4f&&
+        std::abs(roundTrip.y-studio.keyDirection.y)<1e-4f&&
+        std::abs(roundTrip.z-studio.keyDirection.z)<1e-4f,
+        "light angles round-trip the default (1,-1,1) key direction");
     EditorStudioLightingSettings noSpecular=studio;noSpecular.specularEnabled=false;
     failures += Check(EvaluateEditorStudioLight(toward,toward,false,1.0f,
         noSpecular).specular==0.0f,"studio specular toggle disables highlight");

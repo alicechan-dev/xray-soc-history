@@ -16,6 +16,7 @@
 #include "editor_render/EditorTextureWorkingSet.h"
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <functional>
@@ -131,6 +132,20 @@ public:
         !d3dOptions_.studioLighting.specularEnabled; Refresh(false); }
     bool IsSpecularEnabled() const
     { return d3dOptions_.studioLighting.specularEnabled; }
+    // View > Lighting.  Session/view preferences only; never the document.
+    void SetLightingRig(EditorLightingRig rig);
+    EditorLightingRig LightingRig() const { return d3dOptions_.studioLighting.rig; }
+    void SetUnlit();
+    bool IsUnlit() const
+    { return !d3dOptions_.shadedMeshes || d3dOptions_.shadingMode==EditorSolidShadingMode::Unlit; }
+    void SetShadowsEnabled(bool value);
+    void SetLightAngles(float azimuthDegrees, float elevationDegrees);
+    void LightAngles(float& azimuthDegrees, float& elevationDegrees) const
+    { EditorLightAnglesFromDirection(d3dOptions_.studioLighting.keyDirection,
+        azimuthDegrees, elevationDegrees); }
+    void SetAmbientStrength(float value)
+    { d3dOptions_.studioLighting.ambientStrength=(std::clamp)(value,0.0f,1.0f); Refresh(false); }
+    float AmbientStrength() const { return d3dOptions_.studioLighting.ambientStrength; }
     void SetKeyLightFollowsCamera(bool value)
     { d3dOptions_.keyLightFollowsCamera=value; Refresh(false); }
     bool KeyLightFollowsCamera() const { return d3dOptions_.keyLightFollowsCamera; }

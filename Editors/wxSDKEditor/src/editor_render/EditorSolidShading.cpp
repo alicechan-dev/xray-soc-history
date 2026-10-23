@@ -29,6 +29,28 @@ bool Normalize(EditorGeometryNormal& value)
 }
 }
 
+EditorGeometryNormal EditorLightDirectionFromAngles(float azimuthDegrees,
+    float elevationDegrees)
+{
+    constexpr float Radians=3.14159265358979f/180.0f;
+    const float azimuth=azimuthDegrees*Radians;
+    const float elevation=(std::clamp)(elevationDegrees,-89.0f,89.0f)*Radians;
+    // Toward the light source, negated: the direction light travels.
+    return {-std::cos(elevation)*std::sin(azimuth),-std::sin(elevation),
+        -std::cos(elevation)*std::cos(azimuth)};
+}
+
+void EditorLightAnglesFromDirection(const EditorGeometryNormal& direction,
+    float& azimuthDegrees, float& elevationDegrees)
+{
+    constexpr float Degrees=180.0f/3.14159265358979f;
+    EditorGeometryNormal toward{-direction.x,-direction.y,-direction.z};
+    if(!Normalize(toward)) toward={0,1,0};
+    elevationDegrees=std::asin((std::clamp)(toward.y,-1.0f,1.0f))*Degrees;
+    azimuthDegrees=std::atan2(toward.x,toward.z)*Degrees;
+    if(azimuthDegrees<0.0f) azimuthDegrees+=360.0f;
+}
+
 bool ComputeEditorNormalMatrix(const EditorTransform& transform,
     std::array<float, 9>& matrix)
 {
@@ -83,15 +105,29 @@ EditorStudioLightSample EvaluateEditorStudioLight(
     if(!Normalize(view)) view={0,0,1};
     if(!Normalize(light)) light={0,-1,0};
     EditorStudioLightSample result;
+    const float shadow=(std::clamp)(shadowFactor,0.0f,1.0f);
+    const auto lambert=[&normal](const EditorGeometryNormal& travel)
+    { return (std::max)(0.0f,-(normal.x*travel.x+normal.y*travel.y+normal.z*travel.z)); };
+    if(settings.rig==EditorLightingRig::LibraryPreview)
+    {
+        // Fixed-function D3D9: no ambient, lights summed and clamped.
+        result.diffuse=(std::min)(1.0f,
+            lambert(EditorLibraryKeyDirection)*EditorLibraryKeyIntensity*shadow+
+            lambert(EditorLibraryFillDirection)*EditorLibraryFillIntensity);
+        const EditorGeometryNormal base=selected?EditorGeometryNormal{0.82f,0.38f,0.12f}:
+            EditorGeometryNormal{0.52f,0.56f,0.58f};
+        result.red=base.x*result.diffuse;
+        result.green=base.y*result.diffuse;
+        result.blue=base.z*result.diffuse;
+        return result;
+    }
+    const float ambient=(std::clamp)(settings.ambientStrength,0.0f,1.0f);
     const float hemisphere=(std::clamp)(normal.y*0.5f+0.5f,0.0f,1.0f);
-    result.ambient=settings.hemisphereGround+
-        (settings.hemisphereSky-settings.hemisphereGround)*hemisphere;
-    result.ambient+=settings.cameraFill*(std::max)(0.0f,
-        normal.x*view.x+normal.y*view.y+normal.z*view.z);
+    result.ambient=ambient*(settings.groundAmbientRatio+
+        (1.0f-settings.groundAmbientRatio)*hemisphere);
     const float ndl=normal.x*-light.x+normal.y*-light.y+normal.z*-light.z;
     const float wrapped=(ndl+settings.wrappedDiffuse)/(1.0f+settings.wrappedDiffuse);
-    result.diffuse=settings.keyIntensity*(std::clamp)(wrapped,0.0f,1.0f)*
-        (std::clamp)(shadowFactor,0.0f,1.0f);
+    result.diffuse=(1.0f-ambient)*(std::clamp)(wrapped,0.0f,1.0f)*shadow;
     if(settings.specularEnabled)
     {
         EditorGeometryNormal halfVector{view.x-light.x,view.y-light.y,view.z-light.z};

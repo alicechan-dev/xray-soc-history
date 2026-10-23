@@ -68,6 +68,7 @@ cbuffer FrameConstants : register(b0) {
     float4 specularAndMode;
     float4 cameraAndShadow;
     float4 shadowParameters;
+    float4 fillLight;
 };
 cbuffer PassConstants : register(b1) {
     float4 passColorOverride;
@@ -161,24 +162,32 @@ float4 PSMain(VSOutput value) : SV_TARGET {
     if (debugMode == 1 || debugMode == 2 || debugMode == 3)
         return float4(normal * 0.5 + 0.5, 1.0);
     if (mode == 0) return albedo;
+    // Same model as EvaluateEditorStudioLight.  Textures and the target are
+    // UNORM: texels are used exactly as stored, as the build-1935
+    // fixed-function pipeline did (no sRGB reads or writes).
     float hemisphere = lerp(hemisphereAndWrap.y, hemisphereAndWrap.x,
         saturate(normal.y * 0.5 + 0.5));
     float ndl = dot(normal, -lightDirectionKey.xyz);
-    float diffuse = saturate((ndl + hemisphereAndWrap.z) /
-        (1.0 + hemisphereAndWrap.z)) * lightDirectionKey.w;
     float shadow = cameraAndShadow.w > 0.5 ? ShadowFactor(value.shadowPosition) : 1.0;
-    diffuse *= shadow;
+    float diffuse;
+    if (shadowParameters.z > 0.5)
+        // Build-1935 library preview lights: summed and clamped, no ambient.
+        diffuse = saturate(max(ndl, 0.0) * lightDirectionKey.w * shadow +
+            max(dot(normal, -fillLight.xyz), 0.0) * fillLight.w);
+    else
+        diffuse = saturate((ndl + hemisphereAndWrap.z) /
+            (1.0 + hemisphereAndWrap.z)) * lightDirectionKey.w * shadow;
     float specular = 0.0;
-    float cameraFill = shadowParameters.z * saturate(dot(normal, viewDirection));
     if (specularAndMode.y > 0.5) {
         float3 halfVector = normalize(viewDirection - lightDirectionKey.xyz);
         specular = hemisphereAndWrap.w * pow(saturate(dot(normal, halfVector)),
             max(1.0, specularAndMode.x)) * shadow;
     }
-    if (debugMode == 4) return float4((hemisphere + cameraFill + diffuse + specular).xxx, 1.0);
+    float light = saturate(hemisphere + diffuse);
+    if (debugMode == 4) return float4(saturate(light + specular).xxx, 1.0);
     if (debugMode == 5) return float4(hemisphere.xxx, 1.0);
     if (debugMode == 6) return float4(shadow.xxx, 1.0);
-    return float4(saturate(albedo.rgb * (hemisphere + cameraFill + diffuse) + specular), albedo.a);
+    return float4(saturate(albedo.rgb * light + specular), albedo.a);
 }
 float4 FlatPS(VSOutput value) : SV_TARGET { return value.instanceColor; }
 ShadowOutput ShadowVS(VSInput value) {
@@ -219,6 +228,7 @@ struct FrameConstants
     XMFLOAT4 specularAndMode;
     XMFLOAT4 cameraAndShadow;
     XMFLOAT4 shadowParameters;
+    XMFLOAT4 fillLight;
 };
 struct PassConstants { XMFLOAT4 colorOverride; };
 struct MaterialConstants { XMFLOAT4 tint; XMFLOAT4 parameters; };
@@ -1792,10 +1802,15 @@ public:
 
         // The shadow volume always uses the same key direction as lighting.
         const auto& lighting=options.studioLighting;
+        const bool libraryRig = lighting.rig == EditorLightingRig::LibraryPreview;
+        const float ambient = (std::clamp)(lighting.ambientStrength, 0.0f, 1.0f);
         const EditorWireframeVector3 lightDirection = ComputeEditorKeyLightDirection(
-            state, lighting.keyDirection, options.keyLightFollowsCamera);
+            state, libraryRig ? EditorLibraryKeyDirection : lighting.keyDirection,
+            !libraryRig && options.keyLightFollowsCamera);
         frameData.lightDirectionKey = {lightDirection.x, lightDirection.y,
-            lightDirection.z, lighting.keyIntensity};
+            lightDirection.z, libraryRig ? EditorLibraryKeyIntensity : 1.0f - ambient};
+        frameData.fillLight = {EditorLibraryFillDirection.x, EditorLibraryFillDirection.y,
+            EditorLibraryFillDirection.z, libraryRig ? EditorLibraryFillIntensity : 0.0f};
         XMStoreFloat4x4(&frameData.lightViewProjection, XMMatrixIdentity());
         shadowBatches.Clear();
         if (wantShadows)
@@ -1837,16 +1852,16 @@ public:
         const bool useShadows = wantShadows && !shadowBatches.records.empty() &&
             shadowDepthView;
         diagnostics.shadowsEnabled=useShadows;
-        frameData.hemisphereAndWrap={lighting.hemisphereSky,
-            lighting.hemisphereGround,lighting.wrappedDiffuse,
-            lighting.specularStrength};
+        frameData.hemisphereAndWrap={libraryRig ? 0.0f : ambient,
+            libraryRig ? 0.0f : ambient * lighting.groundAmbientRatio,
+            lighting.wrappedDiffuse, lighting.specularStrength};
         frameData.specularAndMode={lighting.specularPower,
-            lighting.specularEnabled?1.0f:0.0f,
+            lighting.specularEnabled && !libraryRig ? 1.0f : 0.0f,
             static_cast<float>(effectiveMode),static_cast<float>(options.debugMode)};
         frameData.cameraAndShadow={state.camera.x,state.camera.y,state.camera.z,
             useShadows?1.0f:0.0f};
         frameData.shadowParameters={1.0f/static_cast<float>(ShadowMapSize),
-            0.0005f,lighting.cameraFill,0.0f};
+            0.0005f,libraryRig ? 1.0f : 0.0f,0.0f};
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context->Map(frameConstants.Get(), 0,
                 D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;

@@ -17,6 +17,7 @@
 
 #include <filesystem>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -29,8 +30,10 @@
 #include <wx/filedlg.h>
 #include <wx/menu.h>
 #include <wx/msgdlg.h>
+#include <wx/numdlg.h>
 #include <wx/panel.h>
 #include <wx/sizer.h>
+#include <wx/spinctrl.h>
 #include <wx/stattext.h>
 #include <wx/textctrl.h>
 #include <wx/textdlg.h>
@@ -122,6 +125,12 @@ enum
     ,IdPreviewSolidClay
     ,IdPreviewWireframe
     ,IdSdkDataPaths
+    ,IdLightingStudio
+    ,IdLightingLibrary
+    ,IdLightingUnlit
+    ,IdLightingShadows
+    ,IdLightDirection
+    ,IdAmbientStrength
 };
 
 const char* SceneTreePane = "scene_tree";
@@ -141,6 +150,10 @@ const char* PreviewModeKey = "/viewport/preview_mode";
 const char* ShadingModeKey = "/viewport/shading_mode";
 const char* StudioSpecularKey = "/viewport/studio_specular";
 const char* KeyLightFollowsCameraKey = "/viewport/key_light_follows_camera";
+const char* LightingRigKey = "/viewport/lighting_rig";
+const char* LightAzimuthKey = "/viewport/light_azimuth";
+const char* LightElevationKey = "/viewport/light_elevation";
+const char* AmbientStrengthKey = "/viewport/ambient_strength";
 
 const char* SnapshotWildcard =
     "wxSDKEditor snapshots (*.wx_tree_snapshot)|*.wx_tree_snapshot|All files (*.*)|*.*";
@@ -265,6 +278,15 @@ void wxSDKEditorFrame::CreateMenus()
     previewMenu->AppendRadioItem(IdPreviewSolidClay,"Solid &Clay");
     previewMenu->AppendRadioItem(IdPreviewWireframe,"&Wireframe");
     viewMenu->AppendSubMenu(previewMenu,"&Textured Preview");
+    auto* lightingMenu=new wxMenu();
+    lightingMenu->AppendRadioItem(IdLightingStudio,"&Studio Lighting");
+    lightingMenu->AppendRadioItem(IdLightingLibrary,"Build-1935 &Library Preview Lights");
+    lightingMenu->AppendRadioItem(IdLightingUnlit,"&Unlit (build-1935 default)");
+    lightingMenu->AppendSeparator();
+    lightingMenu->AppendCheckItem(IdLightingShadows,"S&hadows");
+    lightingMenu->Append(IdLightDirection,"Light &Direction...");
+    lightingMenu->Append(IdAmbientStrength,"&Ambient Strength...");
+    viewMenu->AppendSubMenu(lightingMenu,"&Lighting");
     viewMenu->AppendCheckItem(IdToggleFilledMeshes, "&Filled Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadedMeshes, "&Shaded Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadows, "&Shadows");
@@ -478,6 +500,80 @@ void wxSDKEditorFrame::CreateMenus()
             static_cast<int>(viewport_->PreviewMode()));
     },IdPreviewUnlitTextured,IdPreviewWireframe);
     Bind(wxEVT_MENU,[this](wxCommandEvent&){ ShowSdkDataPathsDialog(); },IdSdkDataPaths);
+    Bind(wxEVT_MENU,[this](wxCommandEvent& event){
+        wxConfig config("wxSDKEditor");
+        if(event.GetId()==IdLightingUnlit) viewport_->SetUnlit();
+        else
+        {
+            const auto rig=event.GetId()==IdLightingLibrary?
+                EditorLightingRig::LibraryPreview:EditorLightingRig::Studio;
+            viewport_->SetLightingRig(rig);
+            config.Write(LightingRigKey,static_cast<long>(rig));
+        }
+        config.Write(PreviewModeKey,static_cast<long>(viewport_->PreviewMode()));
+        config.Flush();
+    },IdLightingStudio,IdLightingUnlit);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        const bool unlit=viewport_->IsUnlit();
+        event.Check(event.GetId()==IdLightingUnlit?unlit:!unlit&&
+            (event.GetId()==IdLightingLibrary)==
+                (viewport_->LightingRig()==EditorLightingRig::LibraryPreview));
+    },IdLightingStudio,IdLightingUnlit);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        viewport_->SetShadowsEnabled(!viewport_->AreShadowsEnabled());
+        wxConfig config("wxSDKEditor");
+        config.Write(PreviewModeKey,static_cast<long>(viewport_->PreviewMode()));
+        config.Flush();
+    },IdLightingShadows);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(viewport_->AreShadowsEnabled()&&
+            viewport_->ShadingMode()==EditorSolidShadingMode::SmoothSolidShadows&&
+            !viewport_->IsUnlit());
+    },IdLightingShadows);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        float azimuth=0.0f,elevation=0.0f;
+        viewport_->LightAngles(azimuth,elevation);
+        wxDialog dialog(this,wxID_ANY,"Light Direction");
+        auto* sizer=new wxBoxSizer(wxVERTICAL);
+        auto* grid=new wxFlexGridSizer(2,6,8);
+        auto* azimuthControl=new wxSpinCtrl(&dialog,wxID_ANY,wxEmptyString,
+            wxDefaultPosition,wxDefaultSize,wxSP_ARROW_KEYS|wxSP_WRAP,0,359,
+            static_cast<int>(std::lround(azimuth))%360);
+        auto* elevationControl=new wxSpinCtrl(&dialog,wxID_ANY,wxEmptyString,
+            wxDefaultPosition,wxDefaultSize,wxSP_ARROW_KEYS,1,89,
+            static_cast<int>(std::lround(elevation)));
+        grid->Add(new wxStaticText(&dialog,wxID_ANY,"Azimuth (degrees, 0 = +Z, 90 = +X):"),
+            0,wxALIGN_CENTER_VERTICAL);
+        grid->Add(azimuthControl);
+        grid->Add(new wxStaticText(&dialog,wxID_ANY,"Elevation above horizon (degrees):"),
+            0,wxALIGN_CENTER_VERTICAL);
+        grid->Add(elevationControl);
+        sizer->Add(grid,0,wxALL,10);
+        sizer->Add(new wxStaticText(&dialog,wxID_ANY,
+            "Default 225 / 35: the build-1935 library preview key light (1,-1,1)."),
+            0,wxLEFT|wxRIGHT,10);
+        sizer->Add(dialog.CreateSeparatedButtonSizer(wxOK|wxCANCEL),0,wxEXPAND|wxALL,10);
+        dialog.SetSizerAndFit(sizer);
+        if(dialog.ShowModal()!=wxID_OK) return;
+        viewport_->SetLightAngles(static_cast<float>(azimuthControl->GetValue()),
+            static_cast<float>(elevationControl->GetValue()));
+        wxConfig config("wxSDKEditor");
+        config.Write(LightAzimuthKey,static_cast<double>(azimuthControl->GetValue()));
+        config.Write(LightElevationKey,static_cast<double>(elevationControl->GetValue()));
+        config.Flush();
+    },IdLightDirection);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        wxNumberEntryDialog dialog(this,
+            "Share of the studio exposure supplied by ambient light.\n"
+            "The key light supplies the rest; surfaces never exceed unlit brightness.",
+            "Ambient (%):","Ambient Strength",
+            static_cast<long>(std::lround(viewport_->AmbientStrength()*100.0f)),0,100);
+        if(dialog.ShowModal()!=wxID_OK) return;
+        viewport_->SetAmbientStrength(static_cast<float>(dialog.GetValue())/100.0f);
+        wxConfig config("wxSDKEditor");
+        config.Write(AmbientStrengthKey,static_cast<double>(dialog.GetValue())/100.0);
+        config.Flush();
+    },IdAmbientStrength);
     Bind(wxEVT_MENU,[this](wxCommandEvent& event){
         const auto debug=event.GetId()==IdDebugNormalRgb?EditorShadingDebugMode::NormalRgb:
             event.GetId()==IdDebugFlatNormals?EditorShadingDebugMode::FlatNormals:
@@ -728,6 +824,16 @@ void wxSDKEditorFrame::CreateWorkspace()
         if(previewMode>=static_cast<long>(EditorViewportPreviewMode::UnlitTextured)&&
             previewMode<=static_cast<long>(EditorViewportPreviewMode::Wireframe))
             viewport_->SetPreviewMode(static_cast<EditorViewportPreviewMode>(previewMode));
+        long rig=static_cast<long>(EditorLightingRig::Studio);
+        config.Read(LightingRigKey,&rig,rig);
+        if(rig==static_cast<long>(EditorLightingRig::LibraryPreview)&&!viewport_->IsUnlit())
+            viewport_->SetLightingRig(EditorLightingRig::LibraryPreview);
+        double azimuth=0.0,elevation=0.0;
+        if(config.Read(LightAzimuthKey,&azimuth)&&config.Read(LightElevationKey,&elevation))
+            viewport_->SetLightAngles(static_cast<float>(azimuth),static_cast<float>(elevation));
+        double ambient=-1.0;
+        if(config.Read(AmbientStrengthKey,&ambient)&&ambient>=0.0&&ambient<=1.0)
+            viewport_->SetAmbientStrength(static_cast<float>(ambient));
     }
     viewport_->SetGameDataRoot(&gameDataRoot_);
     viewport_->SetSelectionHandler([this](const std::string& logicalPath) {

@@ -324,6 +324,41 @@ void wxEditorViewport::ToggleShadedMeshes()
 }
 void wxEditorViewport::ToggleShadows()
 { d3dOptions_.shadows = !d3dOptions_.shadows; Refresh(false); }
+
+void wxEditorViewport::SetLightingRig(EditorLightingRig rig)
+{
+    d3dOptions_.studioLighting.rig = rig;
+    if (IsUnlit())
+    {
+        d3dOptions_.shadedMeshes = true;
+        d3dOptions_.shadingMode = d3dOptions_.shadows ?
+            EditorSolidShadingMode::SmoothSolidShadows : EditorSolidShadingMode::SmoothSolid;
+    }
+    Refresh(false);
+}
+
+void wxEditorViewport::SetUnlit()
+{
+    d3dOptions_.shadingMode = EditorSolidShadingMode::Unlit;
+    Refresh(false);
+}
+
+void wxEditorViewport::SetShadowsEnabled(bool value)
+{
+    // Shadows only exist in the lit Smooth Solid + Shadows path.
+    d3dOptions_.shadows = value;
+    if (!IsUnlit() && d3dOptions_.shadingMode != EditorSolidShadingMode::Flat)
+        d3dOptions_.shadingMode = value ? EditorSolidShadingMode::SmoothSolidShadows :
+            EditorSolidShadingMode::SmoothSolid;
+    Refresh(false);
+}
+
+void wxEditorViewport::SetLightAngles(float azimuthDegrees, float elevationDegrees)
+{
+    d3dOptions_.studioLighting.keyDirection =
+        EditorLightDirectionFromAngles(azimuthDegrees, elevationDegrees);
+    Refresh(false);
+}
 void wxEditorViewport::ToggleWireframeOverlay()
 { d3dOptions_.wireframeOverlay = !d3dOptions_.wireframeOverlay; Refresh(false); }
 void wxEditorViewport::ToggleIsolateSelected()

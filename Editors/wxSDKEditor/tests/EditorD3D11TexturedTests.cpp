@@ -4,6 +4,7 @@
 #include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_render/EditorRenderProjection.h"
 #include "editor_render/EditorRenderScene.h"
+#include "editor_render/EditorSolidShading.h"
 #include "editor_render/EditorTextureWorkingSet.h"
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 #include "editor_view/EditorViewportState.h"
@@ -164,6 +165,31 @@ MeshSpec UvPlate(float half, float tiles)
     return plate;
 }
 
+// Half cylinder (radius 1, axis +Y) bulging toward the default camera, with
+// shared corner normals so smooth shading has no facet steps.
+MeshSpec UvArc(int segments)
+{
+    MeshSpec arc;
+    for (int i = 0; i <= segments; ++i)
+    {
+        const float angle = 3.14159265f * static_cast<float>(i) / segments;
+        const float x = -std::cos(angle), z = -std::sin(angle);
+        arc.positions.push_back({x, -1.0f, z});
+        arc.positions.push_back({x, 1.0f, z});
+    }
+    for (int i = 0; i < segments; ++i)
+    {
+        const std::uint32_t b0 = i * 2, t0 = b0 + 1, b1 = b0 + 2, t1 = b0 + 3;
+        arc.triangles.push_back({b0, t0, t1});
+        arc.triangles.push_back({b0, t1, b1});
+    }
+    for (const Triangle& face : arc.triangles)
+        for (std::uint32_t index : {face.a, face.b, face.c})
+            arc.cornerUvs.push_back({static_cast<float>(index / 2) / segments,
+                arc.positions[index].y > 0 ? 0.0f : 1.0f});
+    return arc;
+}
+
 SurfaceSpec Surface(const char* name, const char* shader, const char* texture,
     std::uint32_t flags = 0)
 {
@@ -227,6 +253,7 @@ struct Fixture
         object("twosided", UvQuad(true), {Surface("s", "default", "test\\gray", 1)});
         object("onesided", UvQuad(true), {Surface("s", "default", "test\\gray")});
         object("gray", UvQuad(), {Surface("s", "default", "test\\gray")});
+        object("arc", UvArc(24), {Surface("s", "default", "test\\gray")});
         object("dxt1", UvQuad(), {Surface("s", "default", "test\\dxt1")});
         object("ground", UvPlate(12, 4), {Surface("s", "default", "test\\gray")});
         object("plateclear", UvPlate(1.5f, 1), {Surface("s", "def_aref", "test\\clear")});
@@ -480,6 +507,84 @@ bool RunTexturedRendererTests()
             "two-sided back faces shade like front faces");
         if (!Close(twoSided, facing.r, facing.g, facing.b, 4)) { Report("two-sided", twoSided); Report("front", facing); }
         ok &= Check(renderer.Diagnostics().twoSidedSlots == 1, "one two-sided slot");
+    }
+
+    // Color handling: texels and the target are UNORM end to end, as in the
+    // build-1935 fixed-function pipeline; a mid-grey texel survives unlit
+    // unchanged (an sRGB view or target would move it to about 55 or 188).
+    {
+        Image image;
+        render({fixture.Instance("gray", 0, 0, 0)}, Textured(), image, front);
+        const Rgba gray = Projected(image, front, 0, 0, 0);
+        ok &= Check(Close(gray, 128, 128, 128, 1), "unlit texels pass through without color conversion");
+        if (!Close(gray, 128, 128, 128, 1)) Report("unlit gray", gray);
+    }
+
+    // Directional response matches the CPU reference lighting model for a
+    // camera-facing quad and an up-facing plate, in both lighting rigs.
+    {
+        const EditorViewportState above = View(0, 6, -9, 0, -28);
+        for (EditorLightingRig rig : {EditorLightingRig::Studio, EditorLightingRig::LibraryPreview})
+        {
+            EditorD3D11RenderOptions lit = Textured(true);
+            lit.studioLighting.rig = rig;
+            Image facing, ground;
+            render({fixture.Instance("gray", 0, 0, 0)}, lit, facing, front);
+            render({fixture.Instance("ground", 0, 0, 2)}, lit, ground, above);
+            const auto expected = [&](const EditorGeometryNormal& normal)
+            {
+                const auto sample = EvaluateEditorStudioLight(normal, {0, 0, -1}, false, 1.0f,
+                    lit.studioLighting);
+                return static_cast<int>(std::lround(128.0 * (std::min)(1.0f,
+                    sample.ambient + sample.diffuse)));
+            };
+            const Rgba quad = Projected(facing, front, 0, 0, 0);
+            const Rgba plate = Projected(ground, above, 0, 0, 4);
+            const int quadExpected = expected({0, 0, -1});
+            const int plateExpected = expected({0, 1, 0});
+            const bool match = std::abs(quad.r - quadExpected) <= 3 &&
+                std::abs(plate.r - plateExpected) <= 3;
+            ok &= Check(match, rig == EditorLightingRig::Studio ?
+                "studio lighting matches the CPU reference model" :
+                "library preview lights match the CPU reference model");
+            if (!match)
+            {
+                Report("facing quad", quad); Report("ground", plate);
+                std::cerr << "  expected " << quadExpected << " and " << plateExpected << '\n';
+            }
+        }
+    }
+
+    // Smooth shading on a curved surface is a gradient, not facets: its
+    // largest pixel step is well below that of flat shading of the arc.
+    {
+        const auto scan = [&](EditorSolidShadingMode mode, int& range)
+        {
+            Image image;
+            EditorD3D11RenderOptions lit = Textured(true);
+            lit.shadingMode = mode;
+            render({fixture.Instance("arc", 0, 0, 2)}, lit, image, front);
+            const auto left = ProjectEditorWorldPoint({-0.8f, 0, 1.4f}, MakeEditorRenderFrameContext(front));
+            const auto right = ProjectEditorWorldPoint({0.8f, 0, 1.4f}, MakeEditorRenderFrameContext(front));
+            const int y = static_cast<int>(left.screenY);
+            int largestStep = 0, lowest = 255, highest = 0;
+            for (int x = static_cast<int>(left.screenX); x < static_cast<int>(right.screenX); ++x)
+            {
+                const int value = image.At(x, y).r, next = image.At(x + 1, y).r;
+                largestStep = (std::max)(largestStep, std::abs(next - value));
+                lowest = (std::min)(lowest, value); highest = (std::max)(highest, value);
+            }
+            range = highest - lowest;
+            return largestStep;
+        };
+        int smoothRange = 0, flatRange = 0;
+        const int smoothStep = scan(EditorSolidShadingMode::SmoothSolid, smoothRange);
+        const int flatStep = scan(EditorSolidShadingMode::Flat, flatRange);
+        ok &= Check(smoothRange >= 15 && flatStep >= smoothStep + 3,
+            "smooth corner normals shade a curved surface as a continuous gradient");
+        if (!(smoothRange >= 15 && flatStep >= smoothStep + 3))
+            std::cerr << "  smooth range " << smoothRange << " step " << smoothStep
+                << ", flat range " << flatRange << " step " << flatStep << '\n';
     }
 
     // Studio lighting modulates the texture exactly as it does clay.
