@@ -42,6 +42,22 @@ enum class EditorTextureFilter : std::uint8_t
 constexpr std::size_t EditorTextureFilterCount = 6;
 const char* ToString(EditorTextureFilter value);
 
+// View > Material Debug (textured preview only; session state).  Normal RGB
+// and Shadow Factor are EditorShadingDebugMode views.
+enum class EditorMaterialDebugMode : std::uint8_t
+{
+    Off,                 // lit texture
+    MaterialIds,         // one color per shader + texture combination
+    UvChecker,           // procedural checker over the corner UVs
+    AlphaMask,           // base texture alpha, alpha test disabled
+    MipLevel,            // sampled level (white: beyond the stored levels)
+    MissingTextures,     // magenta missing, orange unsupported, rest gray
+    UnsupportedBlenders, // cyan unsupported blender classes, rest gray
+    UnlitTexture         // texel without lighting, stage scale or detail
+};
+const char* ToString(EditorMaterialDebugMode value);
+const char* EditorMaterialDebugLegend(EditorMaterialDebugMode value);
+
 struct EditorD3D11RenderOptions
 {
     bool filledMeshes = true;
@@ -52,6 +68,7 @@ struct EditorD3D11RenderOptions
     EditorTextureFilter textureFilter = EditorTextureFilter::Anisotropic8;
     // false samples level 0 only (comparison against the mip chain).
     bool mipmaps = true;
+    EditorMaterialDebugMode materialDebug = EditorMaterialDebugMode::Off;
     bool shadedMeshes = true;
     bool shadows = true;
     EditorSolidShadingMode shadingMode =
@@ -221,6 +238,7 @@ struct EditorD3D11Diagnostics
     bool mipmapsEnabled = true;
     std::size_t samplerCreations = 0;
     // Late pass (blending, depth test or write off).
+    EditorMaterialDebugMode materialDebug = EditorMaterialDebugMode::Off;
     std::size_t sortedTransparentInstances = 0;
     std::size_t blendStateChanges = 0;
     std::size_t depthStateChanges = 0;

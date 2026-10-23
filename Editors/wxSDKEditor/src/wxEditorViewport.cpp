@@ -597,6 +597,16 @@ void wxEditorViewport::OnPaint(wxPaintEvent&)
             std::chrono::steady_clock::now());
         if(renderer_.AssetDiagnosticsVisible())
             AppendPerformanceLabels(overlay);
+        // Legend for View > Material Debug, bottom left of the viewport.
+        if(d3dOptions_.materialDebug!=EditorMaterialDebugMode::Off)
+        {
+            const auto mode=d3dOptions_.materialDebug;
+            std::string legend=std::string("Material Debug: ")+ToString(mode)+" - "+
+                (d3dOptions_.texturedPreview?EditorMaterialDebugLegend(mode):
+                    "inactive in Solid Clay / Wireframe preview");
+            overlay.labels.push_back({std::move(legend),8.0f,
+                (std::max)(static_cast<float>(state.height)-22.0f,8.0f),0.0f,true,2000000});
+        }
         if(d3dOptions_.showSelectedVertexNormals && geometryCache_)
         {
             constexpr std::size_t MaximumNormalLines=256;
@@ -1274,6 +1284,9 @@ void wxEditorViewport::AppendPerformanceLabels(EditorRenderOverlayBatch& overlay
     add(wxString::Format("Preview: %s",EditorViewportPreviewModeName(PreviewMode())));
     if(d.texturedPreview)
     {
+        add(wxString::Format("Filter %s mips %s samplers %zu | late sorted %zu blend/depth changes %zu/%zu detail %zu",
+            ToString(d.textureFilter),d.mipmapsEnabled?"on":"off",d.samplerCreations,
+            d.sortedTransparentInstances,d.blendStateChanges,d.depthStateChanges,d.detailSlots));
         const auto& t=textureSet_.Statistics();
         add(wxString::Format("Slots textured %zu pending %zu clay %zu alpha-test %zu blend %zu",
             d.texturedSlots,d.pendingTextureSlots,d.claySlots,d.alphaTestSlots,d.blendSlots));

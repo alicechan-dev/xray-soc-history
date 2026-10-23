@@ -151,6 +151,10 @@ public:
     EditorTextureFilter TextureFilter() const { return d3dOptions_.textureFilter; }
     void SetMipmapsEnabled(bool value) { d3dOptions_.mipmaps=value; Refresh(false); }
     bool AreMipmapsEnabled() const { return d3dOptions_.mipmaps; }
+    // View > Material Debug: session only, applies to the textured preview.
+    void SetMaterialDebugMode(EditorMaterialDebugMode value)
+    { d3dOptions_.materialDebug=value; Refresh(false); }
+    EditorMaterialDebugMode MaterialDebugMode() const { return d3dOptions_.materialDebug; }
     void SetKeyLightFollowsCamera(bool value)
     { d3dOptions_.keyLightFollowsCamera=value; Refresh(false); }
     bool KeyLightFollowsCamera() const { return d3dOptions_.keyLightFollowsCamera; }

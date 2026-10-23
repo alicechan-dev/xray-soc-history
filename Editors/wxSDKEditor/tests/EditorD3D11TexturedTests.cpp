@@ -635,6 +635,99 @@ bool RunTexturedRendererTests()
             std::cerr << "  intermediate pixels: point " << point << " trilinear " << linear << '\n';
     }
 
+    // View > Material Debug: session views of the textured preview.
+    {
+        const auto debugView = [](EditorMaterialDebugMode mode)
+        {
+            EditorD3D11RenderOptions options = Textured(true);
+            options.materialDebug = mode;
+            return options;
+        };
+        Image image;
+
+        // Unlit Texture: the texel without light in a shaded view.
+        render({fixture.Instance("gray", 0, 0, 0)},
+            debugView(EditorMaterialDebugMode::UnlitTexture), image, front);
+        ok &= Check(Close(Projected(image, front, 0, 0, 0), 128, 128, 128, 1) &&
+            renderer.Diagnostics().materialDebug == EditorMaterialDebugMode::UnlitTexture,
+            "Unlit Texture shows texels without lighting");
+
+        // Material IDs: equal shader + texture share a color, others differ.
+        render({fixture.Instance("twomat", -2.5f, 0, 0), fixture.Instance("shared", 2.5f, 0, 0)},
+            debugView(EditorMaterialDebugMode::MaterialIds), image, front);
+        const Rgba redSurface = Projected(image, front, -2.0f, -0.5f, 0);
+        const Rgba blueSurface = Projected(image, front, -3.0f, 0.5f, 0);
+        const Rgba sharedSurface = Projected(image, front, 2.5f, 0, 0);
+        const bool ids = Close(redSurface, sharedSurface.r, sharedSurface.g, sharedSurface.b, 1) &&
+            !Close(redSurface, blueSurface.r, blueSurface.g, blueSurface.b, 20) &&
+            !IsBackground(redSurface);
+        ok &= Check(ids, "Material IDs color by shader and texture, not by object");
+        if (!ids) { Report("red", redSurface); Report("blue", blueSurface); Report("shared", sharedSurface); }
+
+        // UV Checker: neighboring UV cells alternate brightness.
+        render({fixture.Instance("gray", 0, 0, 0)},
+            debugView(EditorMaterialDebugMode::UvChecker), image, front);
+        const Rgba cellA = Projected(image, front, -0.875f, 0.875f, 0);
+        const Rgba cellB = Projected(image, front, -0.625f, 0.875f, 0);
+        const int sumA = cellA.r + cellA.g + cellA.b, sumB = cellB.r + cellB.g + cellB.b;
+        ok &= Check(std::abs(sumA - sumB) > 60, "UV Checker alternates per UV cell");
+        if (std::abs(sumA - sumB) <= 60) { Report("cell a", cellA); Report("cell b", cellB); }
+
+        // Alpha Mask: the cut half is shown black instead of discarded.
+        render({fixture.Instance("cutout", 0, 0, 0)},
+            debugView(EditorMaterialDebugMode::AlphaMask), image, front);
+        const Rgba cut = Projected(image, front, -0.5f, 0, 0);
+        const Rgba kept = Projected(image, front, 0.5f, 0, 0);
+        ok &= Check(Close(cut, 0, 0, 0, 2) && Close(kept, 255, 255, 255, 2),
+            "Alpha Mask shows alpha with the alpha test disabled");
+        if (!Close(cut, 0, 0, 0, 2) || !Close(kept, 255, 255, 255, 2)) { Report("cut", cut); Report("kept", kept); }
+
+        // Mip Level: a magnified quad samples level 0; a minified one does not.
+        EditorRenderInstance tiny = fixture.Instance("mipquad", 0, 0, 0);
+        tiny.transform.sx = tiny.transform.sy = tiny.transform.sz = 0.06f;
+        render({fixture.Instance("mipquad", 0, 0, 0)},
+            debugView(EditorMaterialDebugMode::MipLevel), image, front);
+        const Rgba levelZero = Projected(image, front, 0, 0, 0);
+        render({tiny}, debugView(EditorMaterialDebugMode::MipLevel), image, front);
+        const Rgba minified = Projected(image, front, 0, 0, 0);
+        ok &= Check(!Close(levelZero, minified.r, minified.g, minified.b, 20) &&
+            !IsBackground(minified), "Mip Level distinguishes sampled levels");
+        if (Close(levelZero, minified.r, minified.g, minified.b, 20)) { Report("level 0", levelZero); Report("minified", minified); }
+
+        // Missing Textures and Unsupported Blender highlight their slots only.
+        render({fixture.Instance("missing", -2.5f, 0, 0), fixture.Instance("gray", 0, 0, 0),
+            fixture.Instance("wallmark", 2.5f, 0, 0)},
+            debugView(EditorMaterialDebugMode::MissingTextures), image, front);
+        const Rgba missing = Projected(image, front, -2.5f, 0, 0);
+        const Rgba resolved = Projected(image, front, 0, 0, 0);
+        ok &= Check(Close(missing, 230, 51, 204, 2) &&
+            resolved.r == resolved.g && resolved.g == resolved.b,
+            "Missing Textures marks missing texture slots, others gray");
+        if (!Close(missing, 230, 51, 204, 2)) { Report("missing", missing); Report("resolved", resolved); }
+        render({fixture.Instance("missing", -2.5f, 0, 0), fixture.Instance("gray", 0, 0, 0),
+            fixture.Instance("wallmark", 2.5f, 0, 0)},
+            debugView(EditorMaterialDebugMode::UnsupportedBlenders), image, front);
+        const Rgba unsupported = Projected(image, front, 2.5f, 0, 0);
+        const Rgba supported = Projected(image, front, 0, 0, 0);
+        ok &= Check(Close(unsupported, 38, 204, 230, 2) && supported.r == supported.b,
+            "Unsupported Blender marks unsupported blender classes, others gray");
+        if (!Close(unsupported, 38, 204, 230, 2)) Report("unsupported", unsupported);
+
+        // Debug views draw blended materials opaque: S_SET ADD shows its
+        // texel instead of adding it to the background.
+        render({fixture.Instance("additive", 0, 0, 0)},
+            debugView(EditorMaterialDebugMode::UnlitTexture), image, front);
+        ok &= Check(Close(Projected(image, front, 0, 0, 0), 255, 0, 0, 2),
+            "Material Debug views draw blended materials opaque");
+
+        // Solid clay ignores the mode, and it never reaches the diagnostics.
+        EditorD3D11RenderOptions clay = debugView(EditorMaterialDebugMode::MaterialIds);
+        clay.texturedPreview = false;
+        render({fixture.Instance("gray", 0, 0, 0)}, clay, image, front);
+        ok &= Check(renderer.Diagnostics().materialDebug == EditorMaterialDebugMode::Off,
+            "Material Debug is inactive outside the textured preview");
+    }
+
     // Color handling: texels and the target are UNORM end to end, as in the
     // build-1935 fixed-function pipeline; a mid-grey texel survives unlit
     // unchanged (an sRGB view or target would move it to about 55 or 188).

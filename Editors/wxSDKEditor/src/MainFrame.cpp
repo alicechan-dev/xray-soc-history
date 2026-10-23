@@ -138,6 +138,16 @@ enum
     ,IdFilterAnisotropic8
     ,IdFilterAnisotropic16
     ,IdToggleMipmaps
+    ,IdMaterialDebugOff
+    ,IdMaterialDebugIds
+    ,IdMaterialDebugUvChecker
+    ,IdMaterialDebugAlphaMask
+    ,IdMaterialDebugMipLevel
+    ,IdMaterialDebugMissing
+    ,IdMaterialDebugUnsupported
+    ,IdMaterialDebugUnlit
+    ,IdMaterialDebugNormalRgb
+    ,IdMaterialDebugShadowFactor
 };
 
 const char* SceneTreePane = "scene_tree";
@@ -306,6 +316,19 @@ void wxSDKEditorFrame::CreateMenus()
     filterMenu->AppendSeparator();
     filterMenu->AppendCheckItem(IdToggleMipmaps,"&Mipmaps");
     viewMenu->AppendSubMenu(filterMenu,"Texture &Filtering");
+    // Session-only views of the textured preview; never saved or undone.
+    auto* materialDebugMenu=new wxMenu();
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugOff,"&Lit Texture (off)");
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugUnlit,"&Unlit Texture");
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugIds,"Material &IDs");
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugUvChecker,"UV &Checker");
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugNormalRgb,"&Normal RGB");
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugAlphaMask,"&Alpha Mask");
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugMipLevel,"&Mip Level");
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugMissing,"Missing &Textures");
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugUnsupported,"Unsupported &Blender");
+    materialDebugMenu->AppendRadioItem(IdMaterialDebugShadowFactor,"&Shadow Factor");
+    viewMenu->AppendSubMenu(materialDebugMenu,"&Material Debug");
     viewMenu->AppendCheckItem(IdToggleFilledMeshes, "&Filled Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadedMeshes, "&Shaded Mesh Preview");
     viewMenu->AppendCheckItem(IdToggleShadows, "&Shadows");
@@ -556,6 +579,43 @@ void wxSDKEditorFrame::CreateMenus()
     Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
         event.Check(viewport_->AreMipmapsEnabled());
     },IdToggleMipmaps);
+    Bind(wxEVT_MENU,[this](wxCommandEvent& event){
+        // Normal RGB and Shadow Factor are shading-debug views; the rest
+        // are material views.  Only one of the two kinds is active.
+        const int id=event.GetId();
+        auto material=EditorMaterialDebugMode::Off;
+        auto shading=EditorShadingDebugMode::Off;
+        if(id==IdMaterialDebugNormalRgb) shading=EditorShadingDebugMode::NormalRgb;
+        else if(id==IdMaterialDebugShadowFactor) shading=EditorShadingDebugMode::ShadowFactor;
+        else if(id!=IdMaterialDebugOff)
+            material=static_cast<EditorMaterialDebugMode>(id-IdMaterialDebugIds+1);
+        viewport_->SetMaterialDebugMode(material);
+        viewport_->SetShadingDebugMode(shading);
+        wxString status="Material debug: ";
+        if(shading==EditorShadingDebugMode::NormalRgb) status+="Normal RGB - smooth normal as color";
+        else if(shading==EditorShadingDebugMode::ShadowFactor)
+            status+="Shadow Factor - white lit, black shadowed (needs Shadows)";
+        else if(material==EditorMaterialDebugMode::Off) status+="off (Lit Texture)";
+        else status+=wxString(ToString(material))+" - "+EditorMaterialDebugLegend(material);
+        if(material!=EditorMaterialDebugMode::Off&&(viewport_->PreviewMode()==EditorViewportPreviewMode::SolidClay||
+            viewport_->PreviewMode()==EditorViewportPreviewMode::Wireframe))
+            status+="  [needs View > Textured Preview with textures]";
+        SetStatusText(status);
+    },IdMaterialDebugOff,IdMaterialDebugShadowFactor);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        const int id=event.GetId();
+        const auto material=viewport_->MaterialDebugMode();
+        const auto shading=viewport_->ShadingDebugMode();
+        bool checked=false;
+        if(id==IdMaterialDebugNormalRgb) checked=shading==EditorShadingDebugMode::NormalRgb;
+        else if(id==IdMaterialDebugShadowFactor) checked=shading==EditorShadingDebugMode::ShadowFactor;
+        else if(id==IdMaterialDebugOff)
+            checked=material==EditorMaterialDebugMode::Off&&
+                shading!=EditorShadingDebugMode::NormalRgb&&
+                shading!=EditorShadingDebugMode::ShadowFactor;
+        else checked=static_cast<int>(material)==id-IdMaterialDebugIds+1;
+        event.Check(checked);
+    },IdMaterialDebugOff,IdMaterialDebugShadowFactor);
     Bind(wxEVT_MENU,[this](wxCommandEvent&){
         viewport_->SetShadowsEnabled(!viewport_->AreShadowsEnabled());
         wxConfig config("wxSDKEditor");

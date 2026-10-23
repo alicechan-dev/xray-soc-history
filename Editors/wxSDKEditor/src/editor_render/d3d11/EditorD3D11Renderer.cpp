@@ -80,7 +80,7 @@ cbuffer PassConstants : register(b1) {
 // w fallback checker.  materialStage: x lit (D3DRS_LIGHTING), y color scale
 // (MODULATE2X/4X), z clamp addressing, w keep texture alpha (blending).
 // materialUvScale: xy base stage, zw detail stage.  materialExtra: x detail
-// stage enabled.
+// stage enabled, y material debug id.
 cbuffer MaterialConstants : register(b2) {
     float4 materialTint;
     float4 materialParameters;
@@ -142,7 +142,9 @@ float4 MaterialColor(VSOutput value, out float3 detail) {
         if (materialExtra.x > 0.5)
             detail = detailTexture.Sample(baseSampler, value.uv * materialUvScale.zw).rgb * 2.0;
     }
-    if (materialParameters.y > 0.5 && albedo.a < materialParameters.x)
+    // The alpha-mask view shows the texels the test would remove.
+    if (materialParameters.y > 0.5 && albedo.a < materialParameters.x &&
+        (int)(shadowParameters.w + 0.5) != 3)
         discard;
     if (materialTint.a > 0.5) {
         if (materialStage.w < 0.5) albedo.a = 1.0;
@@ -165,6 +167,48 @@ float ShadowFactor(float4 position) {
             uv + float2(x,y) * shadowParameters.x, projected.z - shadowParameters.y);
     return result / 9.0;
 }
+float3 DebugHue(float hue) {
+    float3 k = abs(frac(hue + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0;
+    return saturate(k) * 0.75 + 0.15;
+}
+// View > Material Debug (shadowParameters.w): 1 material IDs, 2 UV checker,
+// 3 alpha mask, 4 mip level, 5 missing textures, 6 unsupported blenders,
+// 7 unlit texture.  materialExtra.z holds the slot's display: 0 drawn as
+// specified, 1 missing texture, 2 unsupported texture, 3 unsupported
+// blender, 4 no UVs, 5 unassigned faces, 6 clay or loading.
+float4 MaterialDebug(int mode, VSOutput value, float4 albedo) {
+    bool textured = materialTint.a > 0.5 && materialTint.a < 1.5;
+    float display = materialExtra.z;
+    float gray = dot(albedo.rgb, float3(0.3, 0.59, 0.11)) * 0.45 + 0.1;
+    if (mode == 1) return float4(DebugHue(materialExtra.y), 1.0);
+    if (mode == 2) {
+        float2 cell = floor(value.uv * 8.0);
+        float check = fmod(abs(cell.x + cell.y), 2.0) > 0.5 ? 1.0 : 0.35;
+        return float4(float3(frac(value.uv), 0.5) * check, 1.0);
+    }
+    if (mode == 3) return float4((textured ? SampleBase(value.uv).a : 1.0).xxx, 1.0);
+    if (mode == 4) {
+        if (!textured) return float4(0.2, 0.2, 0.2, 1.0);
+        uint width, height, levels;
+        baseTexture.GetDimensions(0, width, height, levels);
+        float2 texel = value.uv * materialUvScale.xy * float2(width, height);
+        float rho = max(length(ddx(texel)), length(ddy(texel)));
+        float level = max(0.0, log2(max(rho, 0.000001)));
+        // Past the last stored level the texture is too small for the view.
+        if (level > (float)levels - 0.5) return float4(1.0, 1.0, 1.0, 1.0);
+        return float4(DebugHue(level / 9.0), 1.0);
+    }
+    if (mode == 5) {
+        if (display > 0.5 && display < 1.5) return float4(0.9, 0.2, 0.8, 1.0);
+        if (display > 1.5 && display < 2.5) return float4(1.0, 0.55, 0.1, 1.0);
+        return float4(gray.xxx, 1.0);
+    }
+    if (mode == 6) {
+        if (display > 2.5 && display < 3.5) return float4(0.15, 0.8, 0.9, 1.0);
+        return float4(gray.xxx, 1.0);
+    }
+    return float4(albedo.rgb, 1.0);
+}
 float4 PSMain(VSOutput value) : SV_TARGET {
     float3 smoothNormal = normalize(value.worldNormal);
     float3 flatNormal = normalize(cross(ddx(value.worldPosition), ddy(value.worldPosition)));
@@ -177,6 +221,8 @@ float4 PSMain(VSOutput value) : SV_TARGET {
     if (dot(flatNormal, smoothNormal) < 0.0) flatNormal = -flatNormal;
     float3 detail;
     float4 albedo = MaterialColor(value, detail);
+    int materialDebug = (int)(shadowParameters.w + 0.5);
+    if (materialDebug > 0) return MaterialDebug(materialDebug, value, albedo);
     int mode = (int)(specularAndMode.z + 0.5);
     int debugMode = (int)(specularAndMode.w + 0.5);
     float3 normal = mode == 1 || debugMode == 2 ? flatNormal : smoothNormal;
@@ -319,6 +365,7 @@ struct FrameSignature
     int shadingMode = 0;
     int debugMode = 0;
     int submissionMode = 0;
+    int materialDebug = 0;
     int textureFilter = 0;
     bool mipmaps = true;
     float smallObjectPixels = 0.0f;
@@ -340,6 +387,7 @@ struct FrameSignature
             keyLightFollowsCamera == other.keyLightFollowsCamera &&
             shadingMode == other.shadingMode && debugMode == other.debugMode &&
             submissionMode == other.submissionMode &&
+            materialDebug == other.materialDebug &&
             textureFilter == other.textureFilter && mipmaps == other.mipmaps &&
             smallObjectPixels == other.smallObjectPixels &&
             shadowCasterDistance == other.shadowCasterDistance &&
@@ -495,6 +543,7 @@ public:
         GpuTexture* detail = nullptr;   // BmmD detail map, same lifetime
         bool detailSettled = true;
         bool detailMissing = false;
+        float debugId = 0.0f;           // stable per material, Material IDs view
     };
 
     struct Geometry
@@ -1099,6 +1148,8 @@ public:
             slot.category = !slot.assigned || !slot.uvs ? 0 : late ? 2 :
                 mode == EditorMaterialAlphaMode::AlphaTest ||
                 mode == EditorMaterialAlphaMode::AlphaTestBlend ? 1 : 0;
+            const std::size_t hash = std::hash<std::string>()(material.shader + "|" + material.textureId);
+            slot.debugId = static_cast<float>(hash % 4096u) / 4096.0f;
             slot.indexCount = static_cast<UINT>(entry.second.size());
             resource.slots.push_back(std::move(slot));
         }
@@ -1290,6 +1341,12 @@ public:
         MaterialConstants constants = ClayConstants();
         const float checker = slot.uvs ? 1.0f : 0.0f;
         constants.parameters = {0.0f, 0.0f, material.twoSided ? 1.0f : 0.0f, 0.0f};
+        const float displayCode = display == SlotDisplay::MissingTexture ? 1.0f :
+            display == SlotDisplay::UnsupportedTexture ? 2.0f :
+            display == SlotDisplay::UnsupportedBlender ? 3.0f :
+            display == SlotDisplay::NoUv ? 4.0f : display == SlotDisplay::Unassigned ? 5.0f :
+            display == SlotDisplay::Textured || display == SlotDisplay::WhiteBase ? 0.0f : 6.0f;
+        constants.extra = {0.0f, slot.debugId, displayCode, 0.0f};
         switch (display)
         {
         case SlotDisplay::Textured:
@@ -1555,9 +1612,11 @@ public:
             ++diagnostics.textureBinds;
         }
         if (!bound.transparent) return;
-        // Fallback colors are drawn opaque even for blended materials.
-        const bool textured = slot.display == SlotDisplay::Textured ||
-            slot.display == SlotDisplay::WhiteBase;
+        // Fallback colors and Material Debug views are drawn opaque even
+        // for blended materials; depth states keep the material's.
+        const bool textured = (slot.display == SlotDisplay::Textured ||
+            slot.display == SlotDisplay::WhiteBase) &&
+            diagnostics.materialDebug == EditorMaterialDebugMode::Off;
         ID3D11BlendState* blend = textured ? BlendStateFor(slot.material.blendOp) : nullptr;
         if (!bound.blendSet || blend != bound.blend)
         {
@@ -2080,7 +2139,11 @@ public:
         frameData.cameraAndShadow={state.camera.x,state.camera.y,state.camera.z,
             useShadows?1.0f:0.0f};
         frameData.shadowParameters={1.0f/static_cast<float>(ShadowMapSize),
-            0.0005f,libraryRig ? 1.0f : 0.0f,0.0f};
+            0.0005f,libraryRig ? 1.0f : 0.0f,
+            static_cast<float>(options.texturedPreview ? options.materialDebug :
+                EditorMaterialDebugMode::Off)};
+        diagnostics.materialDebug = options.texturedPreview ? options.materialDebug :
+            EditorMaterialDebugMode::Off;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(context->Map(frameConstants.Get(), 0,
                 D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
@@ -2482,6 +2545,7 @@ public:
         signature.shadingMode = static_cast<int>(options.shadingMode);
         signature.debugMode = static_cast<int>(options.debugMode);
         signature.submissionMode = static_cast<int>(options.submissionMode);
+        signature.materialDebug = static_cast<int>(options.materialDebug);
         signature.textureFilter = static_cast<int>(options.textureFilter);
         signature.mipmaps = options.mipmaps;
         signature.smallObjectPixels = options.smallObjectPixels;
@@ -2618,6 +2682,37 @@ const char* ToString(EditorTextureFilter value)
     case EditorTextureFilter::Anisotropic16: return "Anisotropic 16x";
     }
     return "Unknown";
+}
+
+const char* ToString(EditorMaterialDebugMode value)
+{
+    switch (value)
+    {
+    case EditorMaterialDebugMode::Off: return "Lit Texture";
+    case EditorMaterialDebugMode::MaterialIds: return "Material IDs";
+    case EditorMaterialDebugMode::UvChecker: return "UV Checker";
+    case EditorMaterialDebugMode::AlphaMask: return "Alpha Mask";
+    case EditorMaterialDebugMode::MipLevel: return "Mip Level";
+    case EditorMaterialDebugMode::MissingTextures: return "Missing Textures";
+    case EditorMaterialDebugMode::UnsupportedBlenders: return "Unsupported Blender";
+    case EditorMaterialDebugMode::UnlitTexture: return "Unlit Texture";
+    }
+    return "Unknown";
+}
+
+const char* EditorMaterialDebugLegend(EditorMaterialDebugMode value)
+{
+    switch (value)
+    {
+    case EditorMaterialDebugMode::MaterialIds: return "one color per shader and texture";
+    case EditorMaterialDebugMode::UvChecker: return "8x8 checker per UV tile, red/green = U/V";
+    case EditorMaterialDebugMode::AlphaMask: return "white opaque, black transparent (test off)";
+    case EditorMaterialDebugMode::MipLevel: return "hue = sampled mip level, white = beyond stored levels";
+    case EditorMaterialDebugMode::MissingTextures: return "magenta missing, orange unsupported, gray resolved";
+    case EditorMaterialDebugMode::UnsupportedBlenders: return "cyan unsupported blender class, gray supported";
+    case EditorMaterialDebugMode::UnlitTexture: return "texels only: no light, stage scale or detail";
+    default: return "";
+    }
 }
 
 EditorD3D11Renderer::EditorD3D11Renderer() : impl_(std::make_unique<Impl>()) {}
