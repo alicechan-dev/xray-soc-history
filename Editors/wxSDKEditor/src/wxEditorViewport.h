@@ -117,6 +117,9 @@ public:
     EditorViewportPreviewMode PreviewMode() const;
     const EditorTextureWorkingSetStatistics& TextureStatistics() const
     { return textureSet_.Statistics(); }
+    const EditorTextureWorkingSet& TextureWorkingSet() const { return textureSet_; }
+    // Asset of the first selected scene instance; empty without one.
+    std::string SelectedAssetId() const;
     void ToggleFilledMeshes();
     bool AreFilledMeshesVisible() const { return d3dOptions_.filledMeshes; }
     void ToggleShadedMeshes();

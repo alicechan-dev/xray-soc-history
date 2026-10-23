@@ -832,6 +832,13 @@ void wxEditorViewport::OnPaint(wxPaintEvent&)
     }
 }
 
+std::string wxEditorViewport::SelectedAssetId() const
+{
+    for (const auto& instance : renderScene_.Instances())
+        if (instance.selected && !instance.assetId.empty()) return instance.assetId;
+    return {};
+}
+
 void wxEditorViewport::OnSize(wxSizeEvent& event)
 {
     const wxSize size = event.GetSize();

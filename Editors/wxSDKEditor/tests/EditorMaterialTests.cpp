@@ -3,6 +3,8 @@
 #include "editor_assets/EditorHistoricalMaterial.h"
 #include "editor_assets/EditorHistoricalTexture.h"
 #include "editor_assets/EditorStaticMeshDecoder.h"
+#include "editor_assets/EditorObjectLibrary.h"
+#include "editor_render/EditorMaterialInspection.h"
 #include "editor_render/EditorTextureWorkingSet.h"
 
 #include "EditorTestObjectFiles.h"
@@ -769,6 +771,142 @@ int UvTests(const std::filesystem::path& root)
         "corners without a UV entry report Missing");
     return failures;
 }
+
+// textures.ltx metadata: [association] and [specification] as parsed by
+// build-1935 CResourceManager / CTexture::Preload, CRLF or LF, comments.
+int DescriptionTests()
+{
+    int failures = 0;
+    EditorTextureDescriptions ltx;
+    ltx.Parse("[association]\r\n"
+        "    Crete\\Crete_Plitka2 = crete\\crete_plitka2_detail, 4.000000, usage[diffuse]\r\n"
+        "    ston/wall = det\\det_stoune, 2.5, usage[bump] ; comment\r\n"
+        "    ..\\bad = x, 1, usage[diffuse]\r\n"
+        "\n[Specification]\n"
+        "    act\\act_arm_1 = bump_mode[use:act\\act_arm_1_bump], material[0.50]\n"
+        "    $details = bump_mode[autogen:0.050], material[1.00]\n");
+    const EditorTextureAssociation* plitka = ltx.FindAssociation("crete\\crete_plitka2");
+    const EditorTextureAssociation* wall = ltx.FindAssociation("ston\\wall");
+    failures += Check(ltx.IsLoaded() && ltx.AssociationCount() == 2 && plitka &&
+        plitka->detail == "crete\\crete_plitka2_detail" && plitka->scale == 4.0f &&
+        plitka->usage == "diffuse" && wall && wall->scale == 2.5f && wall->usage == "bump",
+        "associations keep detail, scale and usage under normalized IDs");
+    const EditorTextureSpecification* arm = ltx.FindSpecification("act\\act_arm_1");
+    failures += Check(ltx.SpecificationCount() == 2 && arm &&
+        arm->bumpMode == "use:act\\act_arm_1_bump" && arm->material == 0.5f &&
+        ltx.FindSpecification("$details") && !ltx.FindAssociation("act\\act_arm_1"),
+        "specifications keep bump mode and material");
+    ltx.Clear();
+    failures += Check(!ltx.IsLoaded() && !ltx.FindAssociation("ston\\wall"), "descriptions clear");
+    failures += Check(!ltx.Load(std::filesystem::path("absent-textures.ltx")) && !ltx.IsLoaded(),
+        "an absent textures.ltx is reported, not fatal");
+    return failures;
+}
+
+// Material Inspector model: read-only slot descriptions from decoded
+// geometry, shaders.xr, the texture catalog and the working set.
+int InspectionTests(const std::filesystem::path& root)
+{
+    int failures = 0;
+    Write(root / "gamedata" / "shaders.xr", editor_test_objects::StandardShaderLibrary());
+    Write(root / "gamedata" / "textures" / "test" / "red.dds", BuildDds(4, 4, "DXT1", 1, Bc1Block()));
+    Write(root / "gamedata" / "textures" / "test" / "gray.dds", BuildDds(4, 4, "DXT1", 1, Bc1Block()));
+    const std::string ltx = "[association]\ntest\\red = test\\gray, 3.0, usage[diffuse]\n"
+        "[specification]\ntest\\red = bump_mode[none], material[1.00]\n";
+    Write(root / "gamedata" / "textures" / "textures.ltx", Bytes(ltx.begin(), ltx.end()));
+    std::vector<SurfaceSpec> surfaces(3);
+    surfaces[0].name = "body"; surfaces[0].shader = "default"; surfaces[0].texture = "test\\red";
+    surfaces[1].name = "mark"; surfaces[1].shader = "effects\\wallmark"; surfaces[1].texture = "test\\nothing";
+    surfaces[2].name = "road"; surfaces[2].shader = "levels\\asfalt"; surfaces[2].texture = "test\\gray";
+    surfaces[2].flags = 1;
+    MeshSpec quad{{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}}, {{0, 1, 2}, {0, 2, 3}}};
+    quad.cornerUvs = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+    quad.faceSurface = {0, 1};
+    Write(root / "objects" / "prop.object", BuildObject({quad}, false, 0x0011, surfaces));
+
+    EditorStaticAssetGeometry geometry;
+    std::string reason;
+    EditorStaticMeshDecoder decoder;
+    failures += Check(decoder.Decode(root / "objects", Asset("prop", "prop.object", {quad}), geometry, &reason) ==
+        EditorStaticGeometryDecodeStatus::Decoded, "inspection fixture decodes");
+    EditorGameDataRoot gameData;
+    gameData.Configure(root / "gamedata");
+    EditorTextureWorkingSet textures;
+    textures.Bind(&gameData);
+    textures.Request("test\\red", false, 0);
+    textures.LoadQueuedNow();
+    const std::size_t records = textures.Statistics().records;
+
+    const EditorMaterialInspection inspection =
+        InspectEditorMaterials("prop", nullptr, &geometry, &gameData, &textures);
+    failures += Check(inspection.slots.size() == 3 && inspection.geometryStatus == "decoded" &&
+        inspection.meshes == 1 && inspection.triangles == 2 && !inspection.libraryEntry,
+        "inspection lists every surface of the decoded asset");
+    failures += Check(textures.Statistics().records == records && !textures.HasPendingWork(),
+        "inspection requests no textures");
+    if (inspection.slots.size() == 3)
+    {
+        const auto& body = inspection.slots[0];
+        failures += Check(body.facesKnown && body.faces == 1 && body.meshes == 1 &&
+            body.textureStatus == "Ready" && body.width == 4 && body.mipLevels == 3 &&
+            body.generatedMips && body.sourceMipLevels == 1 && body.warnings.empty() &&
+            body.material.blenderClass == "LM", "a resolved slot reports texture, mips and faces");
+        failures += Check(gameData.Report().descriptionsLoaded &&
+            body.ltxAssociation.find("detail test\\gray x3") == 0 &&
+            body.ltxSpecification == "bump_mode[none] material[1]" &&
+            body.material.detailReference.empty(),
+            "textures.ltx is shown as metadata without adding a detail stage");
+        const auto& mark = inspection.slots[1];
+        const auto hasWarning = [](const EditorMaterialSlotInspection& slot, const char* text)
+        {
+            return std::any_of(slot.warnings.begin(), slot.warnings.end(),
+                [text](const std::string& warning) { return warning.find(text) != std::string::npos; });
+        };
+        failures += Check(mark.material.alphaMode == EditorMaterialAlphaMode::Unsupported &&
+            mark.textureStatus == "Missing" && hasWarning(mark, "Missing") &&
+            hasWarning(mark, "Unsupported"), "an unsupported blender and a missing texture are warned");
+        const auto& road = inspection.slots[2];
+        failures += Check(road.faces == 0 && hasWarning(road, "no faces") &&
+            road.textureStatus.find("not loaded") != std::string::npos && road.texturePath == "test/gray.dds" &&
+            road.material.detailReference == "test\\detail" && hasWarning(road, "detail texture"),
+            "an unused slot, an unloaded texture and a missing detail map are reported");
+        const auto rows = DescribeEditorMaterialSlot(body);
+        const auto row = [&rows](const char* key)
+        {
+            for (const auto& [name, value] : rows) if (name == key) return value;
+            return std::string("<absent>");
+        };
+        failures += Check(row("Alpha Policy") == "opaque" && row("Sidedness") == "one-sided" &&
+            row("Mip Levels").find("generated") != std::string::npos && row("Dimensions") == "4 x 4" &&
+            row("Lighting").find("lit") == 0, "slot rows describe policy, sidedness and mips");
+        const auto roadRows = DescribeEditorMaterialSlot(road);
+        failures += Check(std::any_of(roadRows.begin(), roadRows.end(),
+                [](const auto& entry) { return entry.first == "Detail Texture"; }) &&
+            DescribeEditorMaterialAlphaPolicy(mark.material).find("unsupported") == 0,
+            "detail and unsupported policies are described");
+    }
+
+    // Without a game-data root the shaders and textures stay unresolved.
+    const EditorMaterialInspection bare = InspectEditorMaterials("prop", nullptr, &geometry, nullptr, nullptr);
+    failures += Check(bare.slots.size() == 3 &&
+        bare.slots[0].material.status == EditorMaterialStatus::NoShaderLibrary &&
+        bare.slots[0].textureStatus.find("no game-data root") != std::string::npos,
+        "without game data the inspector says what cannot be resolved");
+
+    // Object Library entry without decoded geometry: faces are unknown.
+    EditorObjectLibraryEntry entry;
+    entry.referenceId = "prop";
+    entry.sourceRelativeFile = "prop.object";
+    entry.meshCount = 1;
+    entry.surfaces = geometry.surfaces;
+    const EditorMaterialInspection header = InspectEditorMaterials("prop", &entry, nullptr, &gameData, &textures);
+    failures += Check(header.libraryEntry && header.slots.size() == 3 && !header.slots[0].facesKnown &&
+        header.geometryStatus.find("not decoded") == 0 && header.sourceFile == "prop.object",
+        "library entries are inspected from their surface records");
+    const EditorMaterialInspection absent = InspectEditorMaterials("absent", nullptr, nullptr, &gameData, &textures);
+    failures += Check(absent.slots.empty() && !absent.warnings.empty(), "an unknown asset has no slots");
+    return failures;
+}
 }
 
 int RunEditorMaterialTests()
@@ -786,6 +924,8 @@ int RunEditorMaterialTests()
     failures += UvTests(root / "objects");
     failures += GameDataRootTests(root / "roots");
     failures += TextureWorkingSetTests(root / "workingset");
+    failures += DescriptionTests();
+    failures += InspectionTests(root / "inspection");
     std::error_code error;
     std::filesystem::remove_all(root, error);
     return failures;

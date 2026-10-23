@@ -1,6 +1,8 @@
 #include "editor_assets/EditorHistoricalTexture.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cwctype>
 #include <fstream>
 #include <system_error>
@@ -251,4 +253,115 @@ const char* ToString(EditorTextureLoadStatus value)
     case EditorTextureLoadStatus::Unavailable: return "Unavailable";
     }
     return "Unknown";
+}
+
+namespace
+{
+std::string_view Trim(std::string_view text)
+{
+    const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    while (!text.empty() && space(text.front())) text.remove_prefix(1);
+    while (!text.empty() && space(text.back())) text.remove_suffix(1);
+    return text;
+}
+
+// Text between "<name>[" and the next ']' (empty when absent).
+std::string Bracketed(std::string_view text, std::string_view name)
+{
+    const std::size_t start = text.find(std::string(name) + "[");
+    if (start == std::string_view::npos) return {};
+    const std::size_t first = start + name.size() + 1;
+    const std::size_t end = text.find(']', first);
+    return end == std::string_view::npos ? std::string() : std::string(text.substr(first, end - first));
+}
+
+float LeadingFloat(std::string_view text)
+{
+    const std::string value(Trim(text));
+    char* end = nullptr;
+    const float parsed = std::strtof(value.c_str(), &end);
+    return end == value.c_str() ? 0.0f : parsed;
+}
+}
+
+bool EditorTextureDescriptions::Load(const std::filesystem::path& file, std::string* reason,
+    std::size_t maximumBytes)
+{
+    Clear();
+    std::error_code error;
+    const auto size = std::filesystem::file_size(file, error);
+    if (error) return Fail("textures.ltx is absent or unreadable", reason);
+    if (size > maximumBytes) return Fail("textures.ltx exceeds the size limit", reason);
+    std::ifstream stream(file, std::ios::binary);
+    std::string text(static_cast<std::size_t>(size), '\0');
+    if (!stream || !stream.read(text.data(), static_cast<std::streamsize>(text.size())))
+        return Fail("textures.ltx could not be read", reason);
+    Parse(text);
+    return true;
+}
+
+void EditorTextureDescriptions::Parse(std::string_view text)
+{
+    Clear();
+    std::string section;
+    while (!text.empty())
+    {
+        const std::size_t newline = text.find('\n');
+        std::string_view line = text.substr(0, newline);
+        text = newline == std::string_view::npos ? std::string_view() : text.substr(newline + 1);
+        const std::size_t comment = line.find(';');
+        if (comment != std::string_view::npos) line = line.substr(0, comment);
+        line = Trim(line);
+        if (line.empty()) continue;
+        if (line.front() == '[')
+        {
+            const std::size_t close = line.find(']');
+            section.assign(line.substr(1, close == std::string_view::npos ? std::string_view::npos : close - 1));
+            std::transform(section.begin(), section.end(), section.begin(),
+                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            continue;
+        }
+        const std::size_t equals = line.find('=');
+        if (equals == std::string_view::npos) continue;
+        std::string id;
+        if (!NormalizeEditorTextureReference(Trim(line.substr(0, equals)), id)) continue;
+        const std::string_view value = Trim(line.substr(equals + 1));
+        if (section == "association")
+        {
+            // sscanf("%[^,],%f") in CResourceManager::OnDeviceCreate.
+            EditorTextureAssociation association;
+            const std::size_t comma = value.find(',');
+            association.detail = std::string(Trim(value.substr(0, comma)));
+            if (comma != std::string_view::npos) association.scale = LeadingFloat(value.substr(comma + 1));
+            association.usage = Bracketed(value, "usage");
+            associations_[id] = std::move(association);
+        }
+        else if (section == "specification")
+        {
+            EditorTextureSpecification specification;
+            specification.bumpMode = Bracketed(value, "bump_mode");
+            specification.material = LeadingFloat(Bracketed(value, "material"));
+            specifications_[id] = std::move(specification);
+        }
+    }
+    loaded_ = true;
+}
+
+void EditorTextureDescriptions::Clear()
+{
+    associations_.clear();
+    specifications_.clear();
+    loaded_ = false;
+}
+
+const EditorTextureAssociation* EditorTextureDescriptions::FindAssociation(std::string_view textureId) const
+{
+    const auto found = associations_.find(std::string(textureId));
+    return found == associations_.end() ? nullptr : &found->second;
+}
+
+const EditorTextureSpecification* EditorTextureDescriptions::FindSpecification(std::string_view textureId) const
+{
+    const auto found = specifications_.find(std::string(textureId));
+    return found == specifications_.end() ? nullptr : &found->second;
 }

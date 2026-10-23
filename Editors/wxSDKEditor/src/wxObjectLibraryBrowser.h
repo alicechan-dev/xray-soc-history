@@ -26,6 +26,8 @@ public:
     void RefreshDetails();
     void SetLoadHandler(std::function<void()> handler) { load_ = std::move(handler); }
     void SetClearHandler(std::function<void()> handler) { clear_ = std::move(handler); }
+    // Reference ID of the selected entry; empty without a selection.
+    std::string SelectedReferenceId() const;
 
 private:
     void RefreshEntries();

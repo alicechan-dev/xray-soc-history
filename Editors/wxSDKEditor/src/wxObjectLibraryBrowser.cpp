@@ -149,6 +149,13 @@ void wxObjectLibraryBrowser::UpdateDetails()
     details_->SetValue(wxString::FromUTF8(out.str()));
 }
 
+std::string wxObjectLibraryBrowser::SelectedReferenceId() const
+{
+    const int selection = entries_->GetSelection();
+    if (selection == wxNOT_FOUND || static_cast<std::size_t>(selection) >= visible_.size()) return {};
+    return visible_[selection]->referenceId;
+}
+
 void wxObjectLibraryBrowser::OnFilter(wxCommandEvent&) { RefreshEntries(); }
 void wxObjectLibraryBrowser::OnSelection(wxCommandEvent&) { UpdateDetails(); }
 void wxObjectLibraryBrowser::OnActivate(wxCommandEvent&)

@@ -28,6 +28,7 @@ set(XR_WX_SDK_EDITOR_MODEL_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_render/EditorAssetWorkQueue.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_render/EditorGeometryDecodeWorker.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_render/EditorTextureWorkingSet.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_render/EditorMaterialInspection.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_app/EditorStartupTimeline.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_render/EditorRenderProjection.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_render/EditorRenderOverlay.cpp"
@@ -110,6 +111,7 @@ set(XR_WX_SDK_EDITOR_MODEL_HEADERS
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_render/EditorAssetWorkQueue.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_render/EditorGeometryDecodeWorker.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_render/EditorTextureWorkingSet.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_render/EditorMaterialInspection.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_app/EditorStartupTimeline.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_render/EditorRenderProjection.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_render/EditorRenderOverlay.h"
@@ -181,6 +183,7 @@ set(XR_WX_SDK_EDITOR_SOURCES
   src/MainFrame.cpp
   src/wxAssetBrowser.cpp
   src/wxObjectLibraryBrowser.cpp
+  src/wxMaterialInspector.cpp
   src/wxDialogService.cpp
   src/wxEditorTree.cpp
   src/wxEditorViewport.cpp
@@ -198,6 +201,7 @@ set(XR_WX_SDK_EDITOR_HEADERS
   src/MainFrame.h
   src/wxAssetBrowser.h
   src/wxObjectLibraryBrowser.h
+  src/wxMaterialInspector.h
   src/wxDialogService.h
   src/wxEditorTree.h
   src/wxEditorViewport.h

@@ -26,6 +26,7 @@ class wxEditorViewport;
 class wxKeyEvent;
 class wxPropertyPanel;
 class wxSceneInspector;
+class wxMaterialInspector;
 class wxTextCtrl;
 class wxTreeEvent;
 class wxCloseEvent;
@@ -138,6 +139,9 @@ private:
     void OnInspectHistoricalScene(wxCommandEvent& event);
     void OnToggleSceneInspector(wxCommandEvent& event);
     void OnUpdateSceneInspector(wxUpdateUIEvent& event);
+    // Rebuilds the Material Inspector when its asset, decoded geometry,
+    // texture states or game-data root changed (polled while it is shown).
+    void RefreshMaterialInspector(bool force);
     void OnFindItem(wxCommandEvent& event);
     void OnClearSelection(wxCommandEvent& event);
     void OnShowSelection(wxCommandEvent& event);
@@ -152,6 +156,8 @@ private:
     wxTextCtrl* output_ = nullptr;
     wxEditorViewport* viewport_ = nullptr;
     wxSceneInspector* sceneInspector_ = nullptr;
+    wxMaterialInspector* materialInspector_ = nullptr;
+    std::string materialInspectorKey_;
     wxAuiManager auiManager_;
     wxString defaultPerspective_;
     EditorDocument document_;

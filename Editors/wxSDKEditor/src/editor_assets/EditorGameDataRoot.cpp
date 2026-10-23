@@ -35,6 +35,9 @@ std::string EditorGameDataRootReport::Summary() const
     if (textures.skippedLinks) text += ", " + std::to_string(textures.skippedLinks) + " links skipped";
     text += shadersLoaded ? "; shaders.xr: " + std::to_string(blenders) + " blenders" :
         "; shaders.xr unavailable (" + shaderReason + ")";
+    if (descriptionsLoaded)
+        text += "; textures.ltx: " + std::to_string(associations) + " associations, " +
+            std::to_string(specifications) + " specifications (metadata)";
     return text;
 }
 
@@ -102,6 +105,11 @@ const EditorGameDataRootReport& EditorGameDataRoot::Configure(
     else
         report_.shadersLoaded = shaders_.Load(report_.shaderLibrary, &report_.shaderReason);
     report_.blenders = shaders_.Count();
+    // Optional; its absence changes nothing in the preview.
+    if (report_.texturesIndexed && IsFile(report_.textureRoot / "textures.ltx"))
+        report_.descriptionsLoaded = descriptions_.Load(report_.textureRoot / "textures.ltx");
+    report_.associations = descriptions_.AssociationCount();
+    report_.specifications = descriptions_.SpecificationCount();
     ++generation_;
     return report_;
 }
@@ -111,6 +119,7 @@ void EditorGameDataRoot::Clear()
     report_ = {};
     textures_.Clear();
     shaders_.Clear();
+    descriptions_.Clear();
     ++generation_;
 }
 

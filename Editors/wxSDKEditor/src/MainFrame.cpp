@@ -14,6 +14,9 @@
 #include "editor_app/EditorStartupTimeline.h"
 #include "wxPropertyPanel.h"
 #include "wxSceneInspector.h"
+#include "wxMaterialInspector.h"
+#include "editor_render/EditorMaterialInspection.h"
+#include "editor_render/EditorRenderGeometryCache.h"
 
 #include <filesystem>
 #include <chrono>
@@ -63,6 +66,7 @@ enum
     IdViewAssetBrowser,
     IdViewObjectLibrary,
     IdViewSceneInspector,
+    IdViewMaterialInspector,
     IdResetLayout,
     IdToggleViewportGrid,
     IdResetViewportCamera,
@@ -156,6 +160,7 @@ const char* OutputPane = "output";
 const char* AssetBrowserPane = "asset_browser";
 const char* ObjectLibraryPane = "object_library";
 const char* SceneInspectorPane = "scene_inspector";
+const char* MaterialInspectorPane = "material_inspector";
 const char* ViewportPane = "viewport";
 const char* PerspectiveKey = "/layout/aui_perspective";
 const char* InvertHorizontalKey = "/camera/invert_horizontal";
@@ -236,6 +241,7 @@ void wxSDKEditorFrame::CreateMenus()
     viewMenu->AppendCheckItem(IdViewAssetBrowser, "&Asset Browser");
     viewMenu->AppendCheckItem(IdViewObjectLibrary, "Object &Library");
     viewMenu->AppendCheckItem(IdViewSceneInspector, "Scene &Inspector");
+    viewMenu->AppendCheckItem(IdViewMaterialInspector, "&Material Inspector");
     viewMenu->AppendSeparator();
     viewMenu->Append(IdResetLayout, "&Reset Layout");
     viewMenu->AppendSeparator();
@@ -440,6 +446,13 @@ void wxSDKEditorFrame::CreateMenus()
         this, IdViewObjectLibrary);
     Bind(wxEVT_UPDATE_UI, &wxSDKEditorFrame::OnUpdateSceneInspector,
         this, IdViewSceneInspector);
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) {
+        TogglePane(MaterialInspectorPane);
+        RefreshMaterialInspector(true);
+    }, IdViewMaterialInspector);
+    Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& event) {
+        UpdatePaneMenu(event, MaterialInspectorPane);
+    }, IdViewMaterialInspector);
     Bind(wxEVT_MENU, &wxSDKEditorFrame::OnToggleViewportGrid,
         this, IdToggleViewportGrid);
     Bind(wxEVT_MENU, &wxSDKEditorFrame::OnResetViewportCamera,
@@ -953,6 +966,7 @@ void wxSDKEditorFrame::CreateWorkspace()
     objectLibraryBrowser_ = new wxObjectLibraryBrowser(this);
     objectLibraryBrowser_->SetGameDataRoot(&gameDataRoot_);
     sceneInspector_ = new wxSceneInspector(this);
+    materialInspector_ = new wxMaterialInspector(this);
 
     auiManager_.AddPane(treePanel, wxAuiPaneInfo().Name(SceneTreePane)
         .Caption("Scene / Objects").Left().Layer(1).Position(0)
@@ -978,6 +992,11 @@ void wxSDKEditorFrame::CreateWorkspace()
         wxAuiPaneInfo().Name(SceneInspectorPane).Caption("Scene Inspector")
         .Right().Layer(2).Position(1).BestSize(380, 500)
         .MinSize(260, 220).CloseButton(true).MaximizeButton(true)
+        .Resizable(true).Hide());
+    auiManager_.AddPane(materialInspector_,
+        wxAuiPaneInfo().Name(MaterialInspectorPane).Caption("Material Inspector")
+        .Right().Layer(2).Position(2).BestSize(440, 560)
+        .MinSize(280, 240).CloseButton(true).MaximizeButton(true)
         .Resizable(true).Hide());
     auiManager_.AddPane(viewport_, wxAuiPaneInfo().Name(ViewportPane)
         .Caption("Viewport").CenterPane().PaneBorder(false)
@@ -1657,6 +1676,45 @@ void wxSDKEditorFrame::OnBackgroundTimer(wxTimerEvent&)
     }
     UpdateBackgroundStatus();
     ReportNewStartupTimings();
+    RefreshMaterialInspector(false);
+}
+
+void wxSDKEditorFrame::RefreshMaterialInspector(bool force)
+{
+    if (!materialInspector_ || !treePresenter_ ||
+        !auiManager_.GetPane(MaterialInspectorPane).IsShown())
+        return;
+    // The scene selection wins; otherwise the Object Library selection.
+    std::string assetId = viewport_->SelectedAssetId();
+    const char* origin = "scene selection";
+    if (assetId.empty())
+    {
+        assetId = objectLibraryBrowser_->SelectedReferenceId();
+        origin = "Object Library selection";
+    }
+    const auto& geometryCache = treePresenter_->GeometryCache();
+    const EditorStaticAssetGeometry* geometry =
+        assetId.empty() ? nullptr : geometryCache.Find(assetId);
+    const auto& textures = viewport_->TextureStatistics();
+    const std::string key = assetId + '|' + origin + '|' + (geometry ? "g" : "-") + '|' +
+        std::to_string(textures.generation) + '|' + std::to_string(textures.records) + '|' +
+        std::to_string(textures.ready + textures.resident) + '|' +
+        std::to_string(textures.missing + textures.unsupported + textures.malformed +
+            textures.invalid + textures.unavailable) + '|' +
+        std::to_string(gameDataRoot_.Generation()) + '|' +
+        std::to_string(treePresenter_->ObjectLibrary().Entries().size());
+    if (!force && key == materialInspectorKey_) return;
+    materialInspectorKey_ = key;
+    if (assetId.empty())
+    {
+        materialInspector_->ShowPlaceholder(
+            "Select an object in the scene or an Object Library entry.");
+        return;
+    }
+    const auto entries = treePresenter_->ObjectLibrary().Find(assetId);
+    materialInspector_->SetInspection(InspectEditorMaterials(assetId,
+        entries.empty() ? nullptr : entries.front(), geometry, &gameDataRoot_,
+        &viewport_->TextureWorkingSet()), origin);
 }
 
 void wxSDKEditorFrame::OnObjectLibrarySummary(wxCommandEvent&)

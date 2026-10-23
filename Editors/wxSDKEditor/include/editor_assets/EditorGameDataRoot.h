@@ -26,6 +26,9 @@ struct EditorGameDataRootReport
     std::size_t blenders = 0;
     std::string textureReason;
     std::string shaderReason;
+    bool descriptionsLoaded = false;  // textures.ltx (metadata only)
+    std::size_t associations = 0;
+    std::size_t specifications = 0;
 
     bool Usable() const { return texturesIndexed; }
     std::string Summary() const;
@@ -56,6 +59,7 @@ public:
     const EditorGameDataRootReport& Report() const { return report_; }
     const EditorHistoricalTextureCatalog& Textures() const { return textures_; }
     const EditorHistoricalShaderLibrary& Shaders() const { return shaders_; }
+    const EditorTextureDescriptions& Descriptions() const { return descriptions_; }
     // Changes whenever the configuration changes; caches keyed on materials
     // or textures compare it to invalidate.
     std::size_t Generation() const { return generation_; }
@@ -66,6 +70,7 @@ private:
     EditorGameDataRootReport report_;
     EditorHistoricalTextureCatalog textures_;
     EditorHistoricalShaderLibrary shaders_;
+    EditorTextureDescriptions descriptions_;
     std::size_t generation_ = 0;
 };
 

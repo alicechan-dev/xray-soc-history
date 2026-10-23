@@ -98,4 +98,47 @@ EditorTextureLoadStatus LoadEditorHistoricalTexture(
 const char* ToString(EditorTextureResolutionStatus value);
 const char* ToString(EditorTextureLoadStatus value);
 
+// "$game_textures$\textures.ltx" as read by build-1935 CResourceManager.
+// [association] "<texture> = <detail>, <scale>, usage[...]" names the detail
+// map of the game's level passes (R1 lmap_dt / vert_dt, chosen by
+// CBlender_Compile when bDetail is set); [specification]
+// "bump_mode[...], material[<value>]" is read by CTexture::Preload.  The
+// editor path (CBlender_Compile::bEditor) compiles the base stage only and
+// uses neither, so the preview never applies them; they are shown as
+// metadata.  Keys are normalized texture IDs.
+struct EditorTextureAssociation
+{
+    std::string detail;     // as written (detail texture reference)
+    float scale = 0.0f;
+    std::string usage;      // "diffuse", "bump" or "diffuse_or_bump"
+};
+
+struct EditorTextureSpecification
+{
+    std::string bumpMode;   // e.g. "none", "autogen:0.050", "use:<texture>"
+    float material = 0.0f;
+};
+
+class EditorTextureDescriptions
+{
+public:
+    // Reads at most `maximumBytes`; a larger or unreadable file is rejected.
+    bool Load(const std::filesystem::path& file, std::string* reason = nullptr,
+        std::size_t maximumBytes = 4u * 1024u * 1024u);
+    // Parses LTX text (CRLF or LF; ';' starts a comment).
+    void Parse(std::string_view text);
+    void Clear();
+
+    bool IsLoaded() const { return loaded_; }
+    std::size_t AssociationCount() const { return associations_.size(); }
+    std::size_t SpecificationCount() const { return specifications_.size(); }
+    const EditorTextureAssociation* FindAssociation(std::string_view textureId) const;
+    const EditorTextureSpecification* FindSpecification(std::string_view textureId) const;
+
+private:
+    std::unordered_map<std::string, EditorTextureAssociation> associations_;
+    std::unordered_map<std::string, EditorTextureSpecification> specifications_;
+    bool loaded_ = false;
+};
+
 #endif
