@@ -138,7 +138,12 @@ void wxObjectLibraryBrowser::UpdateDetails()
         {
             const EditorTextureResolution resolved = gameData_->Textures().Resolve(s.texture);
             if (resolved.status == EditorTextureResolutionStatus::Resolved)
+            {
                 out << "resolved: " << resolved.relativePath.generic_string();
+                if (resolved.sequence.present)
+                    out << " (texture sequence, " <<
+                        DescribeEditorTextureSequenceFrame(resolved.sequence) << ")";
+            }
             else out << ToString(resolved.status) << " (" << resolved.reason << ")";
         }
         out << "\n      UV Map: " << (s.vmap.empty() ? "(unnamed)" : s.vmap);

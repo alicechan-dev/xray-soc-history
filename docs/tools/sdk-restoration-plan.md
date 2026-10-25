@@ -9,13 +9,14 @@ options, S_SET passes, `BmmDold` detail maps, per-instance late-pass
 sorting, a read-only Material Inspector and Material Debug modes
 ([Material fidelity](wx-editor-material-fidelity.md)). `textures.ltx` was
 confirmed from source to feed only the game's level passes, so it is shown
-as metadata and not applied. Environment maps, lightmaps, animated `.seq`
-textures, per-triangle transparency sorting, skeletal rendering,
+as metadata and not applied. `.seq` texture sequences show their first
+frame. Environment maps, lightmaps, sequence animation, video textures,
+per-triangle transparency sorting, skeletal rendering,
 animation, xrLC and level export remain deferred. The sorted late pass
 now draws instanced runs. Next safe steps: decide whether the shadow
 volume or the default key light should change (the lower historical sun
-costs about 0.2 ms of shadow-pass time), an optional first-frame preview
-of `.seq` sequences, and per-surface diagnostics in the Scene Inspector.
+costs about 0.2 ms of shadow-pass time), optionally animating `.seq`
+sequences, and per-surface diagnostics in the Scene Inspector.
 
 The previous milestone added smoothing-aware corner normals and Smooth Solid
 viewport shading.

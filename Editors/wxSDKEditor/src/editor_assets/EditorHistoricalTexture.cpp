@@ -85,10 +85,87 @@ bool NormalizeEditorTextureReference(std::string_view reference, std::string& id
     return true;
 }
 
+namespace
+{
+// Normalized ID of a root-relative file without its 4-character extension.
+bool IdOfFile(const std::filesystem::path& relative, std::string& id)
+{
+    std::string source;
+    try { source = relative.generic_string(); }
+    catch (...) { return false; }
+    if (source.size() <= 4) return false;
+    source.resize(source.size() - 4);
+    return NormalizeEditorTextureReference(source, id);
+}
+
+constexpr std::size_t MaximumSequenceBytes = 64u * 1024u;
+constexpr std::size_t MaximumSequenceFrames = 4096;
+}
+
+EditorTextureSequence ParseEditorTextureSequence(std::string_view text)
+{
+    EditorTextureSequence sequence;
+    std::size_t position = 0;
+    const auto terminator = [](char c) { return c == '\r' || c == '\n'; };
+    // IReader::r_string.
+    const auto line = [&]()
+    {
+        std::string value;
+        while (position < text.size())
+        {
+            if (terminator(text[position]))
+            {
+                ++position;
+                if (position < text.size() && terminator(text[position])) ++position;
+                return value;
+            }
+            value.push_back(text[position++]);
+        }
+        return value;
+    };
+    const auto lower = [](std::string value)
+    {
+        for (char& c : value) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return value;
+    };
+    std::string rate = line();
+    if (lower(rate) == "cycled")
+    {
+        sequence.cycled = true;
+        rate = line();
+    }
+    sequence.framesPerSecond = static_cast<unsigned>((std::max)(0, std::atoi(rate.c_str())));
+    while (position < text.size() && sequence.frames.size() < MaximumSequenceFrames)
+    {
+        std::string frame = line();
+        // _Trim: leading and trailing blanks.
+        const auto blank = [](char c) { return c == ' ' || c == '\t'; };
+        while (!frame.empty() && blank(frame.back())) frame.pop_back();
+        std::size_t first = 0;
+        while (first < frame.size() && blank(frame[first])) ++first;
+        frame.erase(0, first);
+        if (!frame.empty()) sequence.frames.push_back(std::move(frame));
+    }
+    return sequence;
+}
+
+std::string DescribeEditorTextureSequenceFrame(const EditorTextureSequenceFrame& frame)
+{
+    if (!frame.present) return {};
+    std::string text = "frame " + std::to_string(frame.frameIndex + 1) + " of " +
+        std::to_string(frame.frames) + " (" + frame.frame + "), " +
+        std::to_string(frame.framesPerSecond) + " fps";
+    if (frame.cycled) text += ", cycled";
+    if (frame.skipped) text += ", " + std::to_string(frame.skipped) + " earlier frame(s) without a .dds";
+    return text;
+}
+
 void EditorHistoricalTextureCatalog::Clear()
 {
     root_.clear();
     entries_.clear();
+    sequences_.clear();
+    videos_.clear();
     statistics_ = {};
     built_ = false;
     ++generation_;
@@ -106,7 +183,7 @@ bool EditorHistoricalTextureCatalog::Build(const std::filesystem::path& root,
         std::filesystem::directory_options::skip_permission_denied, error), end;
     if (error) return Fail("Texture root cannot be listed.", reason);
     std::size_t files = 0;
-    std::vector<std::filesystem::path> listing;
+    std::vector<std::filesystem::path> listing, sequenceFiles, videoFiles;
     EditorTextureCatalogStatistics skipped;
     for (; it != end; it.increment(error))
     {
@@ -129,10 +206,29 @@ bool EditorHistoricalTextureCatalog::Build(const std::filesystem::path& root,
             return Fail("Texture root exceeds the file-count limit.", reason);
         std::wstring extension = entry.path().extension().wstring();
         std::transform(extension.begin(), extension.end(), extension.begin(), ::towlower);
-        if (extension != L".dds") continue;
-        listing.push_back(entry.path().lexically_relative(canonical));
+        if (extension == L".dds") listing.push_back(entry.path().lexically_relative(canonical));
+        else if (extension == L".seq") sequenceFiles.push_back(entry.path());
+        else if (extension == L".avi") videoFiles.push_back(entry.path().lexically_relative(canonical));
     }
     BuildFromListing(canonical, listing);
+    for (const auto& file : sequenceFiles)
+    {
+        EditorTextureSequence sequence;
+        const auto size = std::filesystem::file_size(file, error);
+        std::string text;
+        if (error || size > MaximumSequenceBytes)
+            sequence.reason = "Texture sequence file is unreadable or larger than 64 KiB.";
+        else
+        {
+            text.resize(static_cast<std::size_t>(size));
+            std::ifstream stream(file, std::ios::binary);
+            if (!stream.read(text.data(), static_cast<std::streamsize>(text.size())))
+                sequence.reason = "Texture sequence file could not be read.";
+            else sequence = ParseEditorTextureSequence(text);
+        }
+        AddSequence(file.lexically_relative(canonical), std::move(sequence));
+    }
+    for (const auto& file : videoFiles) AddVideo(file);
     statistics_.skippedLinks += skipped.skippedLinks;
     statistics_.skippedOther += skipped.skippedOther;
     if (reason) reason->clear();
@@ -145,14 +241,8 @@ void EditorHistoricalTextureCatalog::BuildFromListing(const std::filesystem::pat
     Clear();
     for (const auto& relative : relativeDdsPaths)
     {
-        std::string idSource;
-        try { idSource = relative.generic_string(); }
-        catch (...) { ++statistics_.skippedOther; continue; }
-        if (idSource.size() <= 4) { ++statistics_.skippedOther; continue; }
-        idSource.resize(idSource.size() - 4);
         std::string id;
-        if (!NormalizeEditorTextureReference(idSource, id))
-        { ++statistics_.skippedOther; continue; }
+        if (!IdOfFile(relative, id)) { ++statistics_.skippedOther; continue; }
         auto& paths = entries_[id];
         paths.push_back(relative);
         if (paths.size() == 2) ++statistics_.collisions;
@@ -162,6 +252,35 @@ void EditorHistoricalTextureCatalog::BuildFromListing(const std::filesystem::pat
     root_ = root;
     statistics_.textures = entries_.size();
     built_ = true;
+}
+
+void EditorHistoricalTextureCatalog::AddSequence(const std::filesystem::path& relativeSeqPath,
+    EditorTextureSequence sequence)
+{
+    std::string id;
+    if (!IdOfFile(relativeSeqPath, id)) { ++statistics_.skippedOther; return; }
+    sequence.relativePath = relativeSeqPath;
+    const auto inserted = sequences_.emplace(id, std::move(sequence));
+    if (!inserted.second)
+    {
+        inserted.first->second.ambiguous = true;
+        ++statistics_.collisions;
+    }
+    statistics_.sequences = sequences_.size();
+}
+
+void EditorHistoricalTextureCatalog::AddVideo(const std::filesystem::path& relativeAviPath)
+{
+    std::string id;
+    if (!IdOfFile(relativeAviPath, id)) { ++statistics_.skippedOther; return; }
+    videos_.emplace(id, relativeAviPath);
+    statistics_.videos = videos_.size();
+}
+
+const EditorTextureSequence* EditorHistoricalTextureCatalog::FindSequence(std::string_view id) const
+{
+    const auto found = sequences_.find(std::string(id));
+    return found == sequences_.end() ? nullptr : &found->second;
 }
 
 EditorTextureResolution EditorHistoricalTextureCatalog::Resolve(
@@ -176,6 +295,52 @@ EditorTextureResolution EditorHistoricalTextureCatalog::Resolve(
     if (!NormalizeEditorTextureReference(reference, result.id, &result.reason))
     {
         result.status = EditorTextureResolutionStatus::InvalidReference;
+        return result;
+    }
+    if (videos_.count(result.id))
+    {
+        result.status = EditorTextureResolutionStatus::Unsupported;
+        result.reason = "The engine plays " + result.id + ".avi here; video textures are not previewed.";
+        return result;
+    }
+    if (const auto sequence = sequences_.find(result.id); sequence != sequences_.end())
+    {
+        const EditorTextureSequence& seq = sequence->second;
+        if (seq.ambiguous)
+        {
+            result.status = EditorTextureResolutionStatus::Ambiguous;
+            result.reason = "Several texture sequence files differ only by letter case.";
+            return result;
+        }
+        if (!seq.reason.empty())
+        {
+            result.status = EditorTextureResolutionStatus::Missing;
+            result.reason = seq.reason;
+            return result;
+        }
+        // CRender::texture_load: the name up to its first '.', plus ".dds".
+        for (std::size_t index = 0; index < seq.frames.size(); ++index)
+        {
+            const std::string& frame = seq.frames[index];
+            std::string frameId;
+            if (!NormalizeEditorTextureReference(frame.substr(0, frame.find('.')), frameId)) continue;
+            const auto found = entries_.find(frameId);
+            if (found == entries_.end() || found->second.size() != 1) continue;
+            result.status = EditorTextureResolutionStatus::Resolved;
+            result.relativePath = found->second.front();
+            result.sequence.present = true;
+            result.sequence.sequencePath = seq.relativePath;
+            result.sequence.frame = frame;
+            result.sequence.frameIndex = index;
+            result.sequence.frames = seq.frames.size();
+            result.sequence.skipped = index;
+            result.sequence.framesPerSecond = seq.framesPerSecond;
+            result.sequence.cycled = seq.cycled;
+            return result;
+        }
+        result.status = EditorTextureResolutionStatus::Missing;
+        result.reason = "Texture sequence " + result.id + ".seq lists " +
+            std::to_string(seq.frames.size()) + " frame(s); none has a .dds.";
         return result;
     }
     const auto found = entries_.find(result.id);
@@ -236,6 +401,7 @@ const char* ToString(EditorTextureResolutionStatus value)
     case EditorTextureResolutionStatus::Ambiguous: return "Ambiguous";
     case EditorTextureResolutionStatus::InvalidReference: return "InvalidReference";
     case EditorTextureResolutionStatus::NoCatalog: return "NoCatalog";
+    case EditorTextureResolutionStatus::Unsupported: return "Unsupported";
     }
     return "Unknown";
 }

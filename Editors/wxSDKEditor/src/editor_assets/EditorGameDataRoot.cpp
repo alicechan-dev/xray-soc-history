@@ -31,6 +31,8 @@ std::string EditorGameDataRootReport::Summary() const
     if (!configured) return "Game-data root is not configured.";
     if (!texturesIndexed) return "Textures unavailable: " + textureReason;
     std::string text = std::to_string(textures.textures) + " textures indexed";
+    if (textures.sequences) text += ", " + std::to_string(textures.sequences) + " texture sequences";
+    if (textures.videos) text += ", " + std::to_string(textures.videos) + " videos (not previewed)";
     if (textures.collisions) text += ", " + std::to_string(textures.collisions) + " case collisions";
     if (textures.skippedLinks) text += ", " + std::to_string(textures.skippedLinks) + " links skipped";
     text += shadersLoaded ? "; shaders.xr: " + std::to_string(blenders) + " blenders" :
@@ -126,5 +128,24 @@ void EditorGameDataRoot::Clear()
 EditorHistoricalMaterial EditorGameDataRoot::ResolveMaterial(
     const EditorHistoricalSurface& surface) const
 {
-    return ResolveEditorHistoricalMaterial(surface, shaders_.IsLoaded() ? &shaders_ : nullptr);
+    EditorHistoricalMaterial material =
+        ResolveEditorHistoricalMaterial(surface, shaders_.IsLoaded() ? &shaders_ : nullptr);
+    if (!textures_.IsBuilt() || material.fidelity == EditorMaterialFidelity::Unsupported)
+        return material;
+    // A texture sequence is drawn at its frame of time 0, not animated.
+    const auto note = [&](const std::string& id, const char* stage)
+    {
+        if (id.empty()) return;
+        const EditorTextureResolution resolved = textures_.Resolve(id);
+        if (!resolved.sequence.present) return;
+        if (material.fidelity == EditorMaterialFidelity::Exact)
+            material.fidelity = EditorMaterialFidelity::Approximate;
+        if (!material.fidelityNote.empty()) material.fidelityNote += " ";
+        material.fidelityNote += std::string(stage) + " is the animated sequence " + id +
+            ".seq, shown at its first frame (" +
+            DescribeEditorTextureSequenceFrame(resolved.sequence) + ").";
+    };
+    if (!material.whiteBase) note(material.textureId, "Base texture");
+    note(material.detailTextureId, "Detail map");
+    return material;
 }

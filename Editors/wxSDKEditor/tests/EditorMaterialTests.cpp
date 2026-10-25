@@ -803,6 +803,90 @@ int DescriptionTests()
     return failures;
 }
 
+// "<id>.seq" texture sequences as CTexture::Load reads them: precedence over
+// "<id>.dds", frames cut at their first '.', missing frames skipped.
+int SequenceTests(const std::filesystem::path& root)
+{
+    int failures = 0;
+    const EditorTextureSequence parsed = ParseEditorTextureSequence(
+        "CYCLED\r\n15\r\nwater\\pool_000.tga\r\n\r\n  water\\pool_001.tga \t\r\n\r\nlast");
+    failures += Check(parsed.cycled && parsed.framesPerSecond == 15 && parsed.frames.size() == 3 &&
+        parsed.frames[1] == "water\\pool_001.tga" && parsed.frames[2] == "last",
+        "sequences parse cycled, rate and trimmed frames with r_string line rules");
+    const EditorTextureSequence plain = ParseEditorTextureSequence("cycled \n12\nx.tga\n");
+    failures += Check(!plain.cycled && plain.framesPerSecond == 0 && plain.frames.size() == 2,
+        "only an exact \"cycled\" line marks a cycled sequence");
+
+    EditorHistoricalTextureCatalog catalog;
+    catalog.BuildFromListing(root, {"water/pool.dds", "water/pool_001.dds", "water/pool_002.dds",
+        "movie/intro.dds", "other.dds"});
+    catalog.AddSequence("water/pool.seq", ParseEditorTextureSequence(
+        "cycled\n15\nwater\\pool_000.tga\nwater\\pool_001.tga\nwater\\pool_002.tga\n"));
+    catalog.AddSequence("water/dotted.seq", ParseEditorTextureSequence("5\nwater\\pool_002.v2.tga\n"));
+    catalog.AddSequence("water/empty.seq", ParseEditorTextureSequence("5\nwater\\absent.tga\n"));
+    catalog.AddSequence("water/twice.seq", ParseEditorTextureSequence("5\nother.tga\n"));
+    catalog.AddSequence("WATER/Twice.seq", ParseEditorTextureSequence("5\nother.tga\n"));
+    catalog.AddVideo("movie/intro.avi");
+    const EditorTextureResolution pool = catalog.Resolve("Water/Pool");
+    failures += Check(pool.status == EditorTextureResolutionStatus::Resolved &&
+        pool.relativePath == std::filesystem::path("water/pool_001.dds") && pool.sequence.present &&
+        pool.sequence.frameIndex == 1 && pool.sequence.skipped == 1 && pool.sequence.frames == 3 &&
+        pool.sequence.framesPerSecond == 15 && pool.sequence.cycled &&
+        pool.sequence.frame == "water\\pool_001.tga",
+        "a sequence wins over the same-named .dds and shows its first frame that has a .dds");
+    failures += Check(DescribeEditorTextureSequenceFrame(pool.sequence) ==
+        "frame 2 of 3 (water\\pool_001.tga), 15 fps, cycled, 1 earlier frame(s) without a .dds",
+        "the shown frame is described");
+    const EditorTextureResolution dotted = catalog.Resolve("water\\dotted");
+    failures += Check(dotted.status == EditorTextureResolutionStatus::Resolved &&
+        dotted.relativePath == std::filesystem::path("water/pool_002.dds"),
+        "frame names are cut at their first '.' (CRender::texture_load)");
+    const EditorTextureResolution empty = catalog.Resolve("water\\empty");
+    failures += Check(empty.status == EditorTextureResolutionStatus::Missing && !empty.sequence.present &&
+        empty.reason.find("none has a .dds") != std::string::npos,
+        "a sequence without loadable frames is missing; no other texture is substituted");
+    failures += Check(catalog.Resolve("water\\twice").status == EditorTextureResolutionStatus::Ambiguous,
+        "case-only duplicate sequences are ambiguous");
+    failures += Check(catalog.Resolve("movie\\intro").status == EditorTextureResolutionStatus::Unsupported &&
+        catalog.Resolve("other").status == EditorTextureResolutionStatus::Resolved &&
+        !catalog.Resolve("other").sequence.present &&
+        catalog.Statistics().sequences == 4 && catalog.Statistics().videos == 1,
+        "videos take precedence and are unsupported; plain textures are unchanged");
+
+    // From disk, through the game-data root and the texture working set.
+    const auto textures = root / "gamedata" / "textures";
+    Write(root / "gamedata" / "shaders.xr", editor_test_objects::StandardShaderLibrary());
+    Write(textures / "fx" / "anim_001.dds", BuildDds(4, 4, "DXT1", 1, Bc1Block()));
+    Write(textures / "fx" / "anim.dds", BuildDds(8, 8, "DXT1", 1, Bytes(4 * 8, 0)));
+    const std::string seq = "15\r\nfx\\anim_000.tga\r\nfx\\anim_001.tga\r\n";
+    Write(textures / "fx" / "anim.seq", Bytes(seq.begin(), seq.end()));
+    EditorGameDataRoot gameData;
+    gameData.Configure(root / "gamedata");
+    const EditorTextureResolution animated = gameData.Textures().Resolve("fx\\anim");
+    failures += Check(gameData.Report().textures.sequences == 1 && animated.sequence.present &&
+        animated.relativePath == std::filesystem::path("fx/anim_001.dds"),
+        "building a catalog reads .seq files");
+    EditorTextureWorkingSet set;
+    set.Bind(&gameData);
+    set.Request("fx\\anim", false, 0);
+    set.LoadQueuedNow();
+    const EditorTextureRecord* record = set.Find("fx\\anim");
+    failures += Check(record && record->state == EditorTextureState::Ready && record->width == 4 &&
+        record->sequence.present && record->sequence.frameIndex == 1,
+        "the working set loads the sequence frame, not the same-named 8x8 .dds");
+    EditorHistoricalSurface surface;
+    surface.name = "s"; surface.shader = "default"; surface.texture = "fx\\anim";
+    const EditorHistoricalMaterial material = gameData.ResolveMaterial(surface);
+    failures += Check(material.status == EditorMaterialStatus::Resolved &&
+        material.fidelity == EditorMaterialFidelity::Approximate &&
+        material.fidelityNote.find("animated sequence fx\\anim.seq") != std::string::npos,
+        "a sequence texture makes the material approximate (first frame, no animation)");
+    surface.texture = "fx\\anim_001";
+    failures += Check(gameData.ResolveMaterial(surface).fidelity == EditorMaterialFidelity::Exact,
+        "a plain texture keeps exact fidelity");
+    return failures;
+}
+
 // Material Inspector model: read-only slot descriptions from decoded
 // geometry, shaders.xr, the texture catalog and the working set.
 int InspectionTests(const std::filesystem::path& root)
@@ -925,6 +1009,7 @@ int RunEditorMaterialTests()
     failures += GameDataRootTests(root / "roots");
     failures += TextureWorkingSetTests(root / "workingset");
     failures += DescriptionTests();
+    failures += SequenceTests(root / "sequences");
     failures += InspectionTests(root / "inspection");
     std::error_code error;
     std::filesystem::remove_all(root, error);

@@ -12,7 +12,8 @@ and D3D-free.
    lower priority.
 2. `Request` resolves the ID through the game-data root's catalog. Missing,
    ambiguous and invalid references settle immediately. Resolved ones are
-   queued.
+   queued. A `.seq` texture resolves to the `.dds` of its frame of time 0,
+   and its record keeps the sequence details (`EditorTextureRecord::sequence`).
 3. The viewport timer calls `Pump()`, which stores finished loads and hands
    queued IDs to one background thread, best priority first, at most two in
    flight. The thread reads and decodes the DDS

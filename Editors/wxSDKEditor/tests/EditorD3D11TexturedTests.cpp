@@ -138,6 +138,13 @@ Bytes MipColors()
 }
 
 // 8x8 yellow; the left half has alpha 0.
+// Texture sequence whose first listed frame has no .dds.
+Bytes AnimSequence()
+{
+    const std::string text = "cycled\r\n15\r\ntest\\anim_000.tga\r\ntest\\anim_001.tga\r\n";
+    return Bytes(text.begin(), text.end());
+}
+
 Bytes Cutout()
 {
     Bytes texels;
@@ -242,6 +249,9 @@ struct Fixture
             Write(textures / "half.dds", BuildBgraDds(4, 4, Fill(4, 4, 255, 255, 255, 128))) &&
             Write(textures / "clear.dds", BuildBgraDds(4, 4, Fill(4, 4, 0, 0, 255, 0))) &&
             Write(textures / "cutout.dds", BuildBgraDds(8, 8, Cutout())) &&
+            Write(textures / "anim.dds", BuildBgraDds(4, 4, Fill(4, 4, 0, 0, 255, 255))) &&
+            Write(textures / "anim_001.dds", BuildBgraDds(4, 4, Fill(4, 4, 255, 0, 0, 255))) &&
+            Write(textures / "anim.seq", AnimSequence()) &&
             Write(textures / "dxt1.dds", BuildDds(8, 8, "DXT1", 4, dxt1Chain)) &&
             Write(textures / "cube.dds", BuildDds(4, 4, "DXT1", 1, redBlock, 0, 0, 0, 0, 0, 0xfe00)) &&
             Write(textures / "broken.dds", Bytes(64, 0)) &&
@@ -268,6 +278,7 @@ struct Fixture
         object("wallmark", UvQuad(), {Surface("s", "effects\\wallmark", "test\\red")});
         object("asfalt", UvQuad(), {Surface("s", "levels\\asfalt", "test\\gray")});
         object("ownbase", UvQuad(), {Surface("s", "test\\glass_own", "test\\red")});
+        object("animated", UvQuad(), {Surface("s", "default", "test\\anim")});
         object("cutout", UvQuad(), {Surface("s", "def_aref", "test\\cutout")});
         object("opaquealpha", UvQuad(), {Surface("s", "default", "test\\cutout")});
         object("blend", UvQuad(), {Surface("s", "def_trans", "test\\half")});
@@ -361,7 +372,8 @@ bool RunTexturedRendererTests()
     ok &= Check(fixture.Create(), "synthetic game-data root, textures, shaders.xr and objects");
     if (!ok) return false;
     const auto& report = fixture.gameData.Report();
-    ok &= Check(report.texturesIndexed && report.shadersLoaded && report.textures.textures == 12 &&
+    ok &= Check(report.texturesIndexed && report.shadersLoaded && report.textures.textures == 14 &&
+        report.textures.sequences == 1 &&
         report.blenders == 11, "game-data root indexes textures and loads shaders.xr");
 
     EditorD3D11Renderer renderer;
@@ -530,6 +542,20 @@ bool RunTexturedRendererTests()
         render({fixture.Instance("ownbase", 0, 0, 0)}, Textured(), image, front);
         ok &= Check(Close(Projected(image, front, 0, 0, 0), 0, 0, 255),
             "the blender's own base texture is drawn instead of the surface texture");
+    }
+
+    // "test\anim.seq" lists anim_000 (absent) and anim_001 (blue): the
+    // surface draws frame anim_001, not the red same-named anim.dds and not
+    // the missing-texture checker.
+    {
+        Image image;
+        render({fixture.Instance("animated", 0, 0, 0)}, Textured(), image, front);
+        const Rgba frame = Projected(image, front, 0, 0, 0);
+        const EditorTextureRecord* record = textures.Find("test\\anim");
+        ok &= Check(Close(frame, 0, 0, 255) && record && record->sequence.present &&
+            record->sequence.frameIndex == 1 && renderer.Diagnostics().missingTextureSlots == 0,
+            "a texture sequence draws its first frame that has a .dds");
+        if (!Close(frame, 0, 0, 255)) Report("sequence frame", frame);
     }
 
     // Two overlapping blended instances of one asset draw far to near: the

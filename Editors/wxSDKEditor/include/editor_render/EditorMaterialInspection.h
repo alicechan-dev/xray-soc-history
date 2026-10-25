@@ -38,6 +38,7 @@ struct EditorMaterialSlotInspection
     bool decompressedFromBlocks = false;
     std::string textureFormat;
     std::string mipNote;
+    std::string textureSequence;  // "<id>.seq": the frame shown at time 0
     std::string detailStatus;
     // textures.ltx metadata of the base texture; not used by the preview.
     std::string ltxAssociation;

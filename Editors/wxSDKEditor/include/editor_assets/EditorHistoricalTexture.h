@@ -24,8 +24,47 @@ enum class EditorTextureResolutionStatus : std::uint8_t
     Missing,
     Ambiguous,
     InvalidReference,
-    NoCatalog
+    NoCatalog,
+    Unsupported  // "<id>.avi": the engine plays a video there
 };
+
+// "<id>.seq" as CTexture::Load reads it: the first line is "cycled" or the
+// frame rate; after "cycled" the next line is the frame rate; every further
+// non-empty line (trimmed) names one frame.  The engine animates the frames
+// by time (Device.dwTimeGlobal / (1000 / fps), wrapping or, when cycled,
+// ping-ponging).  Frames go through CRender::texture_load, which cuts the
+// name at its first '.' and loads "<name>.dds"; frames that fail to load are
+// skipped.
+struct EditorTextureSequence
+{
+    std::filesystem::path relativePath;  // the .seq file
+    bool cycled = false;
+    unsigned framesPerSecond = 0;        // atoi of the rate line, as written
+    std::vector<std::string> frames;     // as listed
+    bool ambiguous = false;              // several .seq files differ by case
+    std::string reason;                  // the file could not be read
+};
+
+// Parses .seq text with IReader::r_string line rules (CR or LF ends a line
+// and one further CR or LF is consumed, so blank lines vanish).
+EditorTextureSequence ParseEditorTextureSequence(std::string_view text);
+
+// The frame a sequence shows at time 0: its first listed frame that
+// resolves to a .dds.  The preview draws that frame; it does not animate.
+struct EditorTextureSequenceFrame
+{
+    bool present = false;
+    std::filesystem::path sequencePath;
+    std::string frame;            // as listed in the .seq
+    std::size_t frameIndex = 0;   // position in the list
+    std::size_t frames = 0;       // listed frames
+    std::size_t skipped = 0;      // listed before it without a .dds
+    unsigned framesPerSecond = 0;
+    bool cycled = false;
+};
+
+// Short description, e.g. "frame 1 of 50 (water\x_000.tga), 15 fps, cycled".
+std::string DescribeEditorTextureSequenceFrame(const EditorTextureSequenceFrame& frame);
 
 struct EditorTextureResolution
 {
@@ -33,6 +72,9 @@ struct EditorTextureResolution
     std::string id;
     std::filesystem::path relativePath;  // inside the catalog root
     std::string reason;
+    // Set when "<id>.seq" exists (CTexture::Load prefers it over "<id>.dds"):
+    // relativePath is then the .dds of the frame shown at time 0.
+    EditorTextureSequenceFrame sequence;
 };
 
 struct EditorTextureCatalogLimits
@@ -44,13 +86,18 @@ struct EditorTextureCatalogLimits
 struct EditorTextureCatalogStatistics
 {
     std::size_t textures = 0;
+    std::size_t sequences = 0;  // .seq files
+    std::size_t videos = 0;     // .avi files
     std::size_t collisions = 0;
     std::size_t skippedLinks = 0;
     std::size_t skippedOther = 0;
 };
 
-// Read-only, metadata-only index of "<root>\**\*.dds".  Building it lists
-// directories; no texture is opened.  Links and junctions are skipped.
+// Read-only index of "<root>\**\*.dds", plus the ".seq" texture sequences
+// (read and parsed while building; each is a small text file) and the
+// ".avi" names.  No texture is opened.  Links and junctions are skipped.
+// Resolution follows CTexture::Load: "<id>.avi" first, then "<id>.seq",
+// then "<id>.dds".
 class EditorHistoricalTextureCatalog
 {
 public:
@@ -61,6 +108,10 @@ public:
     // handling can be tested on case-insensitive volumes.
     void BuildFromListing(const std::filesystem::path& root,
         const std::vector<std::filesystem::path>& relativeDdsPaths);
+    // Adds one parsed "<id>.seq" or "<id>.avi" after BuildFromListing.
+    void AddSequence(const std::filesystem::path& relativeSeqPath, EditorTextureSequence sequence);
+    void AddVideo(const std::filesystem::path& relativeAviPath);
+    const EditorTextureSequence* FindSequence(std::string_view id) const;
     void Clear();
 
     bool IsBuilt() const { return built_; }
@@ -72,6 +123,8 @@ public:
 private:
     std::filesystem::path root_;
     std::unordered_map<std::string, std::vector<std::filesystem::path>> entries_;
+    std::unordered_map<std::string, EditorTextureSequence> sequences_;
+    std::unordered_map<std::string, std::filesystem::path> videos_;
     EditorTextureCatalogStatistics statistics_;
     bool built_ = false;
     std::size_t generation_ = 0;

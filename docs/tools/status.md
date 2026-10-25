@@ -25,11 +25,14 @@ The material-fidelity stage then did the following:
   and sorts blended instances far to near.
 * Added a read-only Material Inspector and session-only View > Material
   Debug modes.
-* Extended the audit to classify the 7 unresolved textures: 2 animated
-  `.seq` sequences, 4 named only in `textures.ltx`, 1 absent.
+* Extended the audit to classify unresolved textures: 4 named only in
+  `textures.ltx`, 1 absent.
+* Draws `.seq` texture sequences at their first frame, in `CTexture::Load`
+  order. This covers the water pools, which used to draw the checker, and
+  three fire textures, which used to draw a same-named static `.dds`.
 
-All 8,625 production surfaces resolve: fidelity Exact 8,495, Approximate
-110, Partial 20, Unsupported 0. Frames with shadows got about 0.2 ms
+All 8,625 production surfaces resolve: fidelity Exact 8,483, Approximate
+122, Partial 20, Unsupported 0. Frames with shadows got about 0.2 ms
 slower, in Clay as well as Textured. The new default key light, the
 build-1935 library key, is lower and casts 55% more shadow casters. The
 sorted late pass now draws runs: 756 instead of 1,214 blend draws, with

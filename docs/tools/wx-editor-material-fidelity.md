@@ -110,7 +110,8 @@ blender's own base texture.
 static, 2,374 meshes) with its `shaders.xr` (159 blenders):
 
 * 8,625 surfaces, all `Resolved`; none Unsupported;
-* fidelity: Exact 8,495, Approximate 110, Partial 20;
+* fidelity: Exact 8,483, Approximate 122, Partial 20 (12 surfaces use an
+  animated `.seq` texture shown at its first frame);
 * alpha modes: Opaque 7,922, AlphaTest 282, AlphaTestBlend 108, Blend 313;
 * blend ops: none 8,204, `SRCALPHA/INVSRCALPHA` 417, `ONE/ONE` 4;
 * 688 alpha-tested, 609 two-sided, 4 unlit, 40 with a detail stage, 5
@@ -120,8 +121,10 @@ static, 2,374 meshes) with its `shaders.xr` (159 blenders):
 
 ## Not supported
 
-Environment-map stages (`LmEbB`, `MODELEbB`), `S_SET` mode 6, animated
-texture sequences (`.seq`), lightmaps, the game's level passes (R1
+Environment-map stages (`LmEbB`, `MODELEbB`), `S_SET` mode 6, animation
+of texture sequences (`.seq` textures show their frame of time 0; see
+[Historical textures](wx-editor-historical-textures.md)), video textures
+(`.avi`), lightmaps, the game's level passes (R1
 `lmap_dt` / `vert_dt` detail via `textures.ltx`), xrLC shader and
 game-material semantics, and order-independent transparency. Historical
 material editing is not enabled.

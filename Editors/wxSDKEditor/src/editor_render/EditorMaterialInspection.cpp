@@ -59,6 +59,7 @@ void DescribeTexture(EditorMaterialSlotInspection& slot, const EditorGameDataRoo
         slot.decompressedFromBlocks = record->decompressedFromBlocks;
         slot.textureFormat = record->sourceFormat;
         slot.mipNote = record->mipNote;
+        slot.textureSequence = DescribeEditorTextureSequenceFrame(record->sequence);
         if (IsEditorTextureFailure(record->state))
             slot.warnings.push_back(std::string("texture ") + ToString(record->state) +
                 (record->reason.empty() ? "" : ": " + record->reason));
@@ -69,6 +70,7 @@ void DescribeTexture(EditorMaterialSlotInspection& slot, const EditorGameDataRoo
     {
         slot.textureStatus = "resolved, not loaded (the asset is not drawn in the viewport)";
         slot.texturePath = resolved.relativePath.generic_string();
+        slot.textureSequence = DescribeEditorTextureSequenceFrame(resolved.sequence);
         return;
     }
     slot.textureStatus = ToString(resolved.status);
@@ -252,6 +254,8 @@ std::vector<std::pair<std::string, std::string>> DescribeEditorMaterialSlot(
     if (m.textureFromBlender) add("Base Texture (blender)", m.textureReference);
     add("Texture Status", slot.textureStatus);
     if (!slot.texturePath.empty()) add("Texture File", slot.texturePath);
+    if (!slot.textureSequence.empty())
+        add("Texture Sequence", slot.textureSequence + "; shown at time 0, not animated");
     if (slot.width)
     {
         add("Dimensions", std::to_string(slot.width) + " x " + std::to_string(slot.height));

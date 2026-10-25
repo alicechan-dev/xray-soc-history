@@ -50,10 +50,53 @@ DXT3 536, DXT5 78 (+15 cube maps), A8R8G8B8 58 (+1 cube), R5G6B5 4, DXT1
 cube 3. 19 cube maps, no case collisions, 472 files with a single mip level.
 There are no `.thm` files.
 
-The 627 objects reference 936 distinct textures. 929 resolve and decode.
-7 are absent from the data: `prop\prop_vagon_iov`, `prop\prop_vagon_iov2`,
-`prop\prop_vagon_iov_d`, `prop\prop_vagon_iov_gr`, `prop\prop_w`,
-`water\water_pool1`, `water\water_pool2`. They draw the magenta checker.
+## Texture sequences (`.seq`)
+
+`CTexture::Load` (`Editors/ECore/Engine/SH_Texture.cpp`) checks
+`<name>.avi`, then `<name>.seq`, and only then loads `<name>.dds`. A
+sequence therefore wins over a same-named `.dds`. The file format, read
+with `IReader::r_string` (CR or LF ends a line; blank lines vanish), is:
+* an optional `cycled` line, then the frame rate (`atoi`);
+* then one frame per non-empty, trimmed line.
+
+Each frame goes through `CRender::texture_load`, which cuts the name at its
+first `.` and loads `<name>.dds`. Frames that fail to load are skipped.
+The engine picks the frame from the global time, so at time 0 it shows the
+first frame that loaded.
+
+The catalog indexes `.seq` files (each one read once, at most 64 KiB) and
+`.avi` names, and resolves references in the same order:
+* `.avi` is reported unsupported;
+* `.seq` resolves to the `.dds` of its first listed frame that exists;
+* otherwise the plain `.dds`.
+
+Only frames named in the sequence are loaded; nothing is substituted. The
+preview draws that frame and does not animate. Materials using a sequence
+are Approximate, with a note naming the shown frame. The Material
+Inspector and Object Library details show the frame, frame count, rate and
+`cycled`.
+
+The local data has 8 sequences and no `.avi`. Five are used by object
+surfaces:
+
+| Sequence | Shown frame | Rate | Assets | Same-named `.dds` |
+|---|---|---|---|---|
+| `water\water_pool1` | 1 of 50 (`water_pool1_000`) | 15 fps | 5 | no |
+| `water\water_pool2` | 1 of 50 (`water_pool2_000`) | 25 fps | 4 | no |
+| `fx\fx_fire1` | 1 of 16 (`fx_fire1_01`) | 15 fps | 4 | yes, not used |
+| `fx\fx_lavahell1` | 1 of 10 (`fx_lavahell1_00`) | 15 fps | 2 | yes, not used |
+| `fx\fx_wood_fire` | 1 of 20 (`fx_wood_fire_1`) | 15 fps | 1 | yes, not used |
+
+The three `fx` textures previously drew their static same-named `.dds`.
+They now follow the engine and draw the sequence's frame. Twelve surfaces
+are Approximate because of sequences.
+
+## Unresolved references
+
+The 627 objects reference 944 texture IDs (base and detail); 939 resolve
+and decode. 5 are absent: `prop\prop_vagon_iov`, `prop\prop_vagon_iov2`,
+`prop\prop_vagon_iov_d`, `prop\prop_vagon_iov_gr`, `prop\prop_w`. They
+draw the magenta checker.
 
 `wxSDKEditorMaterialAudit` classifies each unresolved reference from a
 read-only listing of the texture tree (names only). It reports the
@@ -61,22 +104,19 @@ expected file, role (base or detail), materials, assets and levels:
 
 | Reference | Category | Used by |
 |---|---|---|
-| `water\water_pool1` | texture sequence (`.seq`, 15 fps, 50 frames; frames exist as `.dds`) | 5 assets, 5 levels |
-| `water\water_pool2` | texture sequence (`.seq`, 25 fps, 50 frames; frames exist as `.dds`) | 4 assets, 4 levels |
 | `prop\prop_vagon_iov`, `_iov2`, `_iov_d`, `_iov_gr` | metadata only: named in `textures.ltx`, no file | 4 `iov\vagon_*` assets, `l04_darkdolina` |
 | `prop\prop_w` | genuinely absent | `antenna_home`, `l10u_radar_bunker` |
 
-`CTexture::Load` (`SH_Texture.cpp`) treats `<name>.seq` as an animated
-sequence: an optional `cycled` line, the frame rate, then one frame
-texture per line, chosen by time. The preview does not animate textures,
-so these surfaces keep the magenta checker. No frame is substituted and
-no texture is fabricated.
+The audit also lists every referenced sequence with its shown frame, and
+notes when a same-named `.dds` exists but is not used.
 
 `textures.ltx` (419 `[association]` and 742 `[specification]` entries) is
 parsed read-only as metadata; see
 [Material Inspector](wx-editor-material-inspector.md).
 
-Per level (static instances, textures, decoded MB, missing):
+Per level (static instances, textures, decoded MB, missing; recorded
+before sequences resolved: the `water_pool` entries now draw their first
+frame):
 
 | Level | Instances | Textures | MB | Missing |
 |---|---|---|---|---|

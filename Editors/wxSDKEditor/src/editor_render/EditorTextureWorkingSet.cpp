@@ -116,6 +116,7 @@ void EditorTextureWorkingSet::Request(const std::string& textureId, bool selecte
         case EditorTextureResolutionStatus::Resolved:
             record.state = EditorTextureState::Queued;
             record.relativePath = resolution.relativePath;
+            record.sequence = resolution.sequence;
             queue_.push_back(textureId);
             queueSorted_ = false;
             break;
@@ -125,6 +126,8 @@ void EditorTextureWorkingSet::Request(const std::string& textureId, bool selecte
             record.state = EditorTextureState::Ambiguous; break;
         case EditorTextureResolutionStatus::InvalidReference:
             record.state = EditorTextureState::InvalidReference; break;
+        case EditorTextureResolutionStatus::Unsupported:
+            record.state = EditorTextureState::Unsupported; break;
         case EditorTextureResolutionStatus::NoCatalog:
             record.state = EditorTextureState::Unavailable; break;
         }

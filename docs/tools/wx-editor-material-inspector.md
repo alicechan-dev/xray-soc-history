@@ -33,6 +33,7 @@ Each surface is a slot in the list. Slots with warnings are prefixed with
 | Texture Status, Texture File | working-set state (Queued, Ready, Resident, Missing, ...) or catalog resolution |
 | Dimensions, Format, Mip Levels | when the viewport has loaded the texture; generated levels are marked |
 | Mip Note | why a single-level texture kept one level |
+| Texture Sequence | for a `.seq` texture: the shown frame, frame count, rate and `cycled` |
 | textures.ltx Association / Specification | metadata only (see below) |
 | Alpha Policy, Blending, Depth Test / Write | the editor pass states |
 | Sidedness, Lighting, Color Scale, Casts Shadow, Texture Address | as resolved |

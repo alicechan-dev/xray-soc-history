@@ -88,6 +88,7 @@ struct TextureAudit
     bool detail = false;             // referenced as a BmmD detail map
     bool base = false;               // referenced as a base texture
     std::string reason;
+    std::string sequence;            // "<id>.seq": the frame drawn at time 0
     std::set<std::string> shaders, assets, levels;
 };
 
@@ -140,6 +141,7 @@ std::string Category(const std::filesystem::path& root, const std::string& id, c
     case EditorTextureResolutionStatus::InvalidReference: return "invalid path";
     case EditorTextureResolutionStatus::Ambiguous: return "ambiguous (case-only duplicates)";
     case EditorTextureResolutionStatus::NoCatalog: return "no texture catalog";
+    case EditorTextureResolutionStatus::Unsupported: return "video texture (.avi, not previewed)";
     case EditorTextureResolutionStatus::Resolved:
         return texture.load == EditorTextureLoadStatus::UnsupportedFormat ? "unsupported DDS" :
             texture.load == EditorTextureLoadStatus::Malformed ? "malformed DDS" : ToString(texture.load);
@@ -336,6 +338,7 @@ int main(int argc, char** argv)
         const EditorTextureResolution resolved = gameData.Textures().Resolve(entry.first);
         audit.resolution = resolved.status;
         audit.reason = resolved.reason;
+        audit.sequence = DescribeEditorTextureSequenceFrame(resolved.sequence);
         ++resolution[ToString(resolved.status)];
         if (resolved.status != EditorTextureResolutionStatus::Resolved) continue;
         EditorDdsTexture texture;
@@ -374,6 +377,25 @@ int main(int argc, char** argv)
         " alpha-capable formats %zu\n", singleLevel, generated, decompressed, keptSingle, alphaFormats);
     std::printf("  bytes as stored %.1f MB | expected GPU bytes with generated mips %.1f MB\n",
         Megabytes(sourceBytes), Megabytes(gpuBytes));
+    std::size_t sequences = 0;
+    for (const auto& entry : textures) sequences += entry.second.sequence.empty() ? 0u : 1u;
+    if (sequences)
+    {
+        // CTexture::Load reads "<id>.seq" before "<id>.dds"; the preview
+        // draws the frame of time 0.
+        std::printf("  texture sequences drawn at their frame of time 0: %zu\n", sequences);
+        for (const auto& entry : textures)
+        {
+            if (entry.second.sequence.empty()) continue;
+            std::error_code error;
+            const bool shadowed = std::filesystem::exists(
+                gameData.Textures().Root() / (entry.first + ".dds"), error);
+            std::printf("    %s: %s | frame %s | %zu asset(s)%s\n", entry.first.c_str(),
+                entry.second.sequence.c_str(), ToString(entry.second.load),
+                entry.second.assets.size(),
+                shadowed ? " | the same-named .dds is not used" : "");
+        }
+    }
 
     // --- levels ---------------------------------------------------------------
     std::size_t levelFailures = 0;

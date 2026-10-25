@@ -2,6 +2,7 @@
 #define XR_WX_SDK_EDITOR_EDITOR_TEXTURE_WORKING_SET_H
 
 #include "editor_assets/EditorDdsTexture.h"
+#include "editor_assets/EditorHistoricalTexture.h"
 
 #include <condition_variable>
 #include <cstddef>
@@ -40,6 +41,8 @@ struct EditorTextureRecord
     std::string id;
     EditorTextureState state = EditorTextureState::Queued;
     std::filesystem::path relativePath;  // inside the texture root
+    // A "<id>.seq" texture: the frame (relativePath) shown at time 0.
+    EditorTextureSequenceFrame sequence;
     EditorDdsTexture texture;            // texels present only while Ready
     std::uint32_t width = 0;
     std::uint32_t height = 0;
