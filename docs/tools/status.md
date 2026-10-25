@@ -29,9 +29,12 @@ The material-fidelity stage then did the following:
   `.seq` sequences, 4 named only in `textures.ltx`, 1 absent.
 
 All 8,625 production surfaces resolve: fidelity Exact 8,495, Approximate
-110, Partial 20, Unsupported 0. The sorted late pass costs instancing:
-Textured + Shadows measured 1.36 to 1.63 ms against Clay's 1.25 to 1.46 ms
-in the same runs. See [Material fidelity](wx-editor-material-fidelity.md).
+110, Partial 20, Unsupported 0. Frames with shadows got about 0.2 ms
+slower, in Clay as well as Textured. The new default key light, the
+build-1935 library key, is lower and casts 55% more shadow casters. The
+sorted late pass now draws runs: 756 instead of 1,214 blend draws, with
+identical pixels. See [Material fidelity](wx-editor-material-fidelity.md)
+and [D3D11 performance](wx-editor-d3d11-performance.md).
 
 The wx-only D3D11 viewport now instances repeated static meshes from cached
 scene records: on `l01_escape`, 820 visible instances take 49.5 instead of

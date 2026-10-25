@@ -174,6 +174,7 @@ struct EditorD3D11Diagnostics
     double shadowBatchMilliseconds = 0.0;
     double geometryUploadMilliseconds = 0.0;
     double instanceUploadMilliseconds = 0.0;
+    double latePassBuildMilliseconds = 0.0;  // sorting and grouping late-pass runs
     double shadowSubmissionMilliseconds = 0.0;
     double mainSubmissionMilliseconds = 0.0;
     double wireframeSubmissionMilliseconds = 0.0;
@@ -240,6 +241,9 @@ struct EditorD3D11Diagnostics
     // Late pass (blending, depth test or write off).
     EditorMaterialDebugMode materialDebug = EditorMaterialDebugMode::Off;
     std::size_t sortedTransparentInstances = 0;
+    // Instanced late-pass draws of one batch's sorted instances (see
+    // BuildLatePass); one per sorted instance without merging.
+    std::size_t transparentRuns = 0;
     std::size_t blendStateChanges = 0;
     std::size_t depthStateChanges = 0;
     // BmmD detail stage applied / detail map absent or unsupported.
@@ -260,6 +264,9 @@ struct EditorD3D11TestHooks
     bool failTextureCreation = false;
     // GPU texture budget override (0: production budget).
     std::size_t maximumTextureBytes = 0;
+    // Draws every sorted late-pass instance as its own run (the order the
+    // runs must reproduce) so tests can compare both pixel for pixel.
+    bool unmergedTransparentRuns = false;
 };
 
 class EditorD3D11Renderer

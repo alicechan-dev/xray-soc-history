@@ -42,6 +42,9 @@ constexpr std::size_t MaximumTextureBytes = 512ull * 1024ull * 1024ull;
 constexpr std::size_t MaximumTextureUploadsPerFrame = 8;
 constexpr double TextureUploadMillisecondsBudget = 4.0;
 constexpr std::size_t MaximumSortedTransparentInstances = 4096;
+// Runs searched backwards when a sorted late-pass instance joins an earlier
+// run of its batch; bounds the per-frame cost of building runs.
+constexpr std::size_t MaximumTransparentRunLookback = 64;
 constexpr std::size_t MaximumDrawCalls = 8192;
 constexpr std::size_t MaximumMainInstances = 8192;
 constexpr std::size_t MaximumShadowCasterInstances = 4096;
@@ -1011,6 +1014,7 @@ public:
         multiply2xBlend.Reset(); depthWriteOnlyState.Reset();
         screenVertices.Reset(); overlayVertices.Reset(); instanceBuffer.Reset();
         chunkInstanceBuffer.Reset(); instanceCapacity=0; instanceBufferGrowths=0;
+        lateInstanceBuffer.Reset();
         solidPassConstants.Reset(); wirePassConstants.Reset(); frameConstants.Reset();
         screenInputLayout.Reset(); overlayInputLayout.Reset(); inputLayout.Reset();
         shadowInputLayout.Reset();
@@ -1548,8 +1552,35 @@ public:
     struct TransparentItem
     {
         float depth = 0.0f;
-        std::size_t entry = 0;      // index into the late-pass batch list
-        std::uint32_t instance = 0; // instance inside the batch, or whole batch
+        std::size_t entry = 0;      // main batch (sorted) or late-pass batch list entry
+        std::uint32_t instance = 0; // instance inside the batch (sorted order only)
+    };
+
+    // Conservative screen footprint of a bounding sphere in view tangent
+    // space (x/z, y/z); `whole` covers the screen (sphere reaches the near
+    // plane or lies behind the camera).
+    struct ScreenRect
+    {
+        float x0 = 0.0f, x1 = 0.0f, y0 = 0.0f, y1 = 0.0f;
+        bool whole = true;
+        bool Overlaps(const ScreenRect& other) const
+        {
+            return whole || other.whole || !(x1 < other.x0 || other.x1 < x0 ||
+                y1 < other.y0 || other.y1 < y0);
+        }
+        void Add(const ScreenRect& other)
+        {
+            if (whole || other.whole) { whole = true; return; }
+            x0 = (std::min)(x0, other.x0); x1 = (std::max)(x1, other.x1);
+            y0 = (std::min)(y0, other.y0); y1 = (std::max)(y1, other.y1);
+        }
+    };
+
+    struct TransparentRun
+    {
+        std::size_t source = 0;      // main batch
+        std::uint32_t count = 0;
+        ScreenRect footprint;        // union of its instances
     };
 
     ID3D11BlendState* BlendStateFor(EditorMaterialBlendOp op) const
@@ -1726,13 +1757,175 @@ public:
                 collection.records[batch.firstInstance + first + index]);
     }
 
+    // Orders the frame's late pass before anything is drawn.  When the
+    // blended instances fit the limit, each is sorted far to near by the
+    // view depth of its record centre and grouped into runs of one batch
+    // (same geometry, same slots), each drawn as one instanced draw.  An
+    // instance continues the latest run of its batch when no run started
+    // since then overlaps its conservative screen footprint: blending and
+    // depth results then match drawing every instance in sorted order,
+    // because instances that are moved past each other share no pixels.
+    // Consecutive instances of one batch always merge.  Runs never exceed
+    // the limit.  lateBatches.records holds the records run by run, in
+    // sorted order inside each run; lateBatches.batches holds one batch per
+    // run; UploadLateInstances copies them to their own buffer.  Above the
+    // limit lateSorted stays false and the late pass orders whole batches
+    // instead.
+    void BuildLatePass(const EditorViewportState& state, bool textured)
+    {
+        lateBatches.Clear();
+        lateRunSources.clear();
+        lateSorted = false;
+        if (!textured) return;
+        auto& sources = lateSourceScratch;
+        sources.clear();
+        std::size_t total = 0;
+        for (std::size_t index = 0; index < mainBatches.batches.size(); ++index)
+        {
+            const EditorRenderBatch& batch = mainBatches.batches[index];
+            const auto found = geometry.find(records.AssetId(batch.key.assetSlot));
+            // Slots are ordered opaque, alpha test, late: the last one tells.
+            if (found == geometry.end() || found->second.slots.empty() ||
+                found->second.slots.back().category != 2)
+                continue;
+            sources.push_back(index);
+            total += batch.instanceCount;
+        }
+        if (total == 0 || total > MaximumSortedTransparentInstances) return;
+        const EditorWireframeCamera camera = MakeEditorWireframeCamera(state);
+        const EditorWireframeCameraBasis basis = ComputeEditorWireframeCameraBasis(camera);
+        const auto view = [&](const EditorWireframeVector3& point, const EditorWireframeVector3& axis)
+        {
+            return (point.x - camera.x) * axis.x + (point.y - camera.y) * axis.y +
+                (point.z - camera.z) * axis.z;
+        };
+        auto& items = transparentScratch;
+        items.clear();
+        for (const std::size_t index : sources)
+        {
+            const EditorRenderBatch& batch = mainBatches.batches[index];
+            for (std::uint32_t k = 0; k < batch.instanceCount; ++k)
+            {
+                const EditorRenderSceneRecord& record =
+                    records.Records()[mainBatches.records[batch.firstInstance + k]];
+                items.push_back({view(record.center, basis.forward), index, k});
+            }
+        }
+        std::stable_sort(items.begin(), items.end(),
+            [](const TransparentItem& a, const TransparentItem& b) { return a.depth > b.depth; });
+
+        // Footprint: the extremes of x/z and y/z over the box around the
+        // sphere in view space (z > near plane), which contains it.
+        const auto footprint = [&](const EditorRenderSceneRecord& record)
+        {
+            ScreenRect rect;
+            const float r = record.radius;
+            const float z0 = view(record.center, basis.forward) - r;
+            if (!(z0 > camera.nearPlane) || !std::isfinite(r)) return rect;
+            const float z1 = z0 + 2.0f * r;
+            const float x = view(record.center, basis.right), y = view(record.center, basis.up);
+            const auto low = [&](float value) { return value >= 0.0f ? value / z1 : value / z0; };
+            const auto high = [&](float value) { return value >= 0.0f ? value / z0 : value / z1; };
+            rect.x0 = low(x - r); rect.x1 = high(x + r);
+            rect.y0 = low(y - r); rect.y1 = high(y + r);
+            rect.whole = false;
+            return rect;
+        };
+        constexpr std::size_t None = static_cast<std::size_t>(-1);
+        auto& runs = transparentRunScratch;
+        runs.clear();
+        auto& latest = latestRunScratch;
+        latest.assign(mainBatches.batches.size(), None);
+        auto& itemRuns = itemRunScratch;
+        itemRuns.resize(items.size());
+        for (std::size_t i = 0; i < items.size(); ++i)
+        {
+            const TransparentItem& item = items[i];
+            const ScreenRect rect = footprint(records.Records()[
+                mainBatches.records[mainBatches.batches[item.entry].firstInstance + item.instance]]);
+            std::size_t target = latest[item.entry];
+            if (target != None && (runs[target].count >= MaximumSortedTransparentInstances ||
+                    testHooks.unmergedTransparentRuns ||
+                    runs.size() - 1 - target > MaximumTransparentRunLookback))
+                target = None;
+            if (target != None)
+                for (std::size_t later = target + 1; later < runs.size(); ++later)
+                    if (runs[later].footprint.Overlaps(rect)) { target = None; break; }
+            if (target == None)
+            {
+                runs.push_back({item.entry, 0, rect});
+                target = runs.size() - 1;
+                latest[item.entry] = target;
+            }
+            else runs[target].footprint.Add(rect);
+            ++runs[target].count;
+            itemRuns[i] = target;
+        }
+        // Records run by run; instances keep their sorted order in a run.
+        lateBatches.batches.reserve(runs.size());
+        std::uint32_t first = 0;
+        for (const TransparentRun& run : runs)
+        {
+            EditorRenderBatch batch = mainBatches.batches[run.source];
+            batch.firstInstance = first;
+            batch.instanceCount = 0;
+            lateBatches.batches.push_back(batch);
+            lateRunSources.push_back(run.source);
+            first += run.count;
+        }
+        lateBatches.records.resize(items.size());
+        for (std::size_t i = 0; i < items.size(); ++i)
+        {
+            const TransparentItem& item = items[i];
+            EditorRenderBatch& run = lateBatches.batches[itemRuns[i]];
+            lateBatches.records[run.firstInstance + run.instanceCount++] =
+                mainBatches.records[mainBatches.batches[item.entry].firstInstance + item.instance];
+        }
+        lateSorted = true;
+    }
+
+    // Sorted late-pass instances go to a buffer of their own, mapped once
+    // just before the late pass.  (Appending them to the frame's instance
+    // buffer made its discard map wait for the GPU: 1.1 ms per frame on
+    // l01_escape.)  Returns false when the late pass must use the chunked
+    // fallback path instead.
+    bool UploadLateInstances()
+    {
+        const std::size_t count = lateBatches.records.size();
+        if (count == 0) return true;
+        if (count > MaximumSortedTransparentInstances || testHooks.failInstanceMap) return false;
+        if (!lateInstanceBuffer)
+        {
+            D3D11_BUFFER_DESC descriptor{};
+            descriptor.ByteWidth = static_cast<UINT>(
+                MaximumSortedTransparentInstances * sizeof(InstanceGpuData));
+            descriptor.Usage = D3D11_USAGE_DYNAMIC;
+            descriptor.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (testHooks.failInstanceBufferCreation ||
+                FAILED(device->CreateBuffer(&descriptor, nullptr, &lateInstanceBuffer)))
+                return false;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context->Map(lateInstanceBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+            return false;
+        auto* output = static_cast<InstanceGpuData*>(mapped.pData);
+        for (std::size_t index = 0; index < count; ++index)
+            output[index] = records.Instance(lateBatches.records[index]);
+        context->Unmap(lateInstanceBuffer.Get(), 0);
+        ++diagnostics.instanceMaps;
+        diagnostics.instanceBufferBytesUpdated += count * sizeof(InstanceGpuData);
+        return true;
+    }
+
     // One WRITE_DISCARD map per frame: main instances at [0, main), shadow
     // instances at [main, main + shadow).  Returns false when the caller must
     // use the chunked fallback path instead.
     bool UploadFrameInstances()
     {
         const std::size_t mainCount = mainBatches.records.size();
-        const std::size_t total = mainCount + shadowBatches.records.size();
+        const std::size_t shadowCount = shadowBatches.records.size();
+        const std::size_t total = mainCount + shadowCount;
         shadowInstanceBase = static_cast<UINT>(mainCount);
         if (total == 0) return true;
         if (!EnsureInstanceCapacity(total))
@@ -1744,7 +1937,7 @@ public:
         auto* output = static_cast<InstanceGpuData*>(mapped.pData);
         for (std::size_t index = 0; index < mainCount; ++index)
             output[index] = records.Instance(mainBatches.records[index]);
-        for (std::size_t index = 0; index < shadowBatches.records.size(); ++index)
+        for (std::size_t index = 0; index < shadowCount; ++index)
             output[mainCount + index] = records.Instance(shadowBatches.records[index]);
         context->Unmap(instanceBuffer.Get(), 0);
         ++diagnostics.instanceMaps;
@@ -1757,12 +1950,14 @@ public:
     // The bulk path offsets StartInstanceLocation; the fallback path maps the
     // fixed chunk buffer once per chunk (chunk size 1 reproduces per-object
     // submission) and draws every range from it.  `draws` receives the
-    // number of API draw calls issued.
+    // number of API draw calls issued.  `bulkInstances` replaces the frame's
+    // instance buffer on the bulk path (late-pass copies).
     template <typename Range>
     bool DrawBatchRanges(const Geometry& resource,
         const EditorRenderBatchCollection& collection, const EditorRenderBatch& batch,
         std::size_t count, UINT bulkBase, bool bulk, std::size_t chunkSize,
-        std::size_t rangeCount, Range&& range, std::size_t& draws)
+        std::size_t rangeCount, Range&& range, std::size_t& draws,
+        ID3D11Buffer* bulkInstances = nullptr)
     {
         draws = 0;
         const UINT strides[] = {sizeof(MeshVertex), sizeof(InstanceGpuData)};
@@ -1770,7 +1965,8 @@ public:
         UINT start = 0, indexCount = 0;
         if (bulk)
         {
-            ID3D11Buffer* buffers[] = {resource.vertices.Get(), instanceBuffer.Get()};
+            ID3D11Buffer* buffers[] = {resource.vertices.Get(),
+                bulkInstances ? bulkInstances : instanceBuffer.Get()};
             context->IASetVertexBuffers(0, 2, buffers, strides, offsets);
             context->IASetIndexBuffer(resource.indices.Get(), DXGI_FORMAT_R32_UINT, 0);
             for (std::size_t index = 0; index < rangeCount; ++index)
@@ -2207,8 +2403,11 @@ public:
 
         const bool perObject =
             options.submissionMode == EditorD3D11SubmissionMode::PerObjectDiagnostic;
-        const auto instanceStarted = Clock::now();
         if (!useShadows) shadowBatches.Clear();
+        const auto latePassStarted = Clock::now();
+        BuildLatePass(state, textured);
+        diagnostics.latePassBuildMilliseconds = Milliseconds(latePassStarted, Clock::now());
+        const auto instanceStarted = Clock::now();
         const bool bulk = !perObject && UploadFrameInstances();
         diagnostics.usingFallbackInstancing = !perObject && !bulk;
         const std::size_t chunkSize = perObject ? 1 : FallbackChunkInstances;
@@ -2321,6 +2520,9 @@ public:
         // batches first, without depth writes.
         std::vector<std::pair<std::size_t, Geometry*>>& blendBatches = blendScratch;
         blendBatches.clear();
+        // Geometry of every main batch whose late slots were deferred.
+        std::vector<Geometry*>& lateGeometry = lateGeometryScratch;
+        lateGeometry.assign(mainBatches.batches.size(), nullptr);
         auto drawPass = [&](bool wireframe)
         {
             ID3D11Buffer* pass[] = {wireframe ? wirePassConstants.Get() :
@@ -2391,7 +2593,11 @@ public:
                         }, draws);
                     diagnostics.materialDraws += draws;
                     if (drawn) CountSlots(resource, false);
-                    if (blended) blendBatches.emplace_back(batchIndex, &resource);
+                    if (blended)
+                    {
+                        blendBatches.emplace_back(batchIndex, &resource);
+                        lateGeometry[batchIndex] = &resource;
+                    }
                 }
                 diagnostics.drawCalls += draws;
                 if (!wireframe) diagnostics.mainInstancedDrawCalls += draws;
@@ -2422,52 +2628,21 @@ public:
             // depth test or write, after every opaque and cutout slot.
             // Instances are drawn far to near by the view depth of their
             // bounding-sphere centre; triangles inside an instance keep their
-            // order (no per-triangle sorting).  Above the limit, whole batches
-            // are ordered by their nearest instance instead.
+            // order (no per-triangle sorting).  Each run built by
+            // BuildLatePass is one instanced draw over the sorted copies in
+            // lateInstanceBuffer.  Above the limit, whole batches are ordered
+            // by their nearest instance instead.
             const auto blendStarted = Clock::now();
-            const EditorWireframeCamera camera = MakeEditorWireframeCamera(state);
-            const EditorWireframeCameraBasis basis = ComputeEditorWireframeCameraBasis(camera);
-            std::size_t total = 0;
-            for (const auto& entry : blendBatches) total += mainBatches.batches[entry.first].instanceCount;
-            auto& items = transparentScratch;
-            items.clear();
-            constexpr std::uint32_t WholeBatch = 0xffffffffu;
-            if (total <= MaximumSortedTransparentInstances)
-            {
-                for (std::size_t entry = 0; entry < blendBatches.size(); ++entry)
-                {
-                    const EditorRenderBatch& batch = mainBatches.batches[blendBatches[entry].first];
-                    for (std::uint32_t k = 0; k < batch.instanceCount; ++k)
-                    {
-                        const EditorRenderSceneRecord& record =
-                            records.Records()[mainBatches.records[batch.firstInstance + k]];
-                        const float depth = (record.center.x - camera.x) * basis.forward.x +
-                            (record.center.y - camera.y) * basis.forward.y +
-                            (record.center.z - camera.z) * basis.forward.z;
-                        items.push_back({depth, entry, k});
-                    }
-                }
-                diagnostics.sortedTransparentInstances = items.size();
-            }
-            else
-                for (std::size_t entry = 0; entry < blendBatches.size(); ++entry)
-                    items.push_back({mainBatches.batches[blendBatches[entry].first].nearestDistance,
-                        entry, WholeBatch});
-            std::stable_sort(items.begin(), items.end(),
-                [](const TransparentItem& a, const TransparentItem& b) { return a.depth > b.depth; });
             const float blendFactor[4]{};
             BoundState bound;
             bound.transparent = true;
-            for (const TransparentItem& item : items)
+            const auto drawLate = [&](const Geometry& resource,
+                const EditorRenderBatchCollection& collection, const EditorRenderBatch& batch,
+                bool lateBulk, ID3D11Buffer* instances)
             {
-                const EditorRenderBatch& batch = mainBatches.batches[blendBatches[item.entry].first];
-                const Geometry& resource = *blendBatches[item.entry].second;
-                EditorRenderBatch drawn = batch;
-                std::size_t count = batch.instanceCount;
-                if (item.instance != WholeBatch) { drawn.firstInstance += item.instance; count = 1; }
                 ID3D11RasterizerState* wanted = BatchRasterizer(batch);
                 std::size_t draws = 0;
-                DrawBatchRanges(resource, mainBatches, drawn, count, 0, bulk,
+                DrawBatchRanges(resource, collection, batch, batch.instanceCount, 0, lateBulk,
                     chunkSize, resource.slots.size(),
                     [&](std::size_t index, UINT& first, UINT& indexCount)
                     {
@@ -2476,11 +2651,38 @@ public:
                         BindSlot(slot, wanted, bound);
                         first = slot.startIndex; indexCount = slot.indexCount;
                         return true;
-                    }, draws);
+                    }, draws, instances);
                 diagnostics.materialDraws += draws;
                 diagnostics.blendDrawCalls += draws;
                 diagnostics.drawCalls += draws;
                 diagnostics.mainInstancedDrawCalls += draws;
+            };
+            if (lateSorted)
+            {
+                const bool lateBulk = bulk && UploadLateInstances();
+                for (std::size_t run = 0; run < lateBatches.batches.size(); ++run)
+                {
+                    // Batches the main pass did not draw stay undrawn here.
+                    const Geometry* resource = lateGeometry[lateRunSources[run]];
+                    if (!resource) continue;
+                    drawLate(*resource, lateBatches, lateBatches.batches[run], lateBulk,
+                        lateInstanceBuffer.Get());
+                    diagnostics.sortedTransparentInstances += lateBatches.batches[run].instanceCount;
+                    ++diagnostics.transparentRuns;
+                }
+            }
+            else
+            {
+                auto& items = transparentScratch;
+                items.clear();
+                for (std::size_t entry = 0; entry < blendBatches.size(); ++entry)
+                    items.push_back({mainBatches.batches[blendBatches[entry].first].nearestDistance,
+                        entry, 0});
+                std::stable_sort(items.begin(), items.end(),
+                    [](const TransparentItem& a, const TransparentItem& b) { return a.depth > b.depth; });
+                for (const TransparentItem& item : items)
+                    drawLate(*blendBatches[item.entry].second, mainBatches,
+                        mainBatches.batches[blendBatches[item.entry].first], bulk, nullptr);
             }
             for (const auto& entry : blendBatches) CountSlots(*entry.second, true);
             context->OMSetBlendState(nullptr, blendFactor, 0xffffffffu);
@@ -2641,6 +2843,18 @@ public:
     ComPtr<ID3D11BlendState> alphaBlend,additiveBlend,alphaAdditiveBlend,multiplyBlend,
         multiply2xBlend;
     std::vector<TransparentItem> transparentScratch;
+    std::vector<TransparentRun> transparentRunScratch;
+    std::vector<std::size_t> latestRunScratch;
+    std::vector<std::size_t> itemRunScratch;
+    // Sorted late pass of the current frame (BuildLatePass): records in draw
+    // order, one batch per run, the main batch of each run, and the buffer
+    // of their instance copies.
+    EditorRenderBatchCollection lateBatches;
+    ComPtr<ID3D11Buffer> lateInstanceBuffer;
+    std::vector<std::size_t> lateRunSources;
+    std::vector<std::size_t> lateSourceScratch;
+    std::vector<Geometry*> lateGeometryScratch;
+    bool lateSorted = false;
     ComPtr<ID3D11SamplerState> labelSampler;
     ComPtr<ID3D11SamplerState> shadowSampler;
     ComPtr<ID3D11Texture2D> labelTexture;

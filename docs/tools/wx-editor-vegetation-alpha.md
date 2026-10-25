@@ -46,9 +46,26 @@ transparency: triangles inside one mesh keep their file order. Two
 overlapping half-transparent quads of the same asset blend correctly in
 a WARP test (195, against 135 when drawn near first).
 
-The sort draws each blended instance separately, which costs instancing.
-On `l01_escape`, about 690 sorted instances per frame turn 46 blend draws
-into about 1,205 (see [Performance](wx-editor-d3d11-performance.md)).
+Sorted instances are grouped into runs, and each run is one instanced
+draw from a separate late-pass instance buffer. An instance joins the
+latest run of its batch when no run started since then overlaps its
+conservative screen footprint. The footprint is the extent of its
+bounding sphere in view space, and the search goes back at most 64 runs.
+Instances moved past each other then share no pixels, so blending and
+depth results equal drawing every instance in sorted order. Consecutive
+instances of one batch always merge.
+
+On `l01_escape` this gives about 364 runs for 690 instances, with 756
+blend draws instead of 1,214 per frame and no pixel difference over 32
+views. WARP tests check four cases:
+* two overlapping instances of one batch: one run;
+* an overlapping instance of another asset in between: three runs, still
+  far to near;
+* a non-overlapping one in between: two runs with pixels identical to
+  unmerged drawing;
+* 4,097 instances: the whole-batch fallback.
+
+See [Performance](wx-editor-d3d11-performance.md).
 
 ## Two-sided surfaces
 

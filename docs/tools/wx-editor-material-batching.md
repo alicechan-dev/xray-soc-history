@@ -56,10 +56,14 @@ instanced range per batch. On the same sweep there are about 690 sorted
 instances, about 1,205 blend draws (from 46) and 1,340.5 material draws
 (from 503.5). State changes stay low: about 2.5 blend and 3.6 depth state
 changes per frame, because consecutive items mostly share a state.
-Timings and the regression are in
-[D3D11 performance](wx-editor-d3d11-performance.md). Restoring instancing
-inside the sorted pass (writing the sorted instances to the instance
-buffer and drawing runs of equal batches) is the follow-up.
+
+The late pass now draws runs: sorted instances of one batch whose
+neighbours in the sort share no screen area are copied, in sorted order,
+to a late-pass instance buffer and drawn as one instanced draw. On the
+same sweep this gives about 364 runs, 756 blend draws and 956.4 material
+draws, with pixels identical to per-instance drawing. Frame time is
+unchanged, because draw count was not the cost; see
+[D3D11 performance](wx-editor-d3d11-performance.md).
 
 In the editor (vsync-bound mouse-look capture, 746x631): Solid Clay
 155.8 fps, interval p95 7.79 ms; Shaded Textured + Shadows 155.3 fps, p95

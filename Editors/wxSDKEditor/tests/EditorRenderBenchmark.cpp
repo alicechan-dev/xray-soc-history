@@ -2,7 +2,7 @@
 //
 //   wxSDKEditorRenderBenchmark --level <file.level> --library <objects dir>
 //       [--game-data <root>] [--frames N] [--size WxH]
-//       [--camera x,y,z,yaw,pitch] [--warp]
+//       [--camera x,y,z,yaw,pitch] [--warp] [--compare-late-runs]
 //
 // Inputs are opened read-only through the same probe, loader, registry,
 // geometry cache, texture working set and production D3D11 renderer the
@@ -10,6 +10,8 @@
 // exported or written.  With --game-data the solid-clay modes are followed
 // by textured modes: the first measures the cold texture load (background
 // decoding while the camera turns), the measured frames run warm.
+// --compare-late-runs then renders the textured sweep with and without
+// merged late-pass runs and compares the pixels (they must be identical).
 
 #include "editor_assets/EditorGameDataRoot.h"
 #include "editor_assets/EditorObjectLibraryLoader.h"
@@ -58,6 +60,7 @@ struct Arguments
     int width = 1280;
     int height = 720;
     bool warp = false;
+    bool compareLateRuns = false;
     bool haveCamera = false;
     float camera[5]{};
 };
@@ -94,6 +97,7 @@ bool Parse(int argc, char** argv, Arguments& result)
         }
         else if (option == "--game-data" && hasValue) result.gameData = argv[++i];
         else if (option == "--warp") result.warp = true;
+        else if (option == "--compare-late-runs") result.compareLateRuns = true;
         else return false;
     }
     return !result.level.empty() && !result.library.empty() &&
@@ -131,6 +135,8 @@ struct ModeResult
     std::size_t blendStateChanges = 0;
     std::size_t depthStateChanges = 0;
     std::size_t sortedTransparent = 0;
+    std::size_t transparentRuns = 0;
+    double latePassBuildMilliseconds = 0.0;
     std::size_t materialBinds = 0;
     std::size_t samplerCreations = 0;  // during the measured frames
 };
@@ -170,7 +176,7 @@ int main(int argc, char** argv)
     {
         std::cerr << "usage: wxSDKEditorRenderBenchmark --level <file.level> "
             "--library <objects dir> [--game-data <root>] [--frames N>=8] [--size WxH] "
-            "[--camera x,y,z,yaw,pitch] [--warp]\n";
+            "[--camera x,y,z,yaw,pitch] [--warp] [--compare-late-runs]\n";
         return 2;
     }
     std::string reason;
@@ -470,6 +476,8 @@ int main(int argc, char** argv)
             result.blendStateChanges += d.blendStateChanges;
             result.depthStateChanges += d.depthStateChanges;
             result.sortedTransparent += d.sortedTransparentInstances;
+            result.transparentRuns += d.transparentRuns;
+            result.latePassBuildMilliseconds += d.latePassBuildMilliseconds;
             result.materialBinds += d.materialBinds;
             result.last = d;
         }
@@ -524,12 +532,14 @@ int main(int argc, char** argv)
             const double textured = AverageCount(s, &EditorFrameSample::texturedSlots);
             const double pending = AverageCount(s, &EditorFrameSample::pendingTextureSlots);
             std::printf("    material binds %.1f | blend/depth state changes %.1f/%.1f | sorted "
-                "transparent instances %.1f | detail slots %zu | texture residency hit %.1f%% | "
+                "transparent instances %.1f in %.1f runs (built in %.3f ms) | detail slots %zu | texture residency hit %.1f%% | "
                 "filter %s, mips %s, sampler creations while measuring %zu\n",
                 static_cast<double>(result.materialBinds) / frames,
                 static_cast<double>(result.blendStateChanges) / frames,
                 static_cast<double>(result.depthStateChanges) / frames,
-                static_cast<double>(result.sortedTransparent) / frames, d.detailSlots,
+                static_cast<double>(result.sortedTransparent) / frames,
+                static_cast<double>(result.transparentRuns) / frames,
+                result.latePassBuildMilliseconds / frames, d.detailSlots,
                 textured + pending > 0.0 ? 100.0 * textured / (textured + pending) : 100.0,
                 ToString(d.textureFilter), d.mipmapsEnabled ? "on" : "off",
                 result.samplerCreations);
@@ -552,6 +562,47 @@ int main(int argc, char** argv)
             AverageOf(s, &EditorFrameSample::shadowSubmissionMilliseconds),
             AverageOf(s, &EditorFrameSample::mainSubmissionMilliseconds),
             AverageOf(s, &EditorFrameSample::presentMilliseconds));
+    }
+    if (textured && arguments.compareLateRuns)
+    {
+        // Merged runs must reproduce drawing every sorted instance on its
+        // own (EditorD3D11TestHooks::unmergedTransparentRuns) pixel for pixel.
+        EditorD3D11RenderOptions options;
+        options.shadows = true;
+        options.texturedPreview = true;
+        std::size_t frames = 0, differing = 0, framesDiffering = 0, mergedRuns = 0,
+            separateRuns = 0, mergedDraws = 0, separateDraws = 0;
+        std::vector<std::uint32_t> merged, separate;
+        int width = 0, height = 0;
+        for (int step = 0; step < 32; ++step)
+        {
+            EditorViewportState view = state;
+            view.camera.yaw = state.camera.yaw + 360.0f * step / 32.0f;
+            EditorD3D11TestHooks hooks;
+            hooks.unmergedTransparentRuns = true;
+            renderer.SetTestHooks(hooks);
+            if (!renderer.Render(view, options) || !renderer.ReadPixels(separate, width, height))
+            { std::cerr << "Render failed during comparison\n"; return 9; }
+            separateRuns += renderer.Diagnostics().transparentRuns;
+            separateDraws += renderer.Diagnostics().blendDrawCalls;
+            renderer.SetTestHooks({});
+            if (!renderer.Render(view, options) || !renderer.ReadPixels(merged, width, height))
+            { std::cerr << "Render failed during comparison\n"; return 9; }
+            mergedRuns += renderer.Diagnostics().transparentRuns;
+            mergedDraws += renderer.Diagnostics().blendDrawCalls;
+            std::size_t different = 0;
+            for (std::size_t i = 0; i < merged.size() && i < separate.size(); ++i)
+                different += merged[i] != separate[i] ? 1u : 0u;
+            differing += different;
+            framesDiffering += different != 0 ? 1u : 0u;
+            ++frames;
+        }
+        std::printf("\nLate-pass runs: %zu views compared, %zu differing pixels in %zu views | "
+            "runs %.1f merged vs %.1f per instance, blend draws %.1f vs %.1f per view\n",
+            frames, differing, framesDiffering, static_cast<double>(mergedRuns) / frames,
+            static_cast<double>(separateRuns) / frames, static_cast<double>(mergedDraws) / frames,
+            static_cast<double>(separateDraws) / frames);
+        if (differing != 0) { renderer.Shutdown(); return 10; }
     }
     renderer.Shutdown();
     return 0;

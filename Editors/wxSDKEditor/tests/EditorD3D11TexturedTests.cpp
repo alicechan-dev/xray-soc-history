@@ -271,6 +271,7 @@ struct Fixture
         object("cutout", UvQuad(), {Surface("s", "def_aref", "test\\cutout")});
         object("opaquealpha", UvQuad(), {Surface("s", "default", "test\\cutout")});
         object("blend", UvQuad(), {Surface("s", "def_trans", "test\\half")});
+        object("transcut", UvQuad(), {Surface("s", "def_trans", "test\\cutout")});
         object("twosided", UvQuad(true), {Surface("s", "default", "test\\gray", 1)});
         object("onesided", UvQuad(true), {Surface("s", "default", "test\\gray")});
         object("gray", UvQuad(), {Surface("s", "default", "test\\gray")});
@@ -543,6 +544,73 @@ bool RunTexturedRendererTests()
             renderer.Diagnostics().sortedTransparentInstances == 2,
             "blended instances are sorted far to near inside one batch");
         if (!Close(overlap, 195, 195, 196, 4)) Report("overlap", overlap);
+        ok &= Check(renderer.Diagnostics().transparentRuns == 1 &&
+            renderer.Diagnostics().blendDrawCalls == 1,
+            "consecutive sorted instances of one batch are one instanced draw");
+    }
+
+    // A different blended asset between two instances of one batch splits
+    // the run: far white half, opaque yellow, near white half gives
+    // (255, 255, 128).  Merging the two white quads would draw them first and
+    // let the near one's depth write hide the yellow quad (195, 195, 196).
+    {
+        Image image;
+        render({fixture.Instance("blend", 0, 0, 3.0f), fixture.Instance("transcut", 0, 0, 1.5f),
+            fixture.Instance("blend", 0, 0, 0)}, Textured(), image, front);
+        const Rgba layered = Projected(image, front, 0.3f, 0, 0);
+        const auto& d = renderer.Diagnostics();
+        ok &= Check(Close(layered, 255, 255, 128, 4) && d.sortedTransparentInstances == 3 &&
+            d.transparentRuns == 3 && d.blendDrawCalls == 3,
+            "interleaved blended batches keep far-to-near order across runs");
+        if (!Close(layered, 255, 255, 128, 4)) Report("layered", layered);
+    }
+
+    // When the instance in between shares no screen area with the batch's
+    // instances, the near instance joins the far one's run: two draws, and
+    // the same pixels as drawing all three in sorted order.
+    {
+        Image merged, ordered;
+        const auto scene = {fixture.Instance("blend", -2.5f, 0, 3.0f),
+            fixture.Instance("transcut", 2.5f, 0, 1.5f), fixture.Instance("blend", -2.5f, 0, 0)};
+        render(scene, Textured(), merged, front);
+        const auto& d = renderer.Diagnostics();
+        const bool mergedRuns = d.sortedTransparentInstances == 3 && d.transparentRuns == 2 &&
+            d.blendDrawCalls == 2;
+        EditorD3D11TestHooks unmerged;
+        unmerged.unmergedTransparentRuns = true;
+        renderer.SetTestHooks(unmerged);
+        render(scene, Textured(), ordered, front);
+        const bool separate = renderer.Diagnostics().transparentRuns == 3;
+        renderer.SetTestHooks({});
+        ok &= Check(mergedRuns && separate && merged.pixels == ordered.pixels &&
+            Close(Projected(merged, front, -2.5f, 0, 0), 195, 195, 196, 4) &&
+            Close(Projected(merged, front, 2.8f, 0, 1.5f), 255, 255, 0, 4),
+            "instances that share no screen area merge into one run with identical pixels");
+        if (!mergedRuns || !separate)
+            std::cerr << "  runs " << d.transparentRuns << " blend draws " << d.blendDrawCalls << '\n';
+    }
+
+    // Above the sorting limit whole batches are ordered by their nearest
+    // instance and drawn with one instanced draw each.
+    {
+        EditorRenderScene crowd;
+        for (int i = 0; i < 4097; ++i)
+        {
+            EditorRenderInstance instance = fixture.Instance("blend",
+                static_cast<float>(i % 64) * 0.08f - 2.5f, static_cast<float>(i / 64) * 0.04f - 1.3f,
+                static_cast<float>(i % 7) * 0.1f);
+            instance.transform.sx = instance.transform.sy = instance.transform.sz = 0.03f;
+            crowd.Add(instance);
+        }
+        renderer.SetScene(crowd);
+        ok &= Check(Settle(renderer, textures, front, Textured()), "4,097 blended instances render");
+        const auto& d = renderer.Diagnostics();
+        ok &= Check(d.instancesDrawn == 4097 && d.sortedTransparentInstances == 0 &&
+            d.transparentRuns == 0 && d.blendDrawCalls == 1 && !d.usingFallbackInstancing,
+            "above the sorting limit the late pass draws whole batches");
+        if (!(d.instancesDrawn == 4097 && d.blendDrawCalls == 1))
+            std::cerr << "  instances " << d.instancesDrawn << " blend draws " << d.blendDrawCalls
+                << " runs " << d.transparentRuns << '\n';
     }
 
     // Blending (LM_AREF, reference 0, Alpha-blend) after opaque geometry.
