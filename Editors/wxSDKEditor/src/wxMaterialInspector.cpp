@@ -49,6 +49,9 @@ void wxMaterialInspector::SetInspection(EditorMaterialInspection inspection,
     out << "\nGeometry: " << i.geometryStatus;
     if (!i.uvStatus.empty()) out << "\nUVs: " << i.uvStatus;
     out << "\nGame data: " << i.gameData;
+    if (i.homOccluder)
+        out << "\nHOM occluder (eoHOM): drawn with editor\\wire as the build-1935 editor did;"
+               " exported only to level.hom, never drawn by the game.";
     for (const std::string& warning : i.warnings) out << "\nWarning: " << warning;
     out << "\nRead-only: historical material editing is not enabled.";
     header_->ChangeValue(wxString::FromUTF8(out.str()));

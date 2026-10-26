@@ -202,6 +202,23 @@ int ShaderLibraryTests()
     failures += Check(material("default", "..\\escape").status ==
         EditorMaterialStatus::InvalidTexture, "unsafe texture references are reported");
     failures += Check(material("default", "a", 1).twoSided, "two-sided flag reaches the material");
+    // eoHOM: CEditableObject::Render draws every surface with editor\wire.
+    const auto hom = EditorHomOccluderMaterial(material("def_aref", "a\\b", 1));
+    failures += Check(hom.homOccluder && hom.blenderClass == "E_WIRE" && hom.shader == "def_aref" &&
+        hom.surfaceName == "s" && hom.whiteBase && hom.textureId.empty() &&
+        hom.alphaMode == EditorMaterialAlphaMode::Opaque && !hom.alphaTest &&
+        hom.blendOp == EditorMaterialBlendOp::None && hom.depthTest && hom.depthWrite &&
+        !hom.lit && !hom.castsShadow && hom.twoSided && hom.colorScale == 1.0f &&
+        hom.status == EditorMaterialStatus::Resolved && hom.fidelity == EditorMaterialFidelity::Exact &&
+        !hom.fidelityNote.empty(), "HOM surfaces draw editor\\wire: opaque unlit white, no shadow");
+    const auto homDetail = EditorHomOccluderMaterial(material("levels\\asfalt"));
+    const auto homUnsupported = EditorHomOccluderMaterial(material("effects\\wallmark"));
+    const auto homMissing = EditorHomOccluderMaterial(material("default", ""));
+    failures += Check(homDetail.detailTextureId.empty() && homDetail.baseScaleU == 1.0f &&
+        !homDetail.twoSided && homUnsupported.alphaMode == EditorMaterialAlphaMode::Opaque &&
+        homUnsupported.status == EditorMaterialStatus::Resolved &&
+        homMissing.status == EditorMaterialStatus::Resolved && homMissing.whiteBase,
+        "the surface shader does not matter to a HOM surface");
     EditorHistoricalSurface surface;
     surface.shader = "def_aref"; surface.texture = "x";
     const auto noLibrary = ResolveEditorHistoricalMaterial(surface, nullptr);
@@ -989,6 +1006,30 @@ int InspectionTests(const std::filesystem::path& root)
         "library entries are inspected from their surface records");
     const EditorMaterialInspection absent = InspectEditorMaterials("absent", nullptr, nullptr, &gameData, &textures);
     failures += Check(absent.slots.empty() && !absent.warnings.empty(), "an unknown asset has no slots");
+    failures += Check(!inspection.homOccluder && geometry.objectFlags == 0,
+        "ordinary objects are not HOM occluders");
+
+    // eoHOM object: the decoder reports the flag and every slot is editor\wire.
+    Write(root / "objects" / "hom.object", BuildObject({quad}, false, 0x0011, surfaces, 0x0907,
+        EditorObjectHomFlag));
+    EditorStaticAssetGeometry homGeometry;
+    failures += Check(decoder.Decode(root / "objects", Asset("hom", "hom.object", {quad}), homGeometry,
+        &reason) == EditorStaticGeometryDecodeStatus::Decoded &&
+        homGeometry.objectFlags == EditorObjectHomFlag, "the decoder reads EOBJ_CHUNK_FLAGS");
+    const EditorMaterialInspection homInspection =
+        InspectEditorMaterials("hom", nullptr, &homGeometry, &gameData, &textures);
+    failures += Check(homInspection.homOccluder && homInspection.slots.size() == 3 &&
+        std::all_of(homInspection.slots.begin(), homInspection.slots.end(), [](const auto& slot)
+        {
+            return slot.material.homOccluder && slot.warnings.size() == (slot.faces ? 0u : 1u) &&
+                slot.textureStatus.find("HOM occluder") != std::string::npos && slot.texturePath.empty();
+        }), "a HOM object's slots report editor\\wire without texture warnings");
+    EditorObjectLibraryEntry homEntry = entry;
+    homEntry.flags = EditorObjectHomFlag;
+    failures += Check(InspectEditorMaterials("hom", &homEntry, nullptr, &gameData, &textures).homOccluder,
+        "the Object Library flag marks an undecoded HOM object");
+    failures += Check(textures.Statistics().records == records,
+        "HOM inspection requests no textures");
     return failures;
 }
 }

@@ -201,7 +201,25 @@ struct EditorHistoricalMaterial
     std::string fidelityNote;
     EditorMaterialStatus status = EditorMaterialStatus::Resolved;
     std::string diagnostic;
+    // Surface of a HOM occluder, drawn with editor\wire (see
+    // EditorHomOccluderMaterial) instead of its own shader.
+    bool homOccluder = false;
 };
+
+// CEditableObject::eoHOM (Editors/ECore/Editor/EditObject.h): the object is
+// an occlusion mesh.  The level builder writes it only to level.hom
+// (SceneBuilder::BuildHOMModel; IsStatic() is false, so xrLC never sees it)
+// and the game never draws it.
+constexpr std::uint32_t EditorObjectHomFlag = 1u << 3;
+
+// How the build-1935 editor draws a HOM object's surface.
+// CEditableObject::Render draws its edges in black, then every surface with
+// Device.m_WireShader instead of the surface shader: "editor\wire"
+// (CBlender_Editor_Wire, class E_WIRE) is ZB(TRUE,TRUE), no blending, no lighting,
+// DIFFUSE * TFACTOR with no texture.  The surface FVF has no vertex color
+// and TFACTOR is white, so the fill is opaque unlit white.  Surface
+// identification and sidedness (sf2Sided duplicates faces) are kept.
+EditorHistoricalMaterial EditorHomOccluderMaterial(EditorHistoricalMaterial material);
 
 // Alpha-test reference at or above which a blended alpha-tested material is
 // drawn as a cutout (the surviving texels are at least half opaque).

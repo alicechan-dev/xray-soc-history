@@ -10,7 +10,8 @@ sorting, a read-only Material Inspector and Material Debug modes
 ([Material fidelity](wx-editor-material-fidelity.md)). `textures.ltx` was
 confirmed from source to feed only the game's level passes, so it is shown
 as metadata and not applied. `.seq` texture sequences show their first
-frame. Environment maps, lightmaps, sequence animation, video textures,
+frame. HOM occluders draw with `editor\wire` and black edges, as the
+build-1935 editor drew them. Environment maps, lightmaps, sequence animation, video textures,
 per-triangle transparency sorting, skeletal rendering,
 animation, xrLC and level export remain deferred. The sorted late pass
 now draws instanced runs. Next safe steps: decide whether the shadow

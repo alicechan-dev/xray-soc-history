@@ -83,7 +83,8 @@ Unsupported blenders and missing textures have their own views. See
 
 ## Production counts
 
-688 alpha-tested surfaces. Alpha modes: AlphaTest 282, AlphaTestBlend 108
-(drawn as cutouts), Blend 313. Per level, for example `l06_yantar`, the
+685 alpha-tested surfaces. Alpha modes: AlphaTest 280, AlphaTestBlend 108
+(drawn as cutouts), Blend 312. HOM occluder surfaces are excluded: they
+are drawn with `editor\wire`. Per level, for example `l06_yantar`, the
 used surfaces are AlphaTest 56, AlphaTestBlend 69 and Blend 144, with 117
 two-sided.

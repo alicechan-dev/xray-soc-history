@@ -294,6 +294,13 @@ struct Fixture
         object("platehalf", UvPlate(1.5f, 1), {Surface("s", "def_aref", "test\\cutout")});
         object("nouv", MeshSpec{UvQuad().positions, UvQuad().triangles},
             {Surface("s", "default", "test\\red")});
+        // eoHOM occluders: the surface shader and texture must not be used.
+        const auto homObject = [&](const char* name, const MeshSpec& mesh,
+            const std::vector<SurfaceSpec>& surfaces)
+        { ok = ok && Write(objects / (std::string(name) + ".object"),
+            BuildObject({mesh}, false, 0x0011, surfaces, 0x0907, EditorObjectHomFlag)); };
+        homObject("hom", UvQuad(), {Surface("s", "def_aref", "test\\homonly")});
+        homObject("homplate", UvPlate(1.5f, 1), {Surface("s", "default", "test\\gray")});
         if (!ok) return false;
         std::string reason;
         EditorObjectLibraryLoadStatistics statistics;
@@ -498,6 +505,32 @@ bool RunTexturedRendererTests()
             "fallback slots are counted by cause");
         ok &= Check(textures.Statistics().missing >= 1 && textures.Statistics().unsupported >= 1 &&
             textures.Statistics().malformed >= 1, "the working set records each failure");
+    }
+
+    // HOM occluders (eoHOM) draw as CEditableObject::Render did: editor\wire
+    // (opaque, unlit white, no texture) with black edges.
+    {
+        Image image;
+        render({fixture.Instance("hom", 0, 0, 0)}, Textured(true), image, front);
+        const auto& d = renderer.Diagnostics();
+        // Off the shared diagonal of the quad's two triangles.
+        const Rgba fill = Projected(image, front, 0.5f, -0.5f, 0);
+        const auto black = [](const Rgba& p) { return Close(p, 0, 0, 0, 2); };
+        const std::size_t edges = Count(image, black);
+        ok &= Check(Close(fill, 255, 255, 255, 1) && edges > 40,
+            "a HOM object draws lit scenes as unlit white with black edges");
+        if (!Close(fill, 255, 255, 255, 1) || edges <= 40)
+        { Report("hom fill", fill); std::cerr << "  black pixels " << edges << '\n'; }
+        ok &= Check(d.homOccluderInstances == 1 && d.homEdgeDrawCalls >= 1 &&
+            d.texturedSlots == 1 && d.alphaTestSlots == 0 && d.missingTextureSlots == 0 &&
+            !textures.Find("test\\homonly"), "its surface shader and texture are not used");
+        Image clay;
+        EditorD3D11RenderOptions clayOptions = Textured(true);
+        clayOptions.texturedPreview = false;
+        render({fixture.Instance("hom", 0, 0, 0)}, clayOptions, clay, front);
+        ok &= Check(renderer.Diagnostics().homEdgeDrawCalls == 0 && Count(clay, black) == 0 &&
+            !Close(Projected(clay, front, 0.5f, -0.5f, 0), 255, 255, 255, 1),
+            "Solid Clay draws a HOM object as plain geometry");
     }
 
     // Alpha test (LM_AREF, D3DCMP_GREATER at 33) versus an opaque blender
@@ -934,13 +967,22 @@ bool RunTexturedRendererTests()
         factor.debugMode = EditorShadingDebugMode::ShadowFactor;
         const auto shadowed = [](const Rgba& p)
         { return p.r < 100 && p.g < 100 && !IsBackground(p); };
-        Image none, clear, opaque, half;
+        Image none, clear, opaque, half, hom;
         render({fixture.Instance("ground", 0, 0, 2)}, factor, none, state);
+        const std::size_t groundCasters = renderer.Diagnostics().shadowCasters;
         render({fixture.Instance("ground", 0, 0, 2), fixture.Instance("plateclear", 0, 2, 2)},
             factor, clear, state);
         const std::size_t cutoutDraws = renderer.Diagnostics().shadowCutoutDraws;
         render({fixture.Instance("ground", 0, 0, 2), fixture.Instance("plateopaque", 0, 2, 2)},
             factor, opaque, state);
+        const std::size_t plateCasters = renderer.Diagnostics().shadowCasters;
+        // Its black edges would pass for shadow here, so count casters.
+        render({fixture.Instance("ground", 0, 0, 2), fixture.Instance("homplate", 0, 2, 2)},
+            factor, hom, state);
+        ok &= Check(groundCasters >= 1 && plateCasters == groundCasters + 1 &&
+            renderer.Diagnostics().shadowCasters == groundCasters &&
+            renderer.Diagnostics().homOccluderInstances == 1,
+            "a HOM occluder casts no shadow (xrLC never sees it)");
         render({fixture.Instance("ground", 0, 0, 2), fixture.Instance("platehalf", 0, 2, 2)},
             factor, half, state);
         const std::size_t base = Count(none, shadowed);

@@ -30,6 +30,11 @@ The material-fidelity stage then did the following:
 * Draws `.seq` texture sequences at their first frame, in `CTexture::Load`
   order. This covers the water pools, which used to draw the checker, and
   three fire textures, which used to draw a same-named static `.dds`.
+* Draws HOM occluder objects (`eoHOM`) as `CEditableObject::Render` did:
+  `editor\wire` (unlit white, no texture) with black edges and no shadow,
+  instead of their placeholder surface shaders. `l01_escape`'s
+  `lex_escape_homa` had drawn as flat brown slabs over the level. 10
+  objects, 11 instances in 10 levels.
 
 All 8,625 production surfaces resolve: fidelity Exact 8,483, Approximate
 122, Partial 20, Unsupported 0. Frames with shadows got about 0.2 ms

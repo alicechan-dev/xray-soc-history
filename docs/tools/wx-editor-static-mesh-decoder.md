@@ -24,6 +24,11 @@ UV per face corner and one surface per face (see
 disables UVs for that mesh only, and malformed surface records leave
 geometry renderable; both are reported as diagnostics.
 
+It also keeps `EOBJ_CHUNK_FLAGS` (`0x0903`, `CEditableObject::m_Flags`) as
+`objectFlags`, 0 when the chunk is absent. The renderer uses `eoHOM`
+(bit 3) to draw occluders with `editor\wire`; see
+[Material fidelity](wx-editor-material-fidelity.md#hom-occluders-eohom).
+
 The source file (already bounded by the 96 MiB limit) is read into memory
 once, and values are parsed from there. Seeking the stream for every 4-byte
 value had made the added per-corner parsing five times slower than before;

@@ -104,6 +104,8 @@ void wxObjectLibraryBrowser::UpdateDetails()
         << "\nSource Relative File: " << e.sourceRelativeFile
         << "\nVersion: 0x" << std::hex << e.version << std::dec
         << "\nObject Kind: " << ToString(e.kind)
+        << ((e.flags & EditorObjectHomFlag) ? "\nHOM Occluder: yes (eoHOM; drawn with editor\\wire, "
+            "exported only to level.hom)" : "")
         << "\nBounds: unavailable without mesh payload decoding"
         << "\nMesh Count: " << e.meshCount << "\nSurface Count: " << e.surfaceCount
         << "\nMotion Present: " << (e.motionPresent ? "yes" : "no")

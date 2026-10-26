@@ -75,10 +75,14 @@ reference), `InvalidTexture` (unsafe reference).
   two-sided; all with one texture-coordinate set;
 * all 8,625 resolved; the 4 `S_SET` surfaces (`def_add`) now draw as
   additive, unlit, late-pass materials;
-* alpha modes: Opaque 7,922, AlphaTest 282, AlphaTestBlend 108, Blend 313;
+* the 13 surfaces of the 10 HOM occluder objects (`eoHOM`) are drawn with
+  `editor\wire` (`E_WIRE`) instead of their own shaders; see
+  [Material fidelity](wx-editor-material-fidelity.md#hom-occluders-eohom);
+* alpha modes: Opaque 7,925, AlphaTest 280, AlphaTestBlend 108, Blend 312;
 * fidelity: Exact 8,483, Approximate 122, Partial 20;
-* blender classes: LM 6,173, V 1,700, LM_AREF 399, D_TREE 147, V_AREF 93,
-  BmmDold 40, D_STILL 26, MODEL 23, MODELEbB 11, LmEbB 9, S_SET 4.
+* blender classes: LM 6,163, V 1,700, LM_AREF 397, D_TREE 147, V_AREF 92,
+  BmmDold 40, D_STILL 26, MODEL 23, E_WIRE 13, MODELEbB 11, LmEbB 9,
+  S_SET 4.
 
 ## Not supported
 

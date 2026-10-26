@@ -95,6 +95,7 @@ struct TextureAudit
 struct AssetAudit
 {
     bool decoded = false;
+    bool hom = false;                // eoHOM: surfaces drawn with editor\wire
     std::vector<EditorHistoricalSurface> surfaces;
     std::vector<EditorHistoricalMaterial> materials;
     std::vector<bool> surfaceUsed;   // some face references the surface
@@ -237,7 +238,8 @@ int main(int argc, char** argv)
     std::size_t surfaces = 0, twoSided = 0, uvSplitMeshes = 0, unassignedFaces = 0,
         unknownSurfaceRecords = 0, duplicateAssignments = 0, surfacesWithoutUv = 0,
         unusedSurfaces = 0, multiTcSurfaces = 0, alphaTested = 0, unlit = 0,
-        detailSurfaces = 0, literalBase = 0, whiteBase = 0, meshes = 0;
+        detailSurfaces = 0, literalBase = 0, whiteBase = 0, meshes = 0, homSurfaces = 0;
+    std::vector<std::string> homAssets;
     for (const EditorRenderObjectAsset& asset : registry.Assets())
     {
         if (asset.objectKind != EditorObjectKind::Static) { ++decodeStatus["skeletal/other"]; continue; }
@@ -247,6 +249,8 @@ int main(int argc, char** argv)
         AssetAudit& audit = assets[asset.assetId];
         if (status != EditorStaticGeometryDecodeStatus::Decoded) continue;
         audit.decoded = true;
+        audit.hom = (geometry.objectFlags & EditorObjectHomFlag) != 0;
+        if (audit.hom) homAssets.push_back(asset.assetId);
         audit.surfaces = geometry.surfaces;
         audit.surfaceUsed.assign(geometry.surfaces.size(), false);
         audit.surfaceHasUv.assign(geometry.surfaces.size(), false);
@@ -269,7 +273,13 @@ int main(int argc, char** argv)
         for (std::size_t i = 0; i < geometry.surfaces.size(); ++i)
         {
             const EditorHistoricalSurface& surface = geometry.surfaces[i];
-            const EditorHistoricalMaterial material = gameData.ResolveMaterial(surface);
+            // As the renderer draws it: HOM surfaces take editor\wire.
+            EditorHistoricalMaterial material = gameData.ResolveMaterial(surface);
+            if (audit.hom)
+            {
+                material = EditorHomOccluderMaterial(std::move(material));
+                ++homSurfaces;
+            }
             audit.materials.push_back(material);
             ++surfaces;
             twoSided += surface.TwoSided() ? 1u : 0u;
@@ -286,7 +296,7 @@ int main(int argc, char** argv)
             alphaTested += material.alphaTest ? 1u : 0u;
             unlit += material.lit ? 0u : 1u;
             literalBase += material.textureFromBlender ? 1u : 0u;
-            whiteBase += material.whiteBase ? 1u : 0u;
+            whiteBase += material.whiteBase && !material.homOccluder ? 1u : 0u;
             if (!audit.surfaceUsed[i]) ++unusedSurfaces;
             else if (!audit.surfaceHasUv[i]) ++surfacesWithoutUv;
             if (!material.textureId.empty() && !material.whiteBase)
@@ -318,6 +328,9 @@ int main(int argc, char** argv)
     std::printf("  alpha-tested %zu | unlit (Lighting = 0) %zu | detail stage %zu |"
         " blender's own base texture %zu | \"$null\" base %zu\n",
         alphaTested, unlit, detailSurfaces, literalBase, whiteBase);
+    std::printf("  HOM occluder objects (eoHOM, drawn with editor\\wire, textures not loaded) %zu,"
+        " surfaces %zu\n", homAssets.size(), homSurfaces);
+    for (const std::string& id : homAssets) std::printf("    %s\n", id.c_str());
     PrintCounts("layout", sourceChunks);
     PrintCounts("material status", materialStatus);
     PrintCounts("alpha mode", alphaModes);
@@ -419,7 +432,7 @@ int main(int argc, char** argv)
         std::set<std::string> levelTextures, missing, unsupported;
         std::map<std::string, std::size_t> slotModes;
         std::size_t staticAssets = 0, staticInstances = 0, usedSurfaces = 0, noUvSurfaces = 0,
-            unsupportedSlots = 0, blendedSlots = 0, twoSidedSlots = 0;
+            unsupportedSlots = 0, blendedSlots = 0, twoSidedSlots = 0, homInstances = 0;
         for (const auto& pair : instancesPerAsset)
         {
             const auto found = assets.find(pair.first);
@@ -427,6 +440,7 @@ int main(int argc, char** argv)
             ++staticAssets;
             staticInstances += pair.second;
             const AssetAudit& audit = found->second;
+            if (audit.hom) homInstances += pair.second;
             for (std::size_t i = 0; i < audit.surfaces.size(); ++i)
             {
                 if (!audit.surfaceUsed[i]) continue;
@@ -467,6 +481,7 @@ int main(int argc, char** argv)
             levelGenerated, Megabytes(levelSourceBytes), Megabytes(levelGpuBytes), missing.size(),
             unsupported.size());
         PrintCounts("surface alpha modes", slotModes);
+        if (homInstances) std::printf("  HOM occluder instances (editor\\wire): %zu\n", homInstances);
         for (const auto& id : missing) std::printf("  missing: %s\n", id.c_str());
         for (const auto& id : unsupported) std::printf("  unsupported: %s\n", id.c_str());
     }

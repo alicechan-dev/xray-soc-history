@@ -27,6 +27,7 @@ pass states:
 | `baseScaleU/V`, `detailScaleU/V` | `CMatrix` stage transforms (chunk 1 of `shaders.xr`) at time 0 |
 | `detailReference` | `CBlender_BmmD` detail stage (`Detail map` texture) |
 | `textureFromBlender` | literal stage texture names (`CBlender_Compile::Stage_Texture`, `ParseName`) |
+| `homOccluder` | the object is `eoHOM`: the surface is drawn with `editor\wire` (see below) |
 | `fidelity`, `fidelityNote` | how faithfully the preview draws this path |
 
 ## Editor paths by blender class
@@ -95,6 +96,37 @@ Inspector warning).
 `CBlender_Compile::Stage_Texture` does. Five production surfaces use a
 blender's own base texture.
 
+### HOM occluders (`eoHOM`)
+
+An object whose `EOBJ_CHUNK_FLAGS` (0x0903) has `eoHOM` (bit 3) is an
+occlusion mesh, not level geometry. `CEditableObject::IsStatic()` is false
+for it, so xrLC never sees it; `SceneBuilder::BuildHOMModel` writes it
+only to `level.hom`, and the game never draws it.
+
+The build-1935 editor never draws its surface shaders either.
+`CEditableObject::Render` (`Editors/ECore/Editor/EditObjectEditor.cpp`)
+draws every edge in black (`RenderEdge(parent,0,0x00000000)`, wireframe,
+nearer), then every surface with `Device.m_WireShader` instead of the
+surface's own shader. That shader is `editor\wire`
+(`CBlender_Editor_Wire`, class `E_WIRE` in `shaders.xr`): `ZB(TRUE,TRUE)`,
+no blending, no lighting, `DIFFUSE * TFACTOR` with no texture. The
+surface FVF (`0x112`) has no vertex color and `TFACTOR` is white, so the
+fill is opaque, unlit white. Two-sided surfaces keep their duplicated back
+faces (`FillRenderBuffer`).
+
+The textured preview does the same (`EditorHomOccluderMaterial`): every
+slot of a HOM object is `E_WIRE`, white, unlit, opaque, needs no UVs, and
+requests no texture. A black wireframe pass of the HOM instances follows
+the opaque pass, before blended surfaces. HOM objects cast no shadow in
+the textured preview, since they have no light-map shadows in the game.
+Fidelity is Exact. Solid Clay, a non-historical view, keeps drawing them
+as plain geometry.
+
+Without this, HOM meshes drew their placeholder surface shader. For
+example, `lex\lex_escape_homa` in `l01_escape` is a 650 x 490 m occluder
+with `def_shaders\def_aref` and `mtl\mtl_fence4` mapped at about 3 texels
+per metre. It drew as large flat brown slabs and bars over the level.
+
 ## Fidelity levels
 
 | Level | Meaning |
@@ -110,14 +142,16 @@ blender's own base texture.
 static, 2,374 meshes) with its `shaders.xr` (159 blenders):
 
 * 8,625 surfaces, all `Resolved`; none Unsupported;
+* 10 HOM occluder objects with 13 surfaces, drawn as `E_WIRE`; 11
+  instances in 10 of the 17 levels;
 * fidelity: Exact 8,483, Approximate 122, Partial 20 (12 surfaces use an
   animated `.seq` texture shown at its first frame);
-* alpha modes: Opaque 7,922, AlphaTest 282, AlphaTestBlend 108, Blend 313;
-* blend ops: none 8,204, `SRCALPHA/INVSRCALPHA` 417, `ONE/ONE` 4;
-* 688 alpha-tested, 609 two-sided, 4 unlit, 40 with a detail stage, 5
-  with a blender-named base texture;
-* classes: LM 6,173, V 1,700, LM_AREF 399, D_TREE 147, V_AREF 93, BmmDold
-  40, D_STILL 26, MODEL 23, MODELEbB 11, LmEbB 9, S_SET 4.
+* alpha modes: Opaque 7,925, AlphaTest 280, AlphaTestBlend 108, Blend 312;
+* blend ops: none 8,205, `SRCALPHA/INVSRCALPHA` 416, `ONE/ONE` 4;
+* 685 alpha-tested, 609 two-sided, 17 unlit (13 of them HOM), 40 with a
+  detail stage, 5 with a blender-named base texture;
+* classes: LM 6,163, V 1,700, LM_AREF 397, D_TREE 147, V_AREF 92, BmmDold
+  40, D_STILL 26, MODEL 23, E_WIRE 13, MODELEbB 11, LmEbB 9, S_SET 4.
 
 ## Not supported
 

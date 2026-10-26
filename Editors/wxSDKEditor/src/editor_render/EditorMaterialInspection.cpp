@@ -24,6 +24,11 @@ void DescribeTexture(EditorMaterialSlotInspection& slot, const EditorGameDataRoo
     const EditorTextureWorkingSet* textures)
 {
     const EditorHistoricalMaterial& material = slot.material;
+    if (material.homOccluder)
+    {
+        slot.textureStatus = "not drawn: HOM occluder (editor\\wire has no texture stage)";
+        return;
+    }
     if (material.whiteBase)
     {
         slot.textureStatus = "none: the blender's base stage is \"$null\" (diffuse only)";
@@ -143,6 +148,8 @@ EditorMaterialInspection InspectEditorMaterials(const std::string& assetId,
     }
 
     const bool decoded = geometry && geometry->status == EditorStaticGeometryDecodeStatus::Decoded;
+    result.homOccluder = (entry && (entry->flags & EditorObjectHomFlag)) ||
+        (decoded && (geometry->objectFlags & EditorObjectHomFlag));
     const std::vector<EditorHistoricalSurface>& surfaces =
         decoded ? geometry->surfaces : (entry ? entry->surfaces : geometry->surfaces);
     result.slots.resize(surfaces.size());
@@ -201,6 +208,7 @@ EditorMaterialInspection InspectEditorMaterials(const std::string& assetId,
         slot.facesKnown = decoded;
         slot.material = gameData ? gameData->ResolveMaterial(slot.surface) :
             ResolveEditorHistoricalMaterial(slot.surface, nullptr);
+        if (result.homOccluder) slot.material = EditorHomOccluderMaterial(std::move(slot.material));
         const EditorHistoricalMaterial& material = slot.material;
         if (material.status != EditorMaterialStatus::Resolved)
             slot.warnings.push_back(std::string("material ") + ToString(material.status) +

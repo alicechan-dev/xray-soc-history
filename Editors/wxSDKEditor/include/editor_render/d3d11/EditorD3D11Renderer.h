@@ -249,6 +249,9 @@ struct EditorD3D11Diagnostics
     // BmmD detail stage applied / detail map absent or unsupported.
     std::size_t detailSlots = 0;
     std::size_t detailMissingSlots = 0;
+    // eoHOM objects drawn with editor\wire, and their black edge draws.
+    std::size_t homOccluderInstances = 0;
+    std::size_t homEdgeDrawCalls = 0;
     std::string status;
 };
 

@@ -93,10 +93,14 @@ are Approximate because of sequences.
 
 ## Unresolved references
 
-The 627 objects reference 944 texture IDs (base and detail); 939 resolve
-and decode. 5 are absent: `prop\prop_vagon_iov`, `prop\prop_vagon_iov2`,
-`prop\prop_vagon_iov_d`, `prop\prop_vagon_iov_gr`, `prop\prop_w`. They
-draw the magenta checker.
+The 627 objects reference 943 drawn texture IDs (base and detail); 939
+resolve and decode. 4 are absent: `prop\prop_vagon_iov`,
+`prop\prop_vagon_iov2`, `prop\prop_vagon_iov_d`, `prop\prop_vagon_iov_gr`.
+They draw the magenta checker. `prop\prop_w` is also absent, but only the
+HOM occluder `antenna_home` names it, and HOM surfaces are drawn with
+`editor\wire`, which has no texture (see
+[Material fidelity](wx-editor-material-fidelity.md#hom-occluders-eohom)).
+It is no longer requested.
 
 `wxSDKEditorMaterialAudit` classifies each unresolved reference from a
 read-only listing of the texture tree (names only). It reports the
@@ -105,7 +109,7 @@ expected file, role (base or detail), materials, assets and levels:
 | Reference | Category | Used by |
 |---|---|---|
 | `prop\prop_vagon_iov`, `_iov2`, `_iov_d`, `_iov_gr` | metadata only: named in `textures.ltx`, no file | 4 `iov\vagon_*` assets, `l04_darkdolina` |
-| `prop\prop_w` | genuinely absent | `antenna_home`, `l10u_radar_bunker` |
+| `prop\prop_w` | genuinely absent; not drawn (HOM occluder) | `antenna_home`, `l10u_radar_bunker` |
 
 The audit also lists every referenced sequence with its shown frame, and
 notes when a same-named `.dds` exists but is not used.
@@ -116,7 +120,7 @@ parsed read-only as metadata; see
 
 Per level (static instances, textures, decoded MB, missing; recorded
 before sequences resolved: the `water_pool` entries now draw their first
-frame):
+frame; `prop_w` is on a HOM occluder and is no longer requested):
 
 | Level | Instances | Textures | MB | Missing |
 |---|---|---|---|---|

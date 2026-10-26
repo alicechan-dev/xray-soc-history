@@ -614,6 +614,23 @@ EditorHistoricalMaterial ResolveEditorHistoricalMaterial(
     return material;
 }
 
+EditorHistoricalMaterial EditorHomOccluderMaterial(EditorHistoricalMaterial material)
+{
+    EditorHistoricalMaterial wire;
+    wire.surfaceName = std::move(material.surfaceName);
+    wire.shader = std::move(material.shader);
+    wire.blenderClass = "E_WIRE";  // B_EDITOR_WIRE, as serialized in shaders.xr
+    wire.whiteBase = true;
+    wire.twoSided = material.twoSided;
+    wire.lit = false;
+    // Not level geometry: no light-map shadows in the game, none here.
+    wire.castsShadow = false;
+    wire.homOccluder = true;
+    wire.fidelityNote = "HOM occluder: drawn with editor\\wire (unlit white, black edges); "
+        "the surface shader is not used and the game does not draw the object.";
+    return wire;
+}
+
 const char* ToString(EditorMaterialAlphaMode value)
 {
     switch (value)

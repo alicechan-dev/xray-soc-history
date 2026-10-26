@@ -10,6 +10,7 @@
 namespace
 {
 constexpr std::uint32_t ObjectBody = 0x7777;
+constexpr std::uint32_t ObjectFlags = 0x0903;
 constexpr std::uint32_t ObjectMeshes = 0x0910;
 constexpr std::uint32_t MeshVersion = 0x1000;
 constexpr std::uint32_t MeshName = 0x1001;
@@ -276,7 +277,8 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
             "Object body is missing or truncated.", reason);
 
     Chunk meshesChunk, surfacesChunk;
-    bool foundMeshes = false, foundSurfaces = false;
+    bool foundMeshes = false, foundSurfaces = false, foundFlags = false;
+    std::uint32_t objectFlags = 0;
     std::uint64_t objectCursor = outer.begin;
     const std::uint64_t objectEnd = outer.begin + outer.size;
     while (objectCursor < objectEnd)
@@ -297,6 +299,8 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
             surfacesChunk = chunk;
             foundSurfaces = true;
         }
+        else if (chunk.id == ObjectFlags && !foundFlags && chunk.size >= 4)
+            foundFlags = reader.U32(chunk.begin, objectFlags);
         objectCursor = chunk.begin + chunk.size;
     }
     if (!foundMeshes)
@@ -306,6 +310,7 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
     EditorStaticAssetGeometry candidate;
     candidate.assetId = asset.assetId;
     candidate.sourceRelativeFile = asset.sourceRelativeFile;
+    candidate.objectFlags = foundFlags ? objectFlags : 0u;
     // Surfaces are optional for geometry: without them every face uses the
     // fallback material, but the mesh still renders.
     if (!foundSurfaces)

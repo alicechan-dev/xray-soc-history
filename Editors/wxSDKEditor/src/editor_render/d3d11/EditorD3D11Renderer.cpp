@@ -559,6 +559,7 @@ public:
         std::vector<MaterialSlot> slots;
         UINT opaqueIndexCount = 0;
         UINT casterIndexCount = 0;  // opaque plus alpha-test indices
+        bool homOccluder = false;   // eoHOM: editor\wire slots and black edges
         std::size_t bytes = 0;
         EditorGeometryNormal normalMinimum{};
         EditorGeometryNormal normalMaximum{};
@@ -789,6 +790,11 @@ public:
         passData.pSysMem=&wirePass;
         if(FAILED(device->CreateBuffer(&buffer,&passData,&wirePassConstants)))
             return Fail("D3D11 wireframe pass constant-buffer creation failed.",reason);
+        // HOM edges: CEditableObject::RenderEdge(parent,0,0x00000000).
+        const PassConstants homEdgePass{{0.0f,0.0f,0.0f,1.0f}};
+        passData.pSysMem=&homEdgePass;
+        if(FAILED(device->CreateBuffer(&buffer,&passData,&homEdgePassConstants)))
+            return Fail("D3D11 HOM edge pass constant-buffer creation failed.",reason);
         // Shared clay material: instance color, opaque, no checker.
         const MaterialConstants clay=ClayConstants();
         buffer.ByteWidth=sizeof(MaterialConstants);
@@ -1015,7 +1021,8 @@ public:
         screenVertices.Reset(); overlayVertices.Reset(); instanceBuffer.Reset();
         chunkInstanceBuffer.Reset(); instanceCapacity=0; instanceBufferGrowths=0;
         lateInstanceBuffer.Reset();
-        solidPassConstants.Reset(); wirePassConstants.Reset(); frameConstants.Reset();
+        solidPassConstants.Reset(); wirePassConstants.Reset(); homEdgePassConstants.Reset();
+        frameConstants.Reset();
         screenInputLayout.Reset(); overlayInputLayout.Reset(); inputLayout.Reset();
         shadowInputLayout.Reset();
         screenPixelShader.Reset();screenVertexShader.Reset();
@@ -1134,6 +1141,7 @@ public:
             }
         }
         Geometry resource;
+        resource.homOccluder = (source.objectFlags & EditorObjectHomFlag) != 0;
         for (const auto& entry : groups)
         {
             MaterialSlot slot;
@@ -1141,6 +1149,8 @@ public:
             slot.uvs = (entry.first & 1u) != 0;
             slot.assigned = surface != EditorUnassignedSurface;
             if (slot.assigned) slot.material = ResolveMaterial(source.surfaces[surface]);
+            if (slot.assigned && resource.homOccluder)
+                slot.material = EditorHomOccluderMaterial(std::move(slot.material));
             // Cutouts and blending need UVs to sample alpha.  Blended
             // slots and slots whose editor path disables depth test or
             // write draw in the late, sorted pass with their own states.
@@ -1179,6 +1189,9 @@ public:
             ordered.push_back(std::move(slot));
         }
         resource.slots = std::move(ordered);
+        // Textured: a HOM occluder is not level geometry (xrLC never sees
+        // it), so it casts no shadow.
+        if (resource.homOccluder) resource.opaqueIndexCount = resource.casterIndexCount = 0;
         const std::size_t bytes = vertices.size() * sizeof(MeshVertex) +
             indices.size() * sizeof(std::uint32_t) +
             resource.slots.size() * sizeof(MaterialConstants);
@@ -1468,6 +1481,8 @@ public:
             display = SlotDisplay::MissingTexture;
         else if (material.alphaMode == EditorMaterialAlphaMode::Unsupported)
             display = SlotDisplay::UnsupportedBlender;
+        // editor\wire samples no texture: HOM surfaces need no UVs.
+        else if (material.homOccluder) display = SlotDisplay::WhiteBase;
         else if (!slot.uvs) display = SlotDisplay::NoUv;
         else if (material.whiteBase) display = SlotDisplay::WhiteBase;
         else switch (AcquireTexture(material.textureId, selected, rank, slot.texture))
@@ -2622,6 +2637,40 @@ public:
             else diagnostics.mainSubmissionMilliseconds = elapsed;
         };
         if (options.filledMeshes) drawPass(false);
+        if (textured)
+        {
+            // HOM occluders: CEditableObject::Render draws every edge black
+            // (RenderEdge, wireframe, nearer) with its editor\wire fill, in
+            // the opaque priority before blended surfaces.  Edges share the
+            // fill's depth, so LESS_EQUAL keeps them on top.
+            bool edgeStates = false;
+            for (const EditorRenderBatch& batch : mainBatches.batches)
+            {
+                const auto found = geometry.find(records.AssetId(batch.key.assetSlot));
+                if (found == geometry.end() || !found->second.homOccluder) continue;
+                if (!edgeStates)
+                {
+                    ID3D11Buffer* pass[] = {homEdgePassConstants.Get()};
+                    context->VSSetConstantBuffers(1, 1, pass);
+                    context->RSSetState(wireNoCull.Get());
+                    context->PSSetShader(flatPixelShader.Get(), nullptr, 0);
+                    edgeStates = true;
+                }
+                std::size_t draws = 0;
+                if (DrawBatchInstances(found->second, mainBatches, batch,
+                        batch.instanceCount, 0, bulk, chunkSize, draws))
+                    diagnostics.homOccluderInstances += batch.instanceCount;
+                diagnostics.homEdgeDrawCalls += draws;
+                diagnostics.drawCalls += draws;
+            }
+            if (edgeStates)
+            {
+                // The late pass keeps the solid pass's instance colors.
+                ID3D11Buffer* pass[] = {solidPassConstants.Get()};
+                context->VSSetConstantBuffers(1, 1, pass);
+                context->PSSetShader(pixelShader.Get(), nullptr, 0);
+            }
+        }
         if (!blendBatches.empty())
         {
             // Late pass: blended slots and slots whose editor path disables
@@ -2831,7 +2880,7 @@ public:
     ComPtr<ID3D11InputLayout> inputLayout,shadowInputLayout,overlayInputLayout,
         screenInputLayout;
     ComPtr<ID3D11Buffer> frameConstants,solidPassConstants,wirePassConstants,
-        instanceBuffer,chunkInstanceBuffer,overlayVertices,screenVertices;
+        homEdgePassConstants,instanceBuffer,chunkInstanceBuffer,overlayVertices,screenVertices;
     std::size_t instanceCapacity=0, instanceBufferGrowths=0;
     UINT shadowInstanceBase=0;
     Clock::time_point uploadPhaseStarted;

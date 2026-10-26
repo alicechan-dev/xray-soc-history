@@ -56,6 +56,8 @@ struct EditorStaticAssetGeometry
 {
     std::string assetId;
     std::string sourceRelativeFile;
+    // EOBJ_CHUNK_FLAGS (CEditableObject::m_Flags); 0 when absent.
+    std::uint32_t objectFlags = 0;
     // Object surfaces in serialized order; faceSurfaces index into this.
     std::vector<EditorHistoricalSurface> surfaces;
     EditorStaticGeometryDecodeStatus status =

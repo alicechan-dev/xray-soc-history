@@ -89,11 +89,12 @@ inline Bytes BuildSurfaces(const std::vector<SurfaceSpec>& surfaces,
 inline Bytes BuildObject(const std::vector<MeshSpec>& specs, bool skeletal = false,
     std::uint16_t meshVersion = 0x0011,
     const std::vector<SurfaceSpec>& surfaces = {SurfaceSpec{}},
-    std::uint32_t surfaceChunk = 0x0907)
+    std::uint32_t surfaceChunk = 0x0907, std::uint32_t objectFlags = 0)
 {
     Bytes body, payload;
     U16(payload, 0x0010); Chunk(body, 0x0900, payload); payload.clear();
-    U32(payload, skeletal ? 1u : 0u); Chunk(body, 0x0903, payload); payload.clear();
+    // EOBJ_CHUNK_FLAGS: eoDynamic for skeletal objects, plus objectFlags.
+    U32(payload, (skeletal ? 1u : 0u) | objectFlags); Chunk(body, 0x0903, payload); payload.clear();
     U32(payload, 1); U32(payload, 0); Chunk(body, 0x0911, payload); payload.clear();
     Chunk(body, surfaceChunk, BuildSurfaces(surfaces, surfaceChunk));
 

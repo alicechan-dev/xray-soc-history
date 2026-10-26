@@ -30,9 +30,9 @@ Records report `sourceMipLevels`, `generatedMips` and
 
 ### Cost
 
-On the local data, decoded surfaces use 944 textures. 44 of them are
+On the local data, decoded surfaces draw 943 textures. 44 of them are
 single-level, and all 44 got a generated chain after BC decoding. GPU
-bytes for all of them grow from 115.3 MB as stored to 353.9 MB, because
+bytes for all of them grow from 115.3 MB as stored to 354.0 MB, because
 decoded BGRA8 is 4 to 8 times larger than BC. Per level the working set
 grows modestly: `l01_escape` from 28.8 to 41.5 MB. `l12_stancia` grows
 the most, from 24.8 to 83.1 MB (large terrain sheets). Eviction keeps

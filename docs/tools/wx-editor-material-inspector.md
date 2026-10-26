@@ -19,7 +19,11 @@ entry is used. The header shows:
 * geometry status (decoded, or "not decoded": face counts are known only
   for assets the viewport has decoded);
 * UV status per mesh;
-* the game-data root summary, including `textures.ltx` counts.
+* the game-data root summary, including `textures.ltx` counts;
+* for a HOM occluder (`eoHOM`), a line saying it is drawn with
+  `editor\wire` and never drawn by the game. Its slots show Blender Class
+  `E_WIRE`, Texture Status "not drawn: HOM occluder", unlit, no shadow
+  (see [Material fidelity](wx-editor-material-fidelity.md#hom-occluders-eohom)).
 
 Each surface is a slot in the list. Slots with warnings are prefixed with
 `!`. Selecting a slot shows its rows:

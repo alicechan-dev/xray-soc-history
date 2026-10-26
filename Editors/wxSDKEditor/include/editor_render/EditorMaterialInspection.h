@@ -57,6 +57,8 @@ struct EditorMaterialInspection
     std::size_t unassignedFaces = 0;
     std::string uvStatus;
     std::string gameData;
+    // eoHOM object: every slot is the editor\wire material.
+    bool homOccluder = false;
     std::vector<EditorMaterialSlotInspection> slots;
     std::vector<std::string> warnings;
 };

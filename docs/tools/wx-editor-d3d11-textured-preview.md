@@ -41,6 +41,7 @@ Per frame, a slot settles into one display state:
 | Unsupported blender | cyan checker |
 | No UVs | flat yellow |
 | Unassigned faces | flat grey |
+| HOM occluder (`eoHOM`) | `editor\wire`: unlit white, black edges, no texture, no UVs needed |
 
 ## Shading
 
