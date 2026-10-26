@@ -89,7 +89,9 @@ struct TextureAudit
     bool base = false;               // referenced as a base texture
     std::string reason;
     std::string sequence;            // "<id>.seq": the frame drawn at time 0
+    double belowOpaque = -1.0;       // single level: share of texels with alpha < 255
     std::set<std::string> shaders, assets, levels;
+    std::set<std::string> alphaModes;  // of the surfaces using it as a base texture
 };
 
 struct AssetAudit
@@ -303,6 +305,7 @@ int main(int argc, char** argv)
             {
                 TextureAudit& texture = textures[material.textureId];
                 texture.base = true;
+                texture.alphaModes.insert(ToString(material.alphaMode));
                 texture.shaders.insert(surface.shader);
                 texture.assets.insert(asset.assetId);
             }
@@ -343,7 +346,7 @@ int main(int argc, char** argv)
     started = Clock::now();
     std::map<std::string, std::size_t> resolution, loads, formats;
     std::size_t sourceBytes = 0, gpuBytes = 0, singleLevel = 0, generated = 0, decompressed = 0,
-        keptSingle = 0, alphaFormats = 0, detailTextures = 0;
+        keptSingle = 0, keptTransparent = 0, alphaFormats = 0, detailTextures = 0;
     for (auto& entry : textures)
     {
         TextureAudit& audit = entry.second;
@@ -369,9 +372,24 @@ int main(int argc, char** argv)
         {
             // What the texture working set uploads (EditorTextureWorkingSet::Load).
             ++singleLevel;
+            EditorDdsTexture top = texture;
+            if (top.format == EditorTextureFormat::BGRA8 ||
+                DecompressEditorBlockTexture(top, std::size_t{64} << 20))
+            {
+                const EditorTextureMip& level = top.mips.front();
+                std::size_t below = 0;
+                for (std::uint32_t y = 0; y < level.height; ++y)
+                    for (std::uint32_t x = 0; x < level.width; ++x)
+                        below += top.bytes[level.offset + y * level.rowPitch + x * 4 + 3] < 255 ? 1u : 0u;
+                audit.belowOpaque = static_cast<double>(below) / (level.width * level.height);
+            }
             std::string why;
             if (GenerateEditorTextureMips(texture, {}, &why) && texture.generatedMips) ++generated;
-            else ++keptSingle;
+            else
+            {
+                ++keptSingle;
+                keptTransparent += EditorTextureHasTransparentTexels(texture) ? 1u : 0u;
+            }
             decompressed += texture.decompressedFromBlocks ? 1u : 0u;
         }
         audit.generated = texture.generatedMips;
@@ -386,10 +404,23 @@ int main(int argc, char** argv)
     PrintCounts("resolution", resolution);
     PrintCounts("load", loads);
     PrintCounts("source format", formats);
-    std::printf("  single-level %zu: generated chains %zu (BC decoded to BGRA8 %zu), kept single %zu |"
-        " alpha-capable formats %zu\n", singleLevel, generated, decompressed, keptSingle, alphaFormats);
+    std::printf("  single-level %zu: generated chains %zu (BC decoded to BGRA8 %zu), kept single %zu"
+        " (transparent texels %zu) | alpha-capable formats %zu\n", singleLevel, generated,
+        decompressed, keptSingle, keptTransparent, alphaFormats);
     std::printf("  bytes as stored %.1f MB | expected GPU bytes with generated mips %.1f MB\n",
         Megabytes(sourceBytes), Megabytes(gpuBytes));
+    for (const auto& entry : textures)
+    {
+        const TextureAudit& audit = entry.second;
+        if (audit.load != EditorTextureLoadStatus::Loaded || audit.sourceMips != 1) continue;
+        std::string modes, shaders;
+        for (const auto& mode : audit.alphaModes) modes += (modes.empty() ? "" : ",") + mode;
+        for (const auto& shader : audit.shaders) shaders += (shaders.empty() ? "" : ", ") + shader;
+        std::printf("    single level %s: %s %ux%u -> %zu levels | alpha < 255: %.1f%% | drawn %s |"
+            " %zu asset(s) | %s\n", entry.first.c_str(), audit.format.c_str(), audit.width,
+            audit.height, audit.gpuMips, audit.belowOpaque * 100.0,
+            modes.empty() ? "(detail only)" : modes.c_str(), audit.assets.size(), shaders.c_str());
+    }
     std::size_t sequences = 0;
     for (const auto& entry : textures) sequences += entry.second.sequence.empty() ? 0u : 1u;
     if (sequences)

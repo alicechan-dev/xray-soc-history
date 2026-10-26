@@ -11,7 +11,9 @@ sorting, a read-only Material Inspector and Material Debug modes
 confirmed from source to feed only the game's level passes, so it is shown
 as metadata and not applied. `.seq` texture sequences show their first
 frame. HOM occluders draw with `editor\wire` and black edges, as the
-build-1935 editor drew them. Environment maps, lightmaps, sequence animation, video textures,
+build-1935 editor drew them. Single-level textures with transparent texels
+keep their one level, as the engine did, so cutouts stay see-through at a
+distance. Environment maps, lightmaps, sequence animation, video textures,
 per-triangle transparency sorting, skeletal rendering,
 animation, xrLC and level export remain deferred. The sorted late pass
 now draws instanced runs. Next safe steps: decide whether the shadow

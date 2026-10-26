@@ -183,13 +183,14 @@ EditorTextureWorkingSet::Result EditorTextureWorkingSet::Load(const Job& job) co
     if (result.state == EditorTextureState::Ready && result.texture.mips.size() == 1)
     {
         // Source chains are authoritative; only single-level files get
-        // levels, and a refused chain keeps the file's single level.
+        // levels, and a refused chain or a texture with transparent texels
+        // keeps the file's single level.
         std::string reason;
         if (!GenerateEditorTextureMips(result.texture, limits_.mips, &reason))
             result.mipNote = reason;
         else if (!result.texture.generatedMips && limits_.mips.enabled &&
             (result.texture.width > 1 || result.texture.height > 1))
-            result.mipNote = "Mip generation skipped.";
+            result.mipNote = reason.empty() ? "Mip generation skipped." : reason;
     }
     result.milliseconds = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - started).count();

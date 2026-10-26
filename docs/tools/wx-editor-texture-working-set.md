@@ -17,10 +17,12 @@ and D3D-free.
 3. The viewport timer calls `Pump()`, which stores finished loads and hands
    queued IDs to one background thread, best priority first, at most two in
    flight. The thread reads and decodes the DDS
-   (`LoadEditorHistoricalTexture`) from copies of the paths only. A
-   single-level texture then gets a generated mip chain
+   (`LoadEditorHistoricalTexture`) from copies of the paths only. A fully
+   opaque single-level texture then gets a generated mip chain
    (`GenerateEditorTextureMips`; BC sources are decoded to BGRA8 first,
-   32 MiB per chain). Records keep `sourceMipLevels`, `generatedMips`,
+   32 MiB per chain). One with transparent texels keeps its single level,
+   as build 1935 did, and its `mipNote` says why. Records keep
+   `sourceMipLevels`, `generatedMips`,
    `decompressedFromBlocks` and `mipNote`. The record map is touched only
    on the UI thread. See [Mipmap policy](wx-editor-mipmap-policy.md).
 4. The renderer uploads `Ready` textures within a per-frame budget (8
@@ -29,8 +31,8 @@ and D3D-free.
 
 Generated chains raise the GPU working set. Measured by
 `wxSDKEditorMaterialAudit` over all levels (MB as stored, then with
-generated mips): `l01_escape` 28.8 / 41.5, `l06_yantar` 31.1 / 52.4,
-`l09_swamp` 8.4 / 30.0, `l12_stancia` 24.8 / 83.1. The 512 MB GPU budget
+generated mips): `l01_escape` 28.9 / 40.0, `l06_yantar` 31.1 / 51.7,
+`l09_swamp` 8.4 / 29.0, `l12_stancia` 24.8 / 82.8. The 512 MB GPU budget
 and eviction are unchanged.
 
 ## States

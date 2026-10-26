@@ -280,6 +280,9 @@ struct Fixture
         object("ownbase", UvQuad(), {Surface("s", "test\\glass_own", "test\\red")});
         object("animated", UvQuad(), {Surface("s", "default", "test\\anim")});
         object("cutout", UvQuad(), {Surface("s", "def_aref", "test\\cutout")});
+        MeshSpec tiled = UvQuad();
+        for (Uv& uv : tiled.cornerUvs) { uv.u *= 64.0f; uv.v *= 64.0f; }
+        object("cutouttiled", tiled, {Surface("s", "def_aref", "test\\cutout")});
         object("opaquealpha", UvQuad(), {Surface("s", "default", "test\\cutout")});
         object("blend", UvQuad(), {Surface("s", "def_trans", "test\\half")});
         object("transcut", UvQuad(), {Surface("s", "def_trans", "test\\cutout")});
@@ -546,6 +549,37 @@ bool RunTexturedRendererTests()
             Close(Projected(image, front, 2.0f, 0, 0), 255, 255, 0),
             "an opaque blender ignores the texture's alpha channel");
         ok &= Check(renderer.Diagnostics().alphaTestSlots == 1, "one alpha-test slot");
+    }
+
+    // A single-level cutout keeps its one level, as build 1935 did: tiled 64
+    // times and minified far past 1 x 1, it stays about half see-through.
+    // An averaged chain would end in alpha 128 > 33 and draw solid yellow.
+    {
+        Image image;
+        render({fixture.Instance("cutouttiled", 0, 0, 0)}, Textured(), image, front);
+        const auto* record = textures.Find("test\\cutout");
+        ok &= Check(record && record->mipLevels == 1 && !record->generatedMips &&
+            record->mipNote.find("transparent texels") != std::string::npos,
+            "a single-level texture with transparent texels keeps one level");
+        const auto corner = [&](float x, float y)
+        { return ProjectEditorWorldPoint({x, y, 0}, MakeEditorRenderFrameContext(front)); };
+        const auto a = corner(-0.8f, 0.8f), b = corner(0.8f, -0.8f);
+        std::size_t yellow = 0, background = 0, total = 0;
+        for (int y = static_cast<int>((std::min)(a.screenY, b.screenY));
+             y <= static_cast<int>((std::max)(a.screenY, b.screenY)); ++y)
+            for (int x = static_cast<int>((std::min)(a.screenX, b.screenX));
+                 x <= static_cast<int>((std::max)(a.screenX, b.screenX)); ++x)
+            {
+                const Rgba p = image.At(x, y);
+                ++total;
+                yellow += Close(p, 255, 255, 0, 3) ? 1u : 0u;
+                background += IsBackground(p) ? 1u : 0u;
+            }
+        ok &= Check(total > 400 && yellow > total / 5 && background > total / 5,
+            "a minified single-level cutout stays see-through instead of turning solid");
+        if (!(total > 400 && yellow > total / 5 && background > total / 5))
+            std::cerr << "  tiled cutout pixels " << total << " yellow " << yellow
+                << " background " << background << '\n';
     }
 
     // S_SET ADD (def_add): ONE/ONE over what is behind, unlit even in a lit

@@ -18,8 +18,12 @@ The material-fidelity stage then did the following:
   was lighting, not color space: build 1935 has no sRGB, and its editor
   default is unlit. It added View > Lighting (studio, build-1935 library
   lights, unlit, shadows, light direction, ambient strength).
-* Completed mip chains of single-level textures without inventing BC
-  payloads, and added View > Texture Filtering (8x anisotropic default).
+* Completed mip chains of fully opaque single-level textures without
+  inventing BC payloads, and added View > Texture Filtering (8x
+  anisotropic default). Single-level textures with transparent texels
+  (27 cutouts: fences, barbed wire, grass) keep their one level, as build
+  1935 did. Averaged levels had turned distant fences into solid dark
+  sheets.
 * Draws S_SET by its blend token (the 4 `def_add` surfaces are additive
   and unlit), adds `BmmDold` detail maps and blender-named base textures,
   and sorts blended instances far to near.

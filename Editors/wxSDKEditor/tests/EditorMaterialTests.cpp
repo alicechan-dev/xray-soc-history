@@ -384,12 +384,30 @@ int MipTests()
             "each generated texel averages its exact source footprint");
     }
 
+    // Transparent texels keep the file's single level (build 1935 never
+    // generated levels; averaging would change the alpha test).
     EditorDdsTexture alpha = Bgra(2, 2, {9, 9, 9, 0, 9, 9, 9, 255, 9, 9, 9, 0, 9, 9, 9, 255});
-    failures += Check(GenerateEditorTextureMips(alpha) && alpha.mips.size() == 2 &&
+    const Bytes alphaBefore = alpha.bytes;
+    std::string note;
+    failures += Check(EditorTextureHasTransparentTexels(alpha) &&
+        GenerateEditorTextureMips(alpha, {}, &note) && alpha.mips.size() == 1 &&
+        !alpha.generatedMips && alpha.bytes == alphaBefore &&
+        note.find("transparent texels") != std::string::npos,
+        "a texture with transparent texels keeps its single level and says why");
+    EditorMipGenerationLimits averaging;
+    averaging.keepTransparentSingleLevel = false;
+    failures += Check(GenerateEditorTextureMips(alpha, averaging) && alpha.mips.size() == 2 &&
         alpha.bytes[alpha.mips[1].offset + 3] == 128 && alpha.bytes[3] == 0 && alpha.bytes[7] == 255,
-        "alpha is averaged in generated levels and kept unchanged in level 0");
+        "without that policy alpha is averaged in generated levels and kept in level 0");
+    EditorDdsTexture almost = Bgra(2, 1, {1, 2, 3, 255, 1, 2, 3, 254});
+    EditorDdsTexture opaque = Bgra(2, 1, {1, 2, 3, 255, 1, 2, 3, 255});
+    failures += Check(EditorTextureHasTransparentTexels(almost) && !EditorTextureHasTransparentTexels(opaque) &&
+        GenerateEditorTextureMips(opaque) && opaque.generatedMips,
+        "any alpha below 255 counts; fully opaque textures still get a chain");
 
-    EditorDdsTexture limited = Bgra(8, 8, Bytes(8 * 8 * 4, 7));
+    Bytes gray;
+    for (int i = 0; i < 8 * 8; ++i) gray.insert(gray.end(), {7, 7, 7, 255});
+    EditorDdsTexture limited = Bgra(8, 8, gray);
     EditorMipGenerationLimits small;
     small.maximumBytes = 300;
     std::string reason;
@@ -458,6 +476,41 @@ int MipTests()
     failures += Check(GenerateEditorTextureMips(singleBc) && singleBc.decompressedFromBlocks &&
         singleBc.generatedMips && singleBc.mips.size() == 4 && singleBc.format == EditorTextureFormat::BGRA8,
         "a single-level BC1 texture becomes a decoded BGRA8 chain");
+    // Transparency is read from the blocks: BC1 index 3 in three-color mode,
+    // BC2 nibbles below 15, BC3 interpolated alpha below 255.
+    const auto block = [](EditorTextureFormat format, std::uint32_t width, std::uint32_t height,
+        const Bytes& bytes)
+    {
+        EditorDdsTexture texture;
+        texture.format = format;
+        texture.width = width; texture.height = height;
+        texture.bytes = bytes;
+        texture.mips.push_back({width, height, 0, 0, bytes.size()});
+        return texture;
+    };
+    Bytes cutoutBc1;
+    for (int i = 0; i < 4; ++i) cutoutBc1.insert(cutoutBc1.end(), blueRed.begin(), blueRed.end());
+    EditorDdsTexture cutout = block(EditorTextureFormat::BC1, 8, 8, cutoutBc1);
+    failures += Check(EditorTextureHasTransparentTexels(cutout) && GenerateEditorTextureMips(cutout) &&
+        !cutout.generatedMips && cutout.format == EditorTextureFormat::BC1 && cutout.bytes == cutoutBc1,
+        "a single-level BC1 cutout stays compressed with its one level");
+    const Bytes threeColorOpaque = {0x1f, 0x00, 0x00, 0xf8, 0x00, 0x00, 0x00, 0x00};
+    const Bytes outsideOnly = {0x1f, 0x00, 0x00, 0xf8, 0xf0, 0xf0, 0xff, 0xff};
+    failures += Check(!EditorTextureHasTransparentTexels(block(EditorTextureFormat::BC1, 4, 4, threeColorOpaque)) &&
+        !EditorTextureHasTransparentTexels(block(EditorTextureFormat::BC1, 4, 4, redBlue)) &&
+        !EditorTextureHasTransparentTexels(block(EditorTextureFormat::BC1, 2, 2, outsideOnly)) &&
+        EditorTextureHasTransparentTexels(block(EditorTextureFormat::BC1, 4, 4, outsideOnly)),
+        "BC1 counts index 3 only in three-color mode and only inside the image");
+    Bytes opaqueBc2(8, 0xff);
+    opaqueBc2.insert(opaqueBc2.end(), redBlue.begin(), redBlue.end());
+    Bytes opaqueBc3 = {255, 255, 0, 0, 0, 0, 0, 0};
+    opaqueBc3.insert(opaqueBc3.end(), redBlue.begin(), redBlue.end());
+    failures += Check(EditorTextureHasTransparentTexels(block(EditorTextureFormat::BC2, 4, 4, bc2Block)) &&
+        !EditorTextureHasTransparentTexels(block(EditorTextureFormat::BC2, 4, 4, opaqueBc2)) &&
+        EditorTextureHasTransparentTexels(block(EditorTextureFormat::BC3, 4, 4, bc3Block)) &&
+        !EditorTextureHasTransparentTexels(block(EditorTextureFormat::BC3, 4, 4, opaqueBc3)) &&
+        !EditorTextureHasTransparentTexels(block(EditorTextureFormat::BC1, 8, 8, threeColorOpaque)),
+        "BC2 and BC3 alpha are read per texel; a truncated level reports none");
     EditorDdsTexture chain;
     Bytes chainBytes;
     for (int i = 0; i < 7; ++i) chainBytes.insert(chainBytes.end(), redBlue.begin(), redBlue.end());

@@ -20,8 +20,9 @@ involved.
 Texels keep the DDS's own encoding: no sRGB conversion, matching the
 historical fixed-function sampling. Every stored mip level is uploaded.
 The loader keeps single-level files single-level. The texture working set
-then completes their chain on its loader thread (BC decoded to BGRA8, box
-filtered); stored chains are never replaced. See
+then completes the chain of fully opaque ones on its loader thread (BC
+decoded to BGRA8, box filtered). Textures with transparent texels keep
+one level, as build 1935 did. Stored chains are never replaced. See
 [Mipmap policy](wx-editor-mipmap-policy.md).
 
 ## Rejected

@@ -335,6 +335,68 @@ bool DecompressEditorBlockTexture(EditorDdsTexture& texture, std::size_t maximum
     return true;
 }
 
+bool EditorTextureHasTransparentTexels(const EditorDdsTexture& texture)
+{
+    if (texture.mips.empty()) return false;
+    const EditorTextureMip& top = texture.mips.front();
+    if (top.offset > texture.bytes.size() || top.size > texture.bytes.size() - top.offset)
+        return false;
+    const std::uint8_t* data = texture.bytes.data() + top.offset;
+    if (texture.format == EditorTextureFormat::BGRA8)
+    {
+        if (top.rowPitch < static_cast<std::size_t>(top.width) * 4 ||
+            static_cast<std::size_t>(top.rowPitch) * top.height > top.size)
+            return false;
+        for (std::uint32_t y = 0; y < top.height; ++y)
+            for (std::uint32_t x = 0; x < top.width; ++x)
+                if (data[static_cast<std::size_t>(y) * top.rowPitch + x * 4 + 3] != 255) return true;
+        return false;
+    }
+    const std::size_t blockBytes = texture.format == EditorTextureFormat::BC1 ? 8u : 16u;
+    const std::uint32_t blocksWide = (top.width + 3) / 4, blocksHigh = (top.height + 3) / 4;
+    if (static_cast<std::size_t>(blocksWide) * blocksHigh * blockBytes > top.size) return false;
+    for (std::uint32_t by = 0; by < blocksHigh; ++by)
+        for (std::uint32_t bx = 0; bx < blocksWide; ++bx)
+        {
+            const std::uint8_t* block = data + (static_cast<std::size_t>(by) * blocksWide + bx) * blockBytes;
+            int alphas[8] = {255, 255, 255, 255, 255, 255, 255, 255};
+            std::uint64_t bits = 0;
+            if (texture.format == EditorTextureFormat::BC3)
+            {
+                const int a0 = block[0], a1 = block[1];
+                alphas[0] = a0; alphas[1] = a1;
+                if (a0 > a1)
+                    for (int i = 1; i < 7; ++i) alphas[i + 1] = Mix(a0, a1, 7 - i, i);
+                else
+                {
+                    for (int i = 1; i < 5; ++i) alphas[i + 1] = Mix(a0, a1, 5 - i, i);
+                    alphas[6] = 0; alphas[7] = 255;
+                }
+                for (int i = 0; i < 6; ++i)
+                    bits |= static_cast<std::uint64_t>(block[2 + i]) << (8 * i);
+            }
+            const bool threeColor = texture.format == EditorTextureFormat::BC1 &&
+                (block[0] | (block[1] << 8)) <= (block[2] | (block[3] << 8));
+            for (int texel = 0; texel < 16; ++texel)
+            {
+                if (bx * 4 + texel % 4 >= top.width || by * 4 + texel / 4 >= top.height) continue;
+                switch (texture.format)
+                {
+                case EditorTextureFormat::BC1:
+                    if (threeColor && ((block[4 + texel / 4] >> ((texel % 4) * 2)) & 3) == 3) return true;
+                    break;
+                case EditorTextureFormat::BC2:
+                    if (((block[texel / 2] >> ((texel % 2) * 4)) & 15) != 15) return true;
+                    break;
+                default:
+                    if (alphas[(bits >> (3 * texel)) & 7u] != 255) return true;
+                    break;
+                }
+            }
+        }
+    return false;
+}
+
 bool GenerateEditorTextureMips(EditorDdsTexture& texture,
     const EditorMipGenerationLimits& limits, std::string* reason)
 {
@@ -342,6 +404,14 @@ bool GenerateEditorTextureMips(EditorDdsTexture& texture,
     if (!limits.enabled || texture.mips.size() != 1 ||
         (texture.width <= 1 && texture.height <= 1))
         return true;
+    if (limits.keepTransparentSingleLevel && EditorTextureHasTransparentTexels(texture))
+    {
+        if (reason)
+            *reason = "Kept the file's single level: the texture has transparent texels, and "
+                "averaged levels would change its alpha test and blending (build 1935 "
+                "never generated levels).";
+        return true;
+    }
     std::vector<EditorTextureMip> mips;
     std::size_t total = 0;
     for (std::uint32_t w = texture.width, h = texture.height;; w = (std::max)(1u, w / 2),

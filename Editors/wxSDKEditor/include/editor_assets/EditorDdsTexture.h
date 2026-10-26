@@ -40,7 +40,19 @@ struct EditorMipGenerationLimits
     bool enabled = true;
     // Whole decoded chain (level 0 plus generated levels) per texture.
     std::size_t maximumBytes = 32ull * 1024ull * 1024ull;
+    // Keep the file's single level when level 0 has a texel with alpha
+    // below 255.  Build 1935 never generated levels
+    // (TW_LoadTextureFromTexture copies the file's level count), and
+    // averaged levels would change what an alpha test keeps (cutouts turn
+    // solid at a distance) and darken edges with transparent black.
+    bool keepTransparentSingleLevel = true;
 };
+
+// True when level 0 has a texel with alpha below 255: BC1 transparent black
+// (color0 <= color1, index 3), a BC2 nibble below 15, a BC3 alpha below 255
+// or a BGRA8 alpha byte below 255.  Texels outside the image in partial
+// blocks are ignored.  False for an empty or truncated level.
+bool EditorTextureHasTransparentTexels(const EditorDdsTexture& texture);
 
 // Decodes the top level of a BC1/BC2/BC3 texture to B8G8R8A8 following the
 // Direct3D 10 block-compression rules (BC1 three-color mode with transparent
@@ -54,7 +66,9 @@ bool DecompressEditorBlockTexture(EditorDdsTexture& texture,
 // odd dimensions lose no texels); BC textures are first decoded to BGRA8.
 // Textures that already carry several levels are left as they are: source
 // chains are authoritative.  Returns false (texture unchanged) when the chain
-// would exceed the limit.  Source alpha is averaged like color, as the
+// would exceed the limit.  A texture with transparent texels keeps its single
+// level (see keepTransparentSingleLevel); the call then returns true and
+// `reason` says why.  Otherwise source alpha is averaged like color, as the
 // historical box-filtered texture tools did.
 bool GenerateEditorTextureMips(EditorDdsTexture& texture,
     const EditorMipGenerationLimits& limits = {}, std::string* reason = nullptr);

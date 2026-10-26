@@ -27,6 +27,11 @@ as a cutout with depth writes and skips the residual blend
 leaf cards per frame. Cutouts also keep their shape in the shadow map
 (`ShadowCutoutPS`).
 
+Single-level cutout textures keep their one level, as build 1935 did. An
+averaged mip chain would let the alpha test keep more texels at a
+distance, until fences and grass cards turned into solid sheets (see
+[Mipmap policy](wx-editor-mipmap-policy.md#textures-with-transparent-texels-keep-one-level)).
+
 Lower references with blending, for example `def_trans` (`LM_AREF`,
 reference 0, `Alpha-blend`), are real translucency. These draw in the
 late pass (see below), cast no shadow and keep the alpha test.
