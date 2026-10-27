@@ -2272,7 +2272,10 @@ public:
             context->End(timer->begin.Get());
         }
 
-        const float clear[] = {0.055f, 0.065f, 0.075f, 1.0f};
+        // EPrefs.scene_clear_color default, DEFAULT_CLEARCOLOR 0x00555555
+        // (Editors/ECore/Editor/Device.h): empty space reads as background,
+        // not as a dark surface.
+        const float clear[] = {85.0f / 255.0f, 85.0f / 255.0f, 85.0f / 255.0f, 1.0f};
         context->OMSetRenderTargets(1, renderTarget.GetAddressOf(), depthView.Get());
         context->ClearRenderTargetView(renderTarget.Get(), clear);
         context->ClearDepthStencilView(depthView.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);

@@ -44,7 +44,9 @@ The material-fidelity stage then did the following:
   by the game. One is a 55,000 m² boundary wall in `l01_escape` that drew
   solid black. View > Show Game-Invisible Geometry (saved) hides these and
   the HOM occluders; clicks pick only what is drawn (culled back faces and
-  hidden surfaces are passed through).
+  hidden surfaces are passed through). The background is the build-1935
+  editor's neutral gray (0x555555) instead of a dark teal that read as a
+  surface.
 
 All 8,625 production surfaces resolve: fidelity Exact 8,483, Approximate
 122, Partial 20, Unsupported 0. Frames with shadows got about 0.2 ms

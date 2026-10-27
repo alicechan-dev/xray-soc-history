@@ -190,6 +190,19 @@ static, 2,374 meshes) with its `shaders.xr` (159 blenders):
 * classes: LM 6,163, V 1,700, LM_AREF 397, D_TREE 147, V_AREF 92, BmmDold
   40, D_STILL 26, MODEL 23, E_WIRE 13, MODELEbB 11, LmEbB 9, S_SET 4.
 
+## Diagnostics
+
+* `wxSDKEditorRenderBenchmark ... --camera x,y,z,yaw,pitch --find-black
+  [--hide-game-invisible] [--dump <folder>]` renders 21 shaded textured
+  views around the camera, finds pure-black (0,0,0) pixels and names the
+  asset surface under each sampled one (culled picks), with its material
+  and texture. `--dump` writes the views as PPM. This traced the black
+  wall in `l01_escape` to the `def_kolizion` surface above: 1.06% black
+  pixels with the switch on, 0.01% (dark texels) with it off.
+* `wxSDKEditorModelTests --trace-rays <objects> <level> <game-data> x y z
+  pitchMin pitchMax` casts rays from a point and counts first hits per
+  asset surface, with each material.
+
 ## Not supported
 
 Environment-map stages (`LmEbB`, `MODELEbB`), `S_SET` mode 6, animation

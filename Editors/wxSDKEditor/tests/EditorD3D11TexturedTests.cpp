@@ -58,7 +58,8 @@ bool Close(const Rgba& value, int r, int g, int b, int tolerance = 3)
     return std::abs(value.r - r) <= tolerance && std::abs(value.g - g) <= tolerance &&
         std::abs(value.b - b) <= tolerance;
 }
-bool IsBackground(const Rgba& value) { return Close(value, 14, 17, 19, 2); }
+// DEFAULT_CLEARCOLOR 0x00555555, the build-1935 editor background.
+bool IsBackground(const Rgba& value) { return Close(value, 85, 85, 85, 2); }
 
 void Report(const char* label, const Rgba& value)
 {
@@ -623,9 +624,9 @@ bool RunTexturedRendererTests()
         Image image;
         render({fixture.Instance("additive", 0, 0, 0)}, Textured(true), image, front);
         const Rgba added = Projected(image, front, 0, 0, 0);
-        ok &= Check(Close(added, 255, 17, 19, 2) && renderer.Diagnostics().blendDrawCalls == 1,
+        ok &= Check(Close(added, 255, 85, 85, 2) && renderer.Diagnostics().blendDrawCalls == 1,
             "S_SET ADD adds the unlit texel to the background");
-        if (!Close(added, 255, 17, 19, 2)) Report("additive", added);
+        if (!Close(added, 255, 85, 85, 2)) Report("additive", added);
     }
 
     // CBlender_BmmD detail map: base * detail * 2 (64/255 detail halves it).
@@ -661,17 +662,17 @@ bool RunTexturedRendererTests()
     }
 
     // Two overlapping blended instances of one asset draw far to near: the
-    // near half-transparent quad blends over the far one (195), whereas
-    // near-first drawing would let depth writes hide the far one (135).
+    // near half-transparent quad blends over the far one (213), whereas
+    // near-first drawing would let depth writes hide the far one (170).
     {
         Image image;
         render({fixture.Instance("blend", 0.3f, 0, 3.0f), fixture.Instance("blend", 0, 0, 0)},
             Textured(), image, front);
         const Rgba overlap = Projected(image, front, 0.05f, 0, 0);
-        ok &= Check(Close(overlap, 195, 195, 196, 4) &&
+        ok &= Check(Close(overlap, 213, 213, 213, 4) &&
             renderer.Diagnostics().sortedTransparentInstances == 2,
             "blended instances are sorted far to near inside one batch");
-        if (!Close(overlap, 195, 195, 196, 4)) Report("overlap", overlap);
+        if (!Close(overlap, 213, 213, 213, 4)) Report("overlap", overlap);
         ok &= Check(renderer.Diagnostics().transparentRuns == 1 &&
             renderer.Diagnostics().blendDrawCalls == 1,
             "consecutive sorted instances of one batch are one instanced draw");
@@ -680,7 +681,7 @@ bool RunTexturedRendererTests()
     // A different blended asset between two instances of one batch splits
     // the run: far white half, opaque yellow, near white half gives
     // (255, 255, 128).  Merging the two white quads would draw them first and
-    // let the near one's depth write hide the yellow quad (195, 195, 196).
+    // let the near one's depth write hide the yellow quad (213, 213, 213).
     {
         Image image;
         render({fixture.Instance("blend", 0, 0, 3.0f), fixture.Instance("transcut", 0, 0, 1.5f),
@@ -711,7 +712,7 @@ bool RunTexturedRendererTests()
         const bool separate = renderer.Diagnostics().transparentRuns == 3;
         renderer.SetTestHooks({});
         ok &= Check(mergedRuns && separate && merged.pixels == ordered.pixels &&
-            Close(Projected(merged, front, -2.5f, 0, 0), 195, 195, 196, 4) &&
+            Close(Projected(merged, front, -2.5f, 0, 0), 213, 213, 213, 4) &&
             Close(Projected(merged, front, 2.8f, 0, 1.5f), 255, 255, 0, 4),
             "instances that share no screen area merge into one run with identical pixels");
         if (!mergedRuns || !separate)
@@ -748,11 +749,11 @@ bool RunTexturedRendererTests()
             Textured(), image, front);
         const Rgba overBackground = Projected(image, front, -0.6f, 0.6f, 0);
         const Rgba overRed = Projected(image, front, 0.6f, 0, 0);
-        ok &= Check(Close(overBackground, 135, 136, 137, 3),
+        ok &= Check(Close(overBackground, 170, 170, 170, 3),
             "a half-transparent texel blends over the background");
         ok &= Check(Close(overRed, 255, 128, 128, 3),
             "blending runs after opaque surfaces behind it");
-        if (!Close(overBackground, 135, 136, 137, 3) || !Close(overRed, 255, 128, 128, 3))
+        if (!Close(overBackground, 170, 170, 170, 3) || !Close(overRed, 255, 128, 128, 3))
         { Report("over background", overBackground); Report("over red", overRed); }
         ok &= Check(renderer.Diagnostics().blendDrawCalls == 1 &&
             renderer.Diagnostics().blendBatches == 1, "one blended draw");

@@ -21,7 +21,9 @@
 #include "editor_render/EditorRenderBatch.h"
 #include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_render/EditorRenderScene.h"
+#include "editor_assets/EditorHistoricalTexture.h"
 #include "editor_render/EditorSolidShading.h"
+#include "editor_render/EditorStaticMeshPicking.h"
 #include "editor_render/EditorTextureWorkingSet.h"
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 #include "editor_scene/EditorHistoricalSceneDocument.h"
@@ -35,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -61,6 +64,9 @@ struct Arguments
     int height = 720;
     bool warp = false;
     bool compareLateRuns = false;
+    bool findBlack = false;      // diagnostic: identify pure-black pixels
+    bool hideGameInvisible = false;
+    std::string dump;            // --find-black: folder for the views (PPM)
     bool haveCamera = false;
     float camera[5]{};
 };
@@ -98,6 +104,9 @@ bool Parse(int argc, char** argv, Arguments& result)
         else if (option == "--game-data" && hasValue) result.gameData = argv[++i];
         else if (option == "--warp") result.warp = true;
         else if (option == "--compare-late-runs") result.compareLateRuns = true;
+        else if (option == "--find-black") result.findBlack = true;
+        else if (option == "--hide-game-invisible") result.hideGameInvisible = true;
+        else if (option == "--dump" && hasValue) result.dump = argv[++i];
         else return false;
     }
     return !result.level.empty() && !result.library.empty() &&
@@ -342,6 +351,127 @@ int main(int argc, char** argv)
         if (!report.Usable()) { std::cerr << "Game-data root unusable\n"; return 8; }
         textures.Bind(&gameData);
         renderer.BindTextures(&textures);
+    }
+
+    if (arguments.findBlack)
+    {
+        // Diagnostic: which surfaces draw pure black (0,0,0) pixels in the
+        // shaded textured preview with shadows, around the given camera.
+        // Each sampled black pixel is identified by a pick ray (which ignores
+        // culling, so a hit can occasionally be a nearer back face).
+        if (!textured) { std::cerr << "--find-black needs --game-data\n"; return 8; }
+        // --hide-game-invisible: as View > Show Game-Invisible Geometry off.
+        const EditorRenderScene shown = arguments.hideGameInvisible ?
+            HideEditorHomOccluders(scene, registry) : scene;
+        renderer.SetScene(shown);
+        EditorD3D11RenderOptions options;
+        options.texturedPreview = true;
+        options.drawGameInvisibleSurfaces = !arguments.hideGameInvisible;
+        const EditorStaticMeshSurfaceFilter skip = arguments.hideGameInvisible ?
+            EditorStaticMeshSurfaceFilter([&](const EditorStaticAssetGeometry& geometry, std::uint32_t surface)
+            { return gameData.IsGameInvisible(geometry.surfaces[surface]); }) : EditorStaticMeshSurfaceFilter{};
+        struct Found { std::size_t pixels = 0; std::string path; };
+        std::map<std::pair<std::string, std::uint32_t>, Found> found;
+        std::size_t views = 0, black = 0, background = 0, total = 0, sampled = 0, unpicked = 0;
+        for (int yawStep = -3; yawStep <= 3; ++yawStep)
+            for (int pitchStep = 0; pitchStep <= 2; ++pitchStep)
+            {
+                EditorViewportState view = state;
+                view.camera.yaw = state.camera.yaw + 30.0f * yawStep;
+                view.camera.pitch = state.camera.pitch + 20.0f * pitchStep;
+                for (int frame = 0; frame < 2000; ++frame)
+                {
+                    textures.Pump();
+                    if (!renderer.Render(view, options)) { std::cerr << "Render failed\n"; return 6; }
+                    const auto& d = renderer.Diagnostics();
+                    if (frame > 4 && d.pendingTextureSlots == 0 && d.uploadsThisFrame == 0 &&
+                        d.textureUploadsThisFrame == 0 && !textures.HasPendingWork())
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                std::vector<std::uint32_t> pixels;
+                int width = 0, height = 0;
+                if (!renderer.ReadPixels(pixels, width, height)) { std::cerr << "Readback failed\n"; return 9; }
+                ++views;
+                std::size_t viewBlack = 0, viewBackground = 0;
+                for (int y = 0; y < height; ++y)
+                    for (int x = 0; x < width; ++x)
+                    {
+                        const std::uint32_t p = pixels[static_cast<std::size_t>(y) * width + x];
+                        const int r = p & 255, g = (p >> 8) & 255, b = (p >> 16) & 255;
+                        if (std::abs(r - 85) <= 1 && std::abs(g - 85) <= 1 && std::abs(b - 85) <= 1)  // clear color
+                            ++viewBackground;
+                        if (r > 2 || g > 2 || b > 2) continue;
+                        ++viewBlack;
+                        if ((x + y * 7) % 11 != 0) continue;
+                        ++sampled;
+                        const EditorStaticMeshPickResult pick =
+                            PickEditorStaticMesh(shown, cache, view, x + 0.5f, y + 0.5f, true, skip);
+                        if (!pick.hit) { ++unpicked; continue; }
+                        const EditorStaticAssetGeometry* geometry = cache.Find(pick.assetId);
+                        std::uint32_t surface = EditorUnassignedSurface;
+                        if (geometry && pick.meshIndex < geometry->meshes.size() &&
+                            pick.triangleIndex < geometry->meshes[pick.meshIndex].faceSurfaces.size())
+                            surface = geometry->meshes[pick.meshIndex].faceSurfaces[pick.triangleIndex];
+                        Found& entry = found[{pick.assetId, surface}];
+                        ++entry.pixels;
+                        entry.path = pick.logicalPath;
+                    }
+                black += viewBlack; background += viewBackground;
+                total += pixels.size();
+                std::printf("view yaw %.0f pitch %.0f: black %.1f%%, background %.1f%%\n",
+                    view.camera.yaw, view.camera.pitch, 100.0 * viewBlack / pixels.size(),
+                    100.0 * viewBackground / pixels.size());
+                if (!arguments.dump.empty())
+                {
+                    char name[96];
+                    std::snprintf(name, sizeof(name), "view_y%+04.0f_p%+03.0f.ppm",
+                        view.camera.yaw, view.camera.pitch);
+                    std::FILE* file = std::fopen((std::filesystem::path(arguments.dump) / name).string().c_str(), "wb");
+                    if (file)
+                    {
+                        std::fprintf(file, "P6\n%d %d\n255\n", width, height);
+                        for (std::uint32_t p : pixels)
+                        {
+                            const unsigned char rgb[3] = {static_cast<unsigned char>(p & 255),
+                                static_cast<unsigned char>((p >> 8) & 255), static_cast<unsigned char>((p >> 16) & 255)};
+                            std::fwrite(rgb, 1, 3, file);
+                        }
+                        std::fclose(file);
+                    }
+                }
+            }
+        std::printf("\n%zu views: black %.2f%%, background %.2f%% | sampled %zu black pixels, %zu without a pick\n",
+            views, 100.0 * black / total, 100.0 * background / total, sampled, unpicked);
+        std::vector<std::pair<std::pair<std::string, std::uint32_t>, Found>> sorted(found.begin(), found.end());
+        std::sort(sorted.begin(), sorted.end(),
+            [](const auto& a, const auto& b) { return a.second.pixels > b.second.pixels; });
+        for (const auto& [key, entry] : sorted)
+        {
+            const EditorStaticAssetGeometry* geometry = cache.Find(key.first);
+            std::printf("%6zu  %s (%s)", entry.pixels, key.first.c_str(), entry.path.c_str());
+            if (!geometry || key.second >= geometry->surfaces.size()) { std::printf(" | unassigned\n"); continue; }
+            const EditorHistoricalSurface& s = geometry->surfaces[key.second];
+            EditorHistoricalMaterial material = gameData.ResolveMaterial(s);
+            if (geometry->objectFlags & EditorObjectHomFlag)
+                material = EditorHomOccluderMaterial(std::move(material));
+            std::printf(" | %s | %s (%s, %s) | %s", s.name.c_str(), s.shader.c_str(),
+                material.blenderClass.c_str(), ToString(material.alphaMode),
+                s.texture.empty() ? "-" : s.texture.c_str());
+            if (!material.detailTextureId.empty()) std::printf(" + detail %s", material.detailTextureId.c_str());
+            const EditorTextureResolution resolved = material.textureId.empty() ?
+                EditorTextureResolution{} : gameData.Textures().Resolve(material.textureId);
+            EditorDdsTexture texture;
+            if (resolved.status == EditorTextureResolutionStatus::Resolved &&
+                LoadEditorHistoricalTexture(gameData.Textures().Root(), resolved.relativePath,
+                    texture) == EditorTextureLoadStatus::Loaded)
+                std::printf(" [%s %ux%u, %zu level(s)%s]", texture.sourceFormat.c_str(), texture.width,
+                    texture.height, texture.mips.size(),
+                    EditorTextureHasTransparentTexels(texture) ? ", transparent texels" : "");
+            std::printf("\n");
+        }
+        renderer.Shutdown();
+        return 0;
     }
 
     struct Mode

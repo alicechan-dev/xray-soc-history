@@ -269,7 +269,8 @@ bool Close(const Rgba& value, int r, int g, int b, int tolerance = 2)
 
 bool IsGray(const Rgba& value) { return Close(value, 138, 138, 138); }
 bool IsOrange(const Rgba& value) { return Close(value, 255, 107, 20); }
-bool IsBackground(const Rgba& value) { return Close(value, 14, 17, 19); }
+// DEFAULT_CLEARCOLOR 0x00555555, the build-1935 editor background.
+bool IsBackground(const Rgba& value) { return Close(value, 85, 85, 85); }
 
 struct Assets
 {

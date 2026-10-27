@@ -28,7 +28,9 @@ correct winding), and direct static-mesh triangle picking for selection.
 Picking follows what is drawn: with culling on, back faces of one-sided
 surfaces are skipped (mirrored instances compensated, two-sided surfaces
 always count), and surfaces hidden by View > Show Game-Invisible Geometry
-are passed through. With
+are passed through. The frame clears to the build-1935 editor's
+`DEFAULT_CLEARCOLOR` 0x00555555 (neutral gray), so empty space reads as
+background rather than as a dark surface. With
 the textured preview (the default), each asset is drawn per material slot.
 Slots use the historical surface texture, the blender's alpha test or
 blending, and the two-sided flag. Fallback colors cover missing textures,
