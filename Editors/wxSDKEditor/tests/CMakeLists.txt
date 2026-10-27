@@ -68,7 +68,9 @@ if(BUILD_XR_WX_SDK_EDITOR AND WIN32)
     EditorTestObjectFiles.h)
   target_link_libraries(wxSDKEditorD3D11Tests PRIVATE wxSDKEditorRenderTestSupport)
   add_executable(wxSDKEditorRenderBenchmark
-    EditorRenderBenchmark.cpp)
+    EditorRenderBenchmark.cpp
+    EditorViewTrace.cpp
+    EditorViewTrace.h)
   target_link_libraries(wxSDKEditorRenderBenchmark PRIVATE wxSDKEditorRenderTestSupport)
   # Read-only production audit of surfaces, UVs, materials and textures.
   add_executable(wxSDKEditorMaterialAudit
@@ -90,5 +92,10 @@ if(BUILD_XR_WX_SDK_EDITOR AND WIN32)
         wxSDKEditorRenderBenchmark wxSDKEditorMaterialAudit)
       target_compile_options(${target} PRIVATE /W4 /permissive- /EHsc /GR)
     endforeach()
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+      foreach(target IN ITEMS wxSDKEditorD3D11Tests wxSDKEditorRenderBenchmark wxSDKEditorMaterialAudit)
+        target_link_options(${target} PRIVATE /LARGEADDRESSAWARE)
+      endforeach()
+    endif()
   endif()
 endif()

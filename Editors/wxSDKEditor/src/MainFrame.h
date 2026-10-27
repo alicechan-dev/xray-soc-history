@@ -92,6 +92,8 @@ private:
     void ShowSdkDataPathsDialog();
     void EnsureObjectLibraryForScene(const std::filesystem::path& scenePath);
     void OnBackgroundTimer(wxTimerEvent& event);
+    // Lists the compiled-level parts in the Scene Inspector.
+    void ShowCompiledLevelParts();
     void OnFirstIdle(wxIdleEvent& event);
     void ReportNewStartupTimings();
     void UpdateBackgroundStatus();

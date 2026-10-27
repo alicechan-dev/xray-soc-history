@@ -42,7 +42,8 @@ void wxMaterialInspector::SetInspection(EditorMaterialInspection inspection,
     std::ostringstream out;
     out << "Asset: " << i.assetId << " (" << origin << ")"
         << "\nSource: " << (i.sourceFile.empty() ? "(unknown)" : i.sourceFile)
-        << (i.libraryEntry ? "" : "  [not in the Object Library]")
+        << (i.libraryEntry ? std::string() : "  [" + (i.sourceNote.empty() ?
+            std::string("not in the Object Library") : i.sourceNote) + "]")
         << "\nMeshes: " << i.meshes << "  Surfaces: " << i.slots.size();
     if (i.geometryStatus == "decoded")
         out << "  Triangles: " << i.triangles << "  Unassigned faces: " << i.unassignedFaces;
@@ -71,6 +72,13 @@ void wxMaterialInspector::SetInspection(EditorMaterialInspection inspection,
         slots_->SetSelection(previous != wxNOT_FOUND &&
             static_cast<std::size_t>(previous) < i.slots.size() ? previous : 0);
     slots_->Thaw();
+    ShowSlot();
+}
+
+void wxMaterialInspector::SelectSlot(std::size_t index)
+{
+    if (index >= inspection_.slots.size() || slots_->GetSelection() == static_cast<int>(index)) return;
+    slots_->SetSelection(static_cast<int>(index));
     ShowSlot();
 }
 

@@ -7,6 +7,7 @@
 // EditMeshIO.cpp.
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -451,6 +452,148 @@ inline Bytes BuildOgfModel(const std::vector<OgfChildSpec>& children, std::uint8
     }
     Bytes file = OgfHeaderChunk(type, all);
     Chunk(file, 9, list);
+    return file;
+}
+
+// gamedata\levels\<name>\level as xrLC writes it (XRCL_PRODUCTION_VERSION 12;
+// xr_3da\xrLevel.h, xrLC\OGF_Face_Save.cpp), with uncompressed chunks.
+// A plain buffer uses r1_decl_lmap (P, N, T, B as D3DCOLOR, float2 UV, short2
+// lightmap UV; 36 bytes); a tree buffer the xrMU declaration (P, N, short4 UV
+// quantized by 2048; 24 bytes).
+struct CompiledVertexSpec { Position position; Position normal; Uv uv; };
+struct CompiledBufferSpec { bool tree = false; std::vector<CompiledVertexSpec> vertices; };
+struct CompiledVisualSpec
+{
+    std::uint8_t type = 0;  // MT_NORMAL
+    std::uint16_t shader = 1;
+    std::uint32_t vertexBuffer = 0, vertexBase = 0, vertexCount = 0;
+    std::uint32_t indexBuffer = 0, indexBase = 0, indexCount = 0;
+    std::vector<float> xform;  // MT_TREE: 16 floats, row vectors (OGF_TREEDEF2)
+    bool slideWindow = false;  // MT_PROGRESSIVE: OGF_P_LODS with one window
+    std::uint32_t windowOffset = 0;
+    std::uint16_t windowTriangles = 0, windowVertices = 0;
+    std::vector<std::uint32_t> children;  // MT_HIERRARHY / MT_LOD: OGF_CHILDREN_L
+};
+
+inline void DeclElement(Bytes& out, std::uint16_t stream, std::uint16_t offset,
+    std::uint8_t type, std::uint8_t usage, std::uint8_t usageIndex)
+{
+    U16(out, stream); U16(out, offset);
+    out.push_back(type); out.push_back(0); out.push_back(usage); out.push_back(usageIndex);
+}
+
+// color_rgba(x, y, z, 0) of a unit vector (OGF_Face_Save.cpp u8_vec4).
+inline void PackedNormal(Bytes& out, const Position& n)
+{
+    const auto pack = [](float v)
+    { return static_cast<unsigned char>((std::min)(255, (std::max)(0, static_cast<int>(std::floor((v + 1.0f) * 0.5f * 255.0f))))); };
+    out.push_back(pack(n.z)); out.push_back(pack(n.y)); out.push_back(pack(n.x)); out.push_back(0);
+}
+
+inline Bytes BuildCompiledLevel(const std::vector<std::string>& shaders,
+    const std::vector<CompiledBufferSpec>& buffers,
+    const std::vector<std::vector<std::uint16_t>>& indexBuffers,
+    const std::vector<CompiledVisualSpec>& visuals, std::uint32_t version = 12,
+    const std::vector<std::uint32_t>& sectorRoots = {})
+{
+    Bytes file, payload;
+    U32(payload, version);
+    Chunk(file, 1, payload); payload.clear();
+    U32(payload, static_cast<std::uint32_t>(shaders.size()));
+    for (const std::string& shader : shaders) Z(payload, shader);
+    Chunk(file, 2, payload); payload.clear();
+    Bytes list;
+    for (std::size_t v = 0; v < visuals.size(); ++v)
+    {
+        const CompiledVisualSpec& spec = visuals[v];
+        Bytes visual, chunk;
+        chunk.push_back(4); chunk.push_back(spec.type); U16(chunk, spec.shader);
+        for (int i = 0; i < 10; ++i) F32(chunk, 0.0f);
+        Chunk(visual, 1, chunk); chunk.clear();
+        if (!spec.children.empty())
+        {
+            U32(chunk, static_cast<std::uint32_t>(spec.children.size()));
+            for (std::uint32_t child : spec.children) U32(chunk, child);
+            Chunk(visual, 10, chunk);
+        }
+        else
+        {
+            U32(chunk, spec.vertexBuffer); U32(chunk, spec.vertexBase); U32(chunk, spec.vertexCount);
+            Chunk(visual, 7, chunk); chunk.clear();
+            U32(chunk, spec.indexBuffer); U32(chunk, spec.indexBase); U32(chunk, spec.indexCount);
+            Chunk(visual, 8, chunk); chunk.clear();
+            if (spec.slideWindow)
+            {
+                for (int i = 0; i < 4; ++i) U32(chunk, 0);
+                U32(chunk, 1); U32(chunk, spec.windowOffset);
+                U16(chunk, spec.windowTriangles); U16(chunk, spec.windowVertices);
+                Chunk(visual, 6, chunk); chunk.clear();
+            }
+            if (!spec.xform.empty())
+            {
+                for (float value : spec.xform) F32(chunk, value);
+                for (int i = 0; i < 10; ++i) F32(chunk, 1.0f);  // c_scale, c_bias
+                Chunk(visual, 12, chunk);
+            }
+        }
+        Chunk(list, static_cast<std::uint32_t>(v), visual);
+    }
+    Chunk(file, 3, list);
+    if (!sectorRoots.empty())
+    {
+        // fsL_SECTORS: one chunk per sector holding fsP_Root (2).
+        Bytes sectors;
+        for (std::size_t i = 0; i < sectorRoots.size(); ++i)
+        {
+            Bytes sector, root;
+            U32(root, sectorRoots[i]);
+            Chunk(sector, 2, root);
+            Chunk(sectors, static_cast<std::uint32_t>(i), sector);
+        }
+        Chunk(file, 8, sectors);
+    }
+    U32(payload, static_cast<std::uint32_t>(indexBuffers.size()));
+    for (const auto& indices : indexBuffers)
+    {
+        U32(payload, static_cast<std::uint32_t>(indices.size()));
+        for (std::uint16_t index : indices) U16(payload, index);
+    }
+    Chunk(file, 9, payload); payload.clear();
+    U32(payload, static_cast<std::uint32_t>(buffers.size()));
+    for (const CompiledBufferSpec& buffer : buffers)
+    {
+        DeclElement(payload, 0, 0, 2, 0, 0);       // FLOAT3 POSITION
+        DeclElement(payload, 0, 12, 4, 3, 0);      // D3DCOLOR NORMAL
+        if (buffer.tree)
+            DeclElement(payload, 0, 16, 7, 5, 0);  // SHORT4 TEXCOORD0
+        else
+        {
+            DeclElement(payload, 0, 16, 4, 6, 0);  // D3DCOLOR TANGENT
+            DeclElement(payload, 0, 20, 4, 7, 0);  // D3DCOLOR BINORMAL
+            DeclElement(payload, 0, 24, 1, 5, 0);  // FLOAT2 TEXCOORD0
+            DeclElement(payload, 0, 32, 6, 5, 1);  // SHORT2 TEXCOORD1
+        }
+        DeclElement(payload, 0xff, 0, 17, 0, 0);   // D3DDECL_END
+        U32(payload, static_cast<std::uint32_t>(buffer.vertices.size()));
+        for (const CompiledVertexSpec& vertex : buffer.vertices)
+        {
+            F32(payload, vertex.position.x); F32(payload, vertex.position.y); F32(payload, vertex.position.z);
+            PackedNormal(payload, vertex.normal);
+            if (buffer.tree)
+            {
+                U16(payload, static_cast<std::uint16_t>(static_cast<std::int16_t>(std::floor(vertex.uv.u * 2048.0f))));
+                U16(payload, static_cast<std::uint16_t>(static_cast<std::int16_t>(std::floor(vertex.uv.v * 2048.0f))));
+                U16(payload, 0); U16(payload, 0);
+            }
+            else
+            {
+                U32(payload, 0); U32(payload, 0);
+                F32(payload, vertex.uv.u); F32(payload, vertex.uv.v);
+                U16(payload, 0); U16(payload, 0);
+            }
+        }
+    }
+    Chunk(file, 10, payload);
     return file;
 }
 

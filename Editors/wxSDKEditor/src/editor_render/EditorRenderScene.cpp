@@ -80,6 +80,19 @@ EditorRenderScene BuildHistoricalRenderScene(
         }
         scene.Add(std::move(instance));
     }
+    // The compiled game level's geometry that no source object covers:
+    // read-only parts, already in world space.
+    for (const EditorRenderObjectAsset* compiled : registry.CompiledLevelParts())
+    {
+        EditorRenderInstance instance;
+        instance.logicalPath = compiled->assetId;
+        instance.assetId = compiled->assetId;
+        instance.objectBounds = compiled->bounds;
+        instance.readiness = compiled->readiness;
+        instance.fallback = !compiled->bounds.valid;
+        instance.selected = compiled->assetId == selectedStableId;
+        scene.Add(std::move(instance));
+    }
     return scene;
 }
 
@@ -100,6 +113,20 @@ EditorRenderScene HideEditorHomOccluders(const EditorRenderScene& scene,
         result.Add(std::move(instance));
     }
     if (hidden) *hidden = count;
+    return result;
+}
+
+EditorRenderScene HideEditorCompiledLevel(const EditorRenderScene& scene,
+    const EditorRenderAssetRegistry& registry)
+{
+    EditorRenderScene result;
+    for (EditorRenderInstance instance : scene.Instances())
+    {
+        const EditorRenderObjectAsset* asset =
+            instance.assetId.empty() ? nullptr : registry.Find(instance.assetId);
+        if (asset && asset->source == EditorRenderAssetSource::CompiledLevel) instance.visible = false;
+        result.Add(std::move(instance));
+    }
     return result;
 }
 

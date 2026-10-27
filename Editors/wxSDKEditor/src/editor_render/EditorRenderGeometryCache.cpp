@@ -2,6 +2,8 @@
 
 #include "editor_render/EditorRenderAssetRegistry.h"
 
+#include <algorithm>
+
 void EditorRenderGeometryCache::Bind(const std::filesystem::path& libraryRoot,
     EditorRenderAssetRegistry* registry)
 {
@@ -19,6 +21,19 @@ void EditorRenderGeometryCache::Clear()
     root_.clear();
     registry_ = nullptr;
     statistics_ = {};
+}
+
+void EditorRenderGeometryCache::Erase(std::string_view assetId)
+{
+    const auto found = entries_.find(std::string(assetId));
+    if (found == entries_.end()) return;
+    if (found->second.status == EditorStaticGeometryDecodeStatus::Decoded)
+    {
+        statistics_.bytes -= (std::min)(statistics_.bytes, found->second.geometry.MemoryBytes());
+        if (statistics_.decoded) --statistics_.decoded;
+    }
+    if (registry_) registry_->UpdateReadiness(found->first, found->second.originalReadiness);
+    entries_.erase(found);
 }
 
 bool EditorRenderGeometryCache::Admit(const std::string& assetId,

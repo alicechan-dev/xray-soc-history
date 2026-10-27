@@ -58,6 +58,18 @@ The material-fidelity stage then did the following:
   `CSpawnPoint::CLE_Visual` did: 132 models, 577 placements in `l01_escape`.
   Creatures stand in their bind pose (approximate). See
   [Spawn points](wx-editor-historical-spawn-point.md#game-models).
+* View > Show Compiled Game Level (on, saved) draws what exists only in the
+  compiled game level (`gamedata\levels\<level>\level`), a later revision
+  than the SDK's `.level`: 48,741 triangles in `l01_escape`, chiefly the
+  trader's underground room, which no source object describes. It is
+  built in the background (about 5 s, multithreaded), read-only, and drawn
+  as 267 named parts that Properties, the Material Inspector and the Scene
+  Inspector describe. A compiled triangle is dropped only when scene
+  surfaces the game draws, facing the same way, cover all of its area
+  (exact clipping in its plane); one covered in part keeps only its
+  uncovered pieces. Ray-traced views from 70 points inside the trader's
+  bunker find no background pixel where the game shows geometry. See
+  [Compiled game level](wx-editor-compiled-level.md).
 
 All 8,625 production surfaces resolve: fidelity Exact 8,483, Approximate
 122, Partial 20, Unsupported 0. Frames with shadows got about 0.2 ms

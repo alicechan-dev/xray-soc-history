@@ -1,4 +1,5 @@
 #include "editor_assets/EditorObjectLibraryLoader.h"
+#include "editor_assets/EditorCompiledLevel.h"
 #include "editor_assets/EditorOgfModel.h"
 #include "editor_assets/EditorStaticMeshDecoder.h"
 #include "editor_model/EditorTreeModel.h"
@@ -7,6 +8,7 @@
 #include "editor_render/EditorRenderAssetRegistry.h"
 #include "editor_render/EditorRenderAssetWorkingSet.h"
 #include "editor_render/EditorRenderBatch.h"
+#include "editor_render/EditorCompiledLevelBuilder.h"
 #include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_render/EditorRenderProjection.h"
 #include "editor_render/EditorSolidShading.h"
@@ -83,6 +85,458 @@ EditorStaticGeometryDecodeStatus DecodeOgf(const Bytes& bytes, EditorStaticAsset
     std::string* reason = nullptr)
 {
     return DecodeEditorOgfModel(bytes.data(), bytes.size(), geometry, reason);
+}
+
+// A compiled level (gamedata\levels\<name>\level): quad A lies on an editor
+// slab, quad B ("the room") and triangle C (10 cm above the slab) exist only
+// in the compiled level, and two tree references place one model with yaw
+// +90 and -90 degrees, of which an editor instance covers the first.
+// Triangle numbers: A 0-1, B 2-3, C 4, trees 5 and 6.  Triangles are wound
+// like the editor's (front faces toward (b - a) x (c - a)), A, B and C up.
+int RunCompiledLevelTests(const std::filesystem::path& root, EditorRenderAssetRegistry& registry)
+{
+    using namespace editor_test_objects;
+    int failures = 0;
+    const Position up{0, 1, 0};
+    CompiledBufferSpec plain;
+    plain.vertices = {
+        {{0, 0, 0}, up, {0, 0}}, {{2, 0, 0}, up, {1, 0}}, {{2, 0, 2}, up, {1, 1}}, {{0, 0, 2}, up, {0, 1}},
+        {{10, 5, 0}, up, {0, 0}}, {{12, 5, 0}, up, {1, 0}}, {{12, 5, 2}, up, {1, 1}}, {{10, 5, 2}, up, {0, 1}},
+        {{0, 0.1f, 0}, up, {0, 0}}, {{2, 0.1f, 0}, up, {1, 0}}, {{2, 0.1f, 2}, up, {1, 1}}};
+    CompiledBufferSpec tree;
+    tree.tree = true;
+    tree.vertices = {{{0, 0, 0}, {0, 0, 1}, {0.5f, 0.25f}}, {{1, 0, 0}, {0, 0, 1}, {1, 0.25f}},
+        {{0, 1, 0}, {0, 0, 1}, {0.5f, 1}}};
+    const std::vector<std::vector<std::uint16_t>> indices = {
+        {0, 2, 1, 0, 3, 2, 0, 2, 1, 0, 3, 2, 0, 2, 1, 0, 1, 2}, {0, 1, 2}};
+    // Fmatrix::setHPB(+90 degrees) * 2 at (20, 0, 5) and setHPB(-90) * 2 at
+    // (30, 0, 5); a transposed matrix would swap which one the leaf covers.
+    const std::vector<float> yawPlus = {0, 0, 2, 0, 0, 2, 0, 0, -2, 0, 0, 0, 20, 0, 5, 1};
+    const std::vector<float> yawMinus = {0, 0, -2, 0, 0, 2, 0, 0, 2, 0, 0, 0, 30, 0, 5, 1};
+    std::vector<CompiledVisualSpec> visuals(7);
+    visuals[0] = {0, 1, 0, 0, 4, 0, 0, 6};
+    visuals[1] = {0, 1, 0, 4, 4, 0, 6, 6};
+    visuals[2] = {2, 1, 0, 8, 3, 0, 12, 6};  // the slide window keeps one triangle
+    visuals[2].slideWindow = true;
+    visuals[2].windowTriangles = 1;
+    visuals[2].windowVertices = 3;
+    visuals[3] = {7, 2, 1, 0, 3, 1, 0, 3, yawPlus};
+    visuals[4] = {7, 2, 1, 0, 3, 1, 0, 3, yawMinus};
+    visuals[5].type = 1;  // MT_HIERRARHY
+    visuals[5].children = {0, 1};
+    visuals[6] = {0, 1, 0, 0, 4, 0, 30, 6};  // indices past the buffer
+    const std::vector<std::string> shaders = {"", "default/test\\wall,lmap#1", "trees\\leaf/test\\leaf"};
+    const Bytes file = BuildCompiledLevel(shaders, {plain, tree}, indices, visuals);
+
+    EditorCompiledLevel level;
+    std::string reason;
+    failures += Check(ParseEditorCompiledLevel(file.data(), file.size(), level, &reason) &&
+        level.version == 12 && level.shaders.size() == 3 && level.vertexBuffers.size() == 2 &&
+        level.indexBuffers.size() == 2 && level.visuals.size() == 5 && level.groupVisuals == 1 &&
+        level.skippedVisuals == 1 && level.Triangles() == 7,
+        "compiled level chunks, leaf visuals and groups parse");
+    if (level.visuals.size() == 5)
+        failures += Check(level.visuals[2].indexCount == 3 && level.visuals[3].hasTransform &&
+            level.visuals[3].transform[2] == 2.0f && level.visuals[3].transform[12] == 20.0f,
+            "a progressive visual draws its first slide window; a tree carries its xform");
+    if (level.vertexBuffers.size() == 2 && level.vertexBuffers[0].size() == 11 &&
+        level.vertexBuffers[1].size() == 3)
+    {
+        const EditorCompiledVertex& v = level.vertexBuffers[0][2];
+        const EditorCompiledVertex& t = level.vertexBuffers[1][2];
+        failures += Check(v.position[0] == 2.0f && v.position[2] == 2.0f && v.uv[0] == 1.0f &&
+            v.uv[1] == 1.0f && v.normal[1] > 0.99f && std::fabs(v.normal[0]) < 0.01f,
+            "r1_decl_lmap vertices read positions, packed normals and float UVs");
+        failures += Check(t.position[1] == 1.0f && t.uv[0] == 0.5f && t.uv[1] == 1.0f &&
+            t.normal[2] > 0.99f, "xrMU vertices read short UVs quantized by 2048");
+    }
+    {
+        EditorCompiledLevel refused;
+        Bytes truncated = file;
+        truncated.pop_back();
+        std::vector<CompiledVisualSpec> badShader = {visuals[0]};
+        badShader[0].shader = 9;
+        const Bytes oldVersion = BuildCompiledLevel(shaders, {plain}, indices, {visuals[0]}, 11);
+        const Bytes outside = BuildCompiledLevel(shaders, {plain}, indices, badShader);
+        failures += Check(!ParseEditorCompiledLevel(truncated.data(), truncated.size(), refused) &&
+            !ParseEditorCompiledLevel(oldVersion.data(), oldVersion.size(), refused, &reason) &&
+            reason.find("version 11") != std::string::npos &&
+            !ParseEditorCompiledLevel(outside.data(), outside.size(), refused),
+            "truncated levels, other versions and unknown shaders are refused");
+    }
+    std::string shader, texture;
+    SplitEditorCompiledShader("default/ston\\walls,lmap#1,lmap#2", shader, texture);
+    failures += Check(shader == "default" && texture == "ston\\walls" &&
+        EditorCompiledLevelFile(root / "gamedata", "maps/l01_escape.level") ==
+            root / "gamedata" / "levels" / "l01_escape" / "level",
+        "shader entries split into engine shader and base texture");
+
+    // Editor geometry: the slab under quad A and the leaf at the yaw +90 tree.
+    EditorStaticAssetGeometry slab, leaf;
+    EditorStaticMeshGeometry slabMesh;
+    slabMesh.buffer.positions = {{0, 0, 0}, {2, 0, 0}, {2, 0, 2}, {0, 0, 2}};
+    slabMesh.buffer.triangles = {{0, 2, 1}, {0, 3, 2}};
+    slab.meshes.push_back(slabMesh);
+    EditorStaticMeshGeometry leafMesh;
+    leafMesh.buffer.positions = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
+    leafMesh.buffer.triangles = {{0, 1, 2}};
+    leaf.meshes.push_back(leafMesh);
+    EditorTransform leafPlacement;
+    leafPlacement.x = 20.0f;
+    leafPlacement.z = 5.0f;
+    leafPlacement.yaw = 1.57079632679f;
+    leafPlacement.sx = leafPlacement.sy = leafPlacement.sz = 2.0f;
+    const std::vector<EditorCompiledLevelCover> cover = {
+        {&slab, ComputeEditorWorldMatrix(EditorTransform{})}, {&leaf, ComputeEditorWorldMatrix(leafPlacement)}};
+    const EditorCompiledLevelRemainder remainder = BuildEditorCompiledLevelRemainder(level, cover);
+    const EditorCompiledLevelRemainderStatistics& statistics = remainder.statistics;
+    failures += Check(statistics.compiledTriangles == 7 && statistics.coveredTriangles == 3 &&
+        statistics.movedTriangles == 0 && statistics.remainingTriangles == 4 && statistics.editorTriangles == 3 &&
+        statistics.typeTriangles[7] == 2 && statistics.typeCovered[7] == 1 && statistics.parts == 3,
+        "triangles on editor geometry are covered; parallel ones 10 cm away are not");
+    {
+        // The same slab with the compiled wall's texture: triangle C, 10 cm
+        // above it, is a moved copy of the slab's surface and, alone, dropped.
+        EditorStaticAssetGeometry textured = slab;
+        EditorHistoricalSurface wall;
+        wall.texture = "Test/Wall";
+        textured.surfaces = {wall};
+        textured.meshes[0].faceSurfaces = {0, 0};
+        const auto moved = BuildEditorCompiledLevelRemainder(level,
+            {{&textured, ComputeEditorWorldMatrix(EditorTransform{})}}).statistics;
+        EditorCompiledLevelRemainderOptions exactOnly;
+        exactOnly.revisedTolerance = 0.0f;
+        const auto exact = BuildEditorCompiledLevelRemainder(level,
+            {{&textured, ComputeEditorWorldMatrix(EditorTransform{})}}, exactOnly).statistics;
+        failures += Check(moved.coveredTriangles == 2 && moved.movedTriangles == 1 &&
+            moved.remainingTriangles == 4 && exact.coveredTriangles == 2 && exact.movedTriangles == 0 &&
+            exact.remainingTriangles == 5,
+            "a nearby surface with the same texture covers its moved compiled copy");
+
+        // A moved copy reaching 20 cm past the end of the scene's surface
+        // would leave that strip open: it stays.
+        EditorStaticAssetGeometry shorter = textured;
+        shorter.meshes[0].buffer.positions = {{0, 0, 0}, {1.8f, 0, 0}, {1.8f, 0, 2}, {0, 0, 2}};
+        const auto past = BuildEditorCompiledLevelRemainder(level,
+            {{&shorter, ComputeEditorWorldMatrix(EditorTransform{})}}).statistics;
+        failures += Check(past.movedTriangles == 0 && past.coveredTriangles == 0 && past.partialTriangles == 2 &&
+            past.remainingTriangles == 7,
+            "a moved copy is only dropped where the scene's surface lies under all of it");
+
+        // The game never draws an eoHOM occluder or a surface whose xrLC
+        // shader does not render: neither covers compiled geometry.
+        const std::vector<std::uint8_t> hiddenSurface = {1};
+        const auto hom = BuildEditorCompiledLevelRemainder(level,
+            {{&slab, ComputeEditorWorldMatrix(EditorTransform{}), true}}).statistics;
+        const auto invisible = BuildEditorCompiledLevelRemainder(level,
+            {{&textured, ComputeEditorWorldMatrix(EditorTransform{}), false, &hiddenSurface}}).statistics;
+        failures += Check(hom.coveredTriangles == 0 && hom.remainingTriangles == 7 &&
+            invisible.coveredTriangles == 0 && invisible.movedTriangles == 0 && invisible.remainingTriangles == 7,
+            "game-invisible objects and surfaces cover nothing");
+
+        // A slab facing down shows the game's floor from below only; a
+        // two-sided one shows it from both sides.
+        EditorStaticAssetGeometry facingDown = textured;
+        facingDown.meshes[0].buffer.triangles = {{0, 1, 2}, {0, 2, 3}};
+        EditorStaticAssetGeometry twoSided = facingDown;
+        twoSided.surfaces[0].flags = 1;
+        const auto down = BuildEditorCompiledLevelRemainder(level,
+            {{&facingDown, ComputeEditorWorldMatrix(EditorTransform{})}}).statistics;
+        const auto both = BuildEditorCompiledLevelRemainder(level,
+            {{&twoSided, ComputeEditorWorldMatrix(EditorTransform{})}}).statistics;
+        EditorTransform mirror;
+        mirror.sy = -1.0f;
+        const auto mirrored = BuildEditorCompiledLevelRemainder(level,
+            {{&facingDown, ComputeEditorWorldMatrix(mirror)}}).statistics;
+        failures += Check(down.coveredTriangles == 0 && down.movedTriangles == 0 && down.remainingTriangles == 7 &&
+            both.coveredTriangles == 2 && both.movedTriangles == 1 && mirrored.coveredTriangles == 2,
+            "only scene surfaces facing the same way (or two-sided) cover compiled ones");
+
+        // A triangle on scene geometry in part stays even with no kept
+        // neighbour: the slab ends 40 cm short of quad A's far edge.
+        EditorStaticAssetGeometry part = slab;
+        part.meshes[0].buffer.positions = {{0, 0, 0}, {1.6f, 0, 0}, {1.6f, 0, 2}, {0, 0, 2}};
+        EditorCompiledLevelRemainderOptions record;
+        record.recordStatus = true;
+        const auto partial = BuildEditorCompiledLevelRemainder(level,
+            {{&part, ComputeEditorWorldMatrix(EditorTransform{})}}, record);
+        failures += Check(partial.statistics.partialTriangles == 2 && partial.statistics.coveredTriangles == 0 &&
+            partial.statistics.remainingTriangles == 7 && partial.status.size() == 7 &&
+            partial.status[0] == EditorCompiledTriangleStatus::Partial &&
+            partial.status[1] == EditorCompiledTriangleStatus::Partial &&
+            partial.status[2] == EditorCompiledTriangleStatus::Kept &&
+            std::string(ToString(partial.status[0])).find("partly") != std::string::npos,
+            "a compiled triangle only partly on scene geometry stays as partly covered");
+        // Only the uncovered strip of A is drawn, each piece reaching 1 mm
+        // past its edges (x 1.599-2.001, about 0.806 m^2), beside C (2 m^2)
+        // in the same part, with UVs interpolated (u = x / 2).
+        float floorArea = 0.0f, lowestX = 10.0f, stripU = -1.0f;
+        for (const EditorCompiledLevelPart& p : partial.parts)
+            for (const EditorStaticMeshGeometry& mesh : p.geometry.meshes)
+                for (const EditorGeometryTriangle& face : mesh.buffer.triangles)
+                {
+                    const auto& a = mesh.buffer.renderVertices[face.a];
+                    const auto& b = mesh.buffer.renderVertices[face.b];
+                    const auto& c = mesh.buffer.renderVertices[face.c];
+                    if (a.position.y != 0.0f || b.position.y != 0.0f || c.position.y != 0.0f) continue;
+                    floorArea += 0.5f * std::fabs((b.position.x - a.position.x) * (c.position.z - a.position.z) -
+                        (c.position.x - a.position.x) * (b.position.z - a.position.z));
+                    for (const auto* vertex : {&a, &b, &c})
+                    {
+                        lowestX = std::min(lowestX, vertex->position.x);
+                        if (std::fabs(vertex->position.x - 1.599f) < 1e-4f) stripU = vertex->uv.u;
+                    }
+                }
+        failures += Check(floorArea > 0.802f && floorArea < 0.808f && std::fabs(lowestX - 1.599f) < 1e-4f &&
+            std::fabs(stripU - 0.7995f) < 1e-4f && partial.statistics.pieceTriangles >= 2 &&
+            partial.statistics.clippedTriangles == 2,
+            "a partly covered triangle draws only its uncovered pieces, not over the scene's surface");
+        // A slab ending 3 cm short of A's edge leaves a visible 3 cm strip
+        // (the stairwell wedge): A is not covered.
+        EditorStaticAssetGeometry short3 = slab;
+        short3.meshes[0].buffer.positions = {{0, 0, 0}, {1.97f, 0, 0}, {1.97f, 0, 2}, {0, 0, 2}};
+        const auto strip = BuildEditorCompiledLevelRemainder(level,
+            {{&short3, ComputeEditorWorldMatrix(EditorTransform{})}}).statistics;
+        failures += Check(strip.coveredTriangles == 0 && strip.partialTriangles == 2,
+            "a compiled triangle reaching 3 cm past the scene's edge is not covered");
+        // The same slab 2 cm above A is near its plane but not flush: cutting
+        // along it would open a seam, so A stays whole.
+        EditorStaticAssetGeometry raised = part;
+        for (auto& position : raised.meshes[0].buffer.positions) position.y = 0.02f;
+        const auto near = BuildEditorCompiledLevelRemainder(level,
+            {{&raised, ComputeEditorWorldMatrix(EditorTransform{})}}).statistics;
+        failures += Check(near.partialTriangles == 2 && near.coveredTriangles == 0 && near.pieceTriangles == 0,
+            "a scene surface near but not on a compiled plane does not cut it into pieces");
+    }
+    // Parts by size, then position: B (2 triangles), C, then the tree.
+    failures += Check(remainder.parts.size() == 3 && remainder.parts[0].label == "compiled_000" &&
+        remainder.parts[0].triangles == 2 && remainder.parts[1].label == "compiled_001" &&
+        remainder.parts[2].label == "compiled_002" && remainder.parts[0].visuals == std::vector<std::uint32_t>{1} &&
+        remainder.parts[1].visuals == std::vector<std::uint32_t>{2} &&
+        remainder.parts[2].visuals == std::vector<std::uint32_t>{4} && remainder.parts[0].sectors.empty(),
+        "kept geometry splits into labelled parts that name their compiled visuals");
+    if (remainder.parts.size() == 3)
+    {
+        const EditorStaticAssetGeometry& room = remainder.parts[0].geometry;
+        const EditorStaticAssetGeometry& treePart = remainder.parts[2].geometry;
+        failures += Check(room.status == EditorStaticGeometryDecodeStatus::Decoded && room.meshes.size() == 1 &&
+            room.surfaces.size() == 1 && room.surfaces[0].shader == "default" &&
+            room.surfaces[0].texture == "test\\wall" && room.meshes[0].buffer.triangles.size() == 2 &&
+            room.meshes[0].faceSurfaces == std::vector<std::uint32_t>(2, 0) &&
+            room.meshes[0].buffer.renderVertices.size() == 4 && room.meshes[0].buffer.cornerUvs.size() == 6 &&
+            remainder.parts[0].bounds.maxX == 12.0f && remainder.parts[0].bounds.maxY == 5.0f,
+            "a part keeps its vertices, UVs, normals and surface");
+        // The uncovered tree is the yaw -90 one: local +X lands at z = 5 - 2.
+        bool turned = false;
+        for (const auto& vertex : treePart.meshes[0].buffer.renderVertices)
+            turned = turned || (vertex.position.x == 30.0f && vertex.position.z == 3.0f);
+        failures += Check(treePart.surfaces[0].shader == "trees\\leaf" &&
+            treePart.meshes[0].buffer.triangles.size() == 1 && turned &&
+            treePart.meshes[0].buffer.renderVertices[0].uv.u == 0.5f,
+            "a tree placed opposite to the editor's yaw stays: rotations follow setHPB");
+    }
+
+    // Islands and partial cover.  A 1935 wall W (z = 0, texture wall) has a
+    // later, moved copy 20 cm away in two quads M1 and M2; a compiled-only
+    // floor N (texture tiles) continues M2's bottom edge.  Floors S2 (x up to
+    // 13, z up to 1.9) and S3 (from x = 13), texture floor, lie under
+    // compiled triangles T1 (centroid on S2, far corner off both), T2 (centroid
+    // off both, its lower part on them) and T4 (on S2 and S3 together).
+    {
+        const Position z{0, 0, 1}, y{0, 1, 0};
+        CompiledBufferSpec buffer;
+        buffer.vertices = {
+            {{0, 0, 0.2f}, z, {}}, {{2, 0, 0.2f}, z, {}}, {{2, 2, 0.2f}, z, {}}, {{0, 2, 0.2f}, z, {}},
+            {{2, 0, 0.2f}, z, {}}, {{4, 0, 0.2f}, z, {}}, {{4, 2, 0.2f}, z, {}}, {{2, 2, 0.2f}, z, {}},
+            {{2, 0, 0.2f}, y, {}}, {{4, 0, 0.2f}, y, {}}, {{4, 0, 2.2f}, y, {}}, {{2, 0, 2.2f}, y, {}},
+            {{10, 0, 0}, y, {}}, {{12, 0, 0}, y, {}}, {{11, 0, 3}, y, {}},
+            {{12, 0, 0}, y, {}}, {{11, 0, 3}, y, {}}, {{14, 0, 3}, y, {}},
+            {{12, 0, 0}, y, {}}, {{14, 0, 3}, y, {}}, {{16, 0, 0}, y, {}}};
+        const std::vector<std::vector<std::uint16_t>> seamIndices = {
+            {0, 1, 2, 0, 2, 3, 0, 1, 2, 0, 2, 3, 0, 1, 2, 0, 2, 3, 0, 1, 2, 0, 2, 1, 0, 2, 1}};
+        const std::vector<std::string> seamShaders = {"", "default/test\\wall", "default/test\\tiles",
+            "default/test\\floor"};
+        std::vector<CompiledVisualSpec> seamVisuals(8);
+        seamVisuals[0] = {0, 1, 0, 0, 4, 0, 0, 6};    // M1
+        seamVisuals[1] = {0, 1, 0, 4, 4, 0, 6, 6};    // M2
+        seamVisuals[2] = {0, 2, 0, 8, 4, 0, 12, 6};   // N
+        seamVisuals[3] = {0, 3, 0, 12, 3, 0, 18, 3};  // T1
+        seamVisuals[4] = {0, 2, 0, 15, 3, 0, 21, 3};  // T2
+        seamVisuals[5] = {0, 2, 0, 18, 3, 0, 24, 3};  // T4
+        seamVisuals[6].type = 1;
+        seamVisuals[6].children = {0, 1, 2};
+        seamVisuals[7].type = 1;
+        seamVisuals[7].children = {3, 4, 5};
+        const Bytes seamFile = BuildCompiledLevel(seamShaders, {buffer}, seamIndices, seamVisuals, 12, {6, 7});
+        EditorCompiledLevel seamLevel;
+        failures += Check(ParseEditorCompiledLevel(seamFile.data(), seamFile.size(), seamLevel, &reason) &&
+            seamLevel.sectors == 2 && seamLevel.visuals.size() == 6 && seamLevel.visuals[0].sector == 0 &&
+            seamLevel.visuals[2].sector == 0 && seamLevel.visuals[3].sector == 1 &&
+            seamLevel.visuals[5].sector == 1 && seamLevel.visuals[4].chunk == 4,
+            "fsL_SECTORS roots assign their hierarchy's leaf visuals to the sector");
+        const auto quad = [](std::vector<EditorGeometryPosition> corners, const char* texture)
+        {
+            EditorStaticAssetGeometry geometry;
+            EditorHistoricalSurface surface;
+            surface.texture = texture;
+            geometry.surfaces = {surface};
+            EditorStaticMeshGeometry mesh;
+            mesh.buffer.positions = std::move(corners);
+            mesh.buffer.triangles = {{0, 1, 2}, {0, 2, 3}};
+            mesh.faceSurfaces = {0, 0};
+            geometry.meshes.push_back(mesh);
+            return geometry;
+        };
+        const EditorStaticAssetGeometry w = quad({{0, 0, 0}, {4, 0, 0}, {4, 2, 0}, {0, 2, 0}}, "test\\wall");
+        const EditorStaticAssetGeometry s2 = quad({{10, 0, 0}, {13, 0, 0}, {13, 0, 1.9f}, {10, 0, 1.9f}},
+            "test\\floor");
+        const EditorStaticAssetGeometry s3 = quad({{13, 0, -1}, {18, 0, -1}, {18, 0, 4}, {13, 0, 4}},
+            "test\\floor");
+        const auto identity = ComputeEditorWorldMatrix(EditorTransform{});
+        const EditorCompiledLevelRemainder seams =
+            BuildEditorCompiledLevelRemainder(seamLevel, {{&w, identity}, {&s2, identity}, {&s3, identity}});
+        const auto& seamStatistics = seams.statistics;
+        failures += Check(seamStatistics.compiledTriangles == 9 && seamStatistics.movedTriangles == 3 &&
+            seamStatistics.keptMovedTriangles == 1 && seamStatistics.partialTriangles == 2 &&
+            seamStatistics.coveredTriangles == 1 && seamStatistics.remainingTriangles == 5 &&
+            seamStatistics.islands == 2,
+            "moved copies are dropped except where they join compiled-only geometry");
+        failures += Check(seams.parts.size() == 2 && seams.parts[0].triangles == 3 &&
+            seams.parts[0].keptMovedTriangles == 1 && seams.parts[0].partialTriangles == 0 &&
+            seams.parts[0].visuals == std::vector<std::uint32_t>({1, 2}) &&
+            seams.parts[0].sectors == std::vector<std::uint32_t>{0} && seams.parts[1].triangles == 2 &&
+            seams.parts[1].partialTriangles == 2 && seams.parts[1].visuals == std::vector<std::uint32_t>({3, 4}) &&
+            seams.parts[1].sectors == std::vector<std::uint32_t>{1},
+            "a triangle partly on scene geometry stays; one covered by two scene triangles does not");
+        EditorCompiledLevelRemainderOptions noRevision;
+        noRevision.revisedTolerance = 0.0f;
+        const auto unrevised = BuildEditorCompiledLevelRemainder(seamLevel,
+            {{&w, identity}, {&s2, identity}, {&s3, identity}}, noRevision).statistics;
+        failures += Check(unrevised.movedTriangles == 0 && unrevised.remainingTriangles == 9 - 1,
+            "without the moved-copy rule only exact coverage drops triangles");
+        failures += Check(FormatEditorCompiledLevelChunks({1, 2, 3, 7, 9, 10}) == "1-3, 7, 9-10" &&
+            FormatEditorCompiledLevelChunks({}) == "none" &&
+            FormatEditorCompiledLevelChunks({1, 3, 5}, 2) == "1, 3, ... (3 in all)",
+            "chunk numbers format as ranges");
+        if (!seams.parts.empty())
+        {
+            const EditorPropertySet properties = BuildEditorCompiledLevelPartProperties(seams.parts[1],
+                "compiled:fixture/compiled_001", "level", 0);
+            failures += Check(properties.Find("compiled.part") &&
+                properties.Find("compiled.part")->value == "compiled_001" &&
+                properties.Find("compiled.visuals")->value == "3-4" &&
+                properties.Find("compiled.sectors")->value == "1" &&
+                properties.Find("compiled.partial")->value.rfind("2 ", 0) == 0 &&
+                properties.Find("compiled.shader") && properties.Find("compiled.part")->readOnly,
+                "part properties name the part, its compiled origin and the clicked surface");
+        }
+    }
+
+    // Registry, decoder, scene and view filter.
+    std::vector<std::shared_ptr<const EditorCompiledLevelPart>> parts;
+    for (const EditorCompiledLevelPart& part : remainder.parts)
+        parts.push_back(std::make_shared<const EditorCompiledLevelPart>(part));
+    const std::string id = EditorCompiledLevelAssetId("Fixture", "compiled_000");
+    const std::size_t generation = registry.Generation();
+    registry.SetCompiledLevel("Fixture", parts);
+    const auto compiledParts = registry.CompiledLevelParts();
+    const EditorRenderObjectAsset* compiled = registry.Find(id);
+    failures += Check(id == "compiled:fixture/compiled_000" && compiledParts.size() == 3 && compiled &&
+        compiledParts.front() == compiled && compiled->source == EditorRenderAssetSource::CompiledLevel &&
+        compiled->bounds.valid && compiled->bounds.maxX == 12.0f && compiled->totalTriangles == 2 &&
+        compiled->compiledPart && registry.Find("compiled:fixture/compiled_002") &&
+        registry.Generation() != generation && registry.Find("triangle"),
+        "the registry holds one asset per part beside Object Library assets");
+    if (compiled)
+    {
+        EditorStaticAssetGeometry decoded;
+        EditorRenderObjectAsset unbuilt = *compiled;
+        unbuilt.compiledPart.reset();
+        failures += Check(EditorStaticMeshDecoder().Decode(root, *compiled, decoded, &reason) ==
+            EditorStaticGeometryDecodeStatus::Decoded && decoded.totalTriangles == 2 && decoded.assetId == id &&
+            EditorStaticMeshDecoder().Decode(root, unbuilt, decoded, &reason) ==
+                EditorStaticGeometryDecodeStatus::Unsupported,
+            "the decoder returns a part's prebuilt geometry");
+        EditorRenderGeometryCache cache;
+        cache.Bind(root, &registry);
+        failures += Check(cache.Request(*compiled, &reason) && cache.Contains(id) &&
+            cache.Statistics().bytes > 0, "a part enters the geometry cache");
+        cache.Erase(id);
+        failures += Check(!cache.Contains(id) && cache.Statistics().bytes == 0 &&
+            cache.Statistics().decoded == 0, "erasing an entry returns its bytes");
+    }
+    {
+        EditorSceneManifest manifest;
+        manifest.hasVersion = true;
+        manifest.version = 5;
+        manifest.sourceFile = "fixture.level";
+        EditorSceneObjectRecord object;
+        object.recordIndex = 1;
+        object.hasClassId = true;
+        object.classId = 2;
+        object.hasName = true;
+        object.name = "unplaced";
+        manifest.objects.push_back(object);
+        EditorHistoricalSceneDocument document;
+        document.BuildFromManifest(std::move(manifest), &reason);
+        const EditorRenderScene scene = BuildHistoricalRenderScene(document, registry, id);
+        const EditorRenderInstance* instance = scene.FindByLogicalPath(id);
+        const EditorRenderInstance* other = scene.FindByLogicalPath("compiled:fixture/compiled_001");
+        const EditorRenderScene hidden = HideEditorCompiledLevel(scene, registry);
+        failures += Check(instance && instance->assetId == id && instance->visible && !instance->fallback &&
+            instance->selected && other && !other->selected && instance->transform.x == 0.0f &&
+            hidden.FindByLogicalPath(id) && !hidden.FindByLogicalPath(id)->visible &&
+            !hidden.FindByLogicalPath("compiled:fixture/compiled_001")->visible,
+            "each part is a world-space instance that can be selected; the view filter hides all");
+    }
+    registry.SetCompiledLevel("Fixture", {});
+    failures += Check(registry.CompiledLevelParts().empty() && !registry.Find(id) && registry.Find("triangle"),
+        "clearing the compiled level keeps the other assets");
+
+    // The background builder: the slab comes from an Object Library file.
+    const auto libraryRoot = root / "compiled-library";
+    const auto levelFile = root / "gamedata" / "levels" / "fixture" / "level";
+    MeshSpec slabSpec{{{0, 0, 0}, {2, 0, 0}, {2, 0, 2}, {0, 0, 2}}, {{0, 2, 1}, {0, 3, 2}}};
+    EditorObjectLibrary library;
+    EditorObjectLibraryLoadStatistics load;
+    EditorRenderAssetRegistry libraryAssets;
+    failures += Check(Write(libraryRoot / "slab.object", BuildObject({slabSpec})) && Write(levelFile, file) &&
+        EditorObjectLibraryLoader().Load(libraryRoot, library, load, &reason) &&
+        libraryAssets.Build(library, &reason) && libraryAssets.Find("slab"),
+        "builder fixtures load");
+    if (const EditorRenderObjectAsset* slabAsset = libraryAssets.Find("slab"))
+    {
+        EditorCompiledLevelJob job;
+        job.levelFile = levelFile;
+        job.libraryRoot = library.Root();
+        job.sceneName = "Fixture";
+        job.assets = {*slabAsset};
+        job.placements = {{0, EditorTransform{}}};
+        const EditorCompiledLevelResult built = EditorCompiledLevelBuilder::Build(job);
+        failures += Check(built.succeeded && built.coverAssets == 1 && built.placements == 1 &&
+            built.statistics.coveredTriangles == 2 && built.statistics.remainingTriangles == 5 &&
+            built.parts.size() == 4 && built.parts[0]->geometry.assetId == id &&
+            built.parts[0]->geometry.sourceRelativeFile == levelFile.string(),
+            "the builder decodes the scene's objects and keeps what they do not cover");
+        EditorCompiledLevelJob missing = job;
+        missing.levelFile = root / "gamedata" / "levels" / "absent" / "level";
+        failures += Check(!EditorCompiledLevelBuilder::Build(missing).succeeded,
+            "a missing compiled level is reported, not drawn");
+
+        EditorCompiledLevelBuilder builder;
+        const std::size_t requested = builder.Request(job);
+        EditorCompiledLevelResult result;
+        for (int wait = 0; wait < 400 && !builder.TakeCompleted(result); ++wait)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        failures += Check(result.generation == requested && result.succeeded &&
+            result.statistics.remainingTriangles == 5 && !builder.Busy() && !builder.TakeCompleted(result),
+            "a background build completes once");
+        builder.Request(job);
+        builder.Cancel();
+        failures += Check(!builder.TakeCompleted(result) && !builder.Busy(),
+            "a cancelled build reports nothing");
+    }
+    return failures;
 }
 
 // Spawn-point game models (gamedata\meshes\*.ogf): decoding, the registry's
@@ -882,6 +1336,7 @@ int RunEditorStaticMeshTests()
     bounded.Clear();
 
     failures += RunGameModelTests(root, registry);
+    failures += RunCompiledLevelTests(root, registry);
 
     std::error_code error;
     std::filesystem::remove_all(root, error);

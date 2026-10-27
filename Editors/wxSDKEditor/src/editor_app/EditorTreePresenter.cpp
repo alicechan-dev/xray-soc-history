@@ -19,6 +19,7 @@
 #include "editor_ui/IEditorTree.h"
 #include "editor_ui/IPropertyPanel.h"
 
+#include <unordered_map>
 #include <utility>
 #include <memory>
 
@@ -89,6 +90,7 @@ bool EditorTreePresenter::OpenHistoricalScene(
         return false;
     mode_ = EditorDocumentMode::HistoricalSceneReadOnly;
     RefreshGameModels();
+    RefreshCompiledLevel();
     tools_.Reset();
     properties_.SetEditingEnabled(false);
     Rebuild(nullptr, true);
@@ -268,6 +270,7 @@ bool EditorTreePresenter::InstallObjectLibrary(EditorObjectLibrary library,
     renderAssets_ = std::move(registry);
     geometryCache_.Bind(objectLibrary_.Root(), &renderAssets_);
     RefreshGameModels();
+    RefreshCompiledLevel();
     RefreshSelection();
     SetStatus("Loaded read-only Object Library metadata: " +
         std::to_string(statistics.entriesLoaded) + " entries.");
@@ -276,8 +279,10 @@ bool EditorTreePresenter::InstallObjectLibrary(EditorObjectLibrary library,
 
 void EditorTreePresenter::SetGameDataRoot(const std::filesystem::path& gameDataRoot)
 {
+    gameDataRoot_ = gameDataRoot;
     gameMeshesRoot_ = gameDataRoot.empty() ? std::filesystem::path() : gameDataRoot / "meshes";
     RefreshGameModels();
+    RefreshCompiledLevel();
     RefreshSelection();
 }
 
@@ -289,12 +294,107 @@ void EditorTreePresenter::RefreshGameModels()
         historical ? CollectEditorSpawnVisualNames(*historicalDocument_) : std::vector<std::string>{});
 }
 
+void EditorTreePresenter::RefreshCompiledLevel()
+{
+    // View > Show Compiled Game Level: the compiled level's geometry that the
+    // open scene's objects do not cover, built on a worker thread.
+    compiledLevelBuilder_.Cancel();
+    selectedCompiledLevel_.clear();
+    const auto parts = renderAssets_.CompiledLevelParts();
+    if (!parts.empty())
+    {
+        for (const EditorRenderObjectAsset* part : parts) geometryCache_.Erase(part->assetId);
+        renderAssets_.SetCompiledLevel({}, {});
+    }
+    compiledLevelFile_.clear();
+    if (!IsReadOnly() || !historicalDocument_ || gameDataRoot_.empty() || !objectLibrary_.IsLoaded())
+        return;
+    EditorCompiledLevelJob job;
+    job.levelFile = EditorCompiledLevelFile(gameDataRoot_, historicalDocument_->GetSourcePath());
+    std::error_code error;
+    if (job.levelFile.empty() || !std::filesystem::is_regular_file(job.levelFile, error)) return;
+    job.libraryRoot = objectLibrary_.Root();
+    job.compilerShaders = gameDataRoot_ / "shaders_xrlc.xr";
+    job.sceneName = historicalDocument_->GetSourcePath().stem().string();
+    job.decoderLimits = geometryCache_.DecoderLimits();
+    std::unordered_map<std::string, std::size_t> slots;
+    const EditorRenderScene scene = BuildHistoricalRenderScene(*historicalDocument_, renderAssets_);
+    for (const EditorRenderInstance& instance : scene.Instances())
+    {
+        const EditorRenderObjectAsset* asset =
+            instance.assetId.empty() ? nullptr : renderAssets_.Find(instance.assetId);
+        if (!asset || asset->source != EditorRenderAssetSource::ObjectLibrary ||
+            asset->objectKind != EditorObjectKind::Static)
+            continue;
+        const auto slot = slots.emplace(asset->assetId, job.assets.size());
+        if (slot.second)
+        {
+            job.assets.push_back(*asset);
+            // The cache marks decoded assets; the worker decodes its own copy.
+            if (job.assets.back().readiness == EditorRenderAssetReadiness::StaticGeometryDecoded)
+                job.assets.back().readiness = EditorRenderAssetReadiness::StaticGeometryDecodeCandidate;
+        }
+        job.placements.push_back({slot.first->second, instance.transform});
+    }
+    compiledLevelFile_ = job.levelFile;
+    compiledLevelBuilder_.Request(std::move(job));
+}
+
+std::string EditorTreePresenter::PollCompiledLevel()
+{
+    EditorCompiledLevelResult result;
+    if (!compiledLevelBuilder_.TakeCompleted(result)) return {};
+    if (!result.succeeded)
+        return "Compiled game level not used: " + result.reason;
+    const auto& statistics = result.statistics;
+    renderAssets_.SetCompiledLevel(result.sceneName, result.parts);
+    RefreshPreview();
+    return "Compiled game level: " + compiledLevelFile_.string() + ", " +
+        std::to_string(statistics.compiledTriangles) + " triangles; " +
+        std::to_string(statistics.coveredTriangles) + " lie on the scene's own objects and " +
+        std::to_string(statistics.movedTriangles) + " are moved copies of them; " +
+        std::to_string(statistics.remainingTriangles) + " are drawn as " + std::to_string(statistics.parts) +
+        " read-only parts (" + std::to_string(statistics.partialTriangles) + " partly covered and " +
+        std::to_string(statistics.keptMovedTriangles) + " joining moved-copy triangles kept); " +
+        std::to_string(result.placements) + " placements of " + std::to_string(result.coverAssets) +
+        " scene assets compared" + (result.coverFailures ? " (" + std::to_string(result.coverFailures) +
+        " did not decode, first " + result.firstCoverFailure + ")" : std::string()) + " (" +
+        std::to_string(static_cast<long long>(result.milliseconds)) + " ms).";
+}
+
+bool EditorTreePresenter::SelectCompiledLevel(const std::string& assetId, std::size_t meshIndex)
+{
+    const EditorRenderObjectAsset* compiled = renderAssets_.Find(assetId);
+    if (!compiled || compiled->source != EditorRenderAssetSource::CompiledLevel || !compiled->compiledPart)
+    {
+        ClearSelection();
+        return false;
+    }
+    selectedCompiledLevel_ = assetId;
+    tree_.ClearSelection();
+    ActiveSelection().Clear();
+    RefreshPreview();
+
+    // Game geometry that xrLC baked into the compiled level: faces are merged
+    // per material and object names are not kept, so a part is named by its
+    // position in the remainder and described by its compiled origin.
+    const EditorCompiledLevelPart& part = *compiled->compiledPart;
+    properties_.ShowProperties(BuildEditorCompiledLevelPartProperties(part, assetId,
+        compiledLevelFile_, meshIndex));
+    std::string surfaceText;
+    if (meshIndex < part.geometry.meshes.size()) surfaceText = ", " + part.geometry.meshes[meshIndex].name;
+    SetStatus("Compiled game level " + part.label + surfaceText + " (" + std::to_string(part.triangles) +
+        " triangles; exists only in " + compiledLevelFile_.string() + ")");
+    return true;
+}
+
 void EditorTreePresenter::ClearObjectLibrary()
 {
     geometryCache_.Clear();
     objectLibrary_.Clear();
     renderAssets_.Clear();
     RefreshGameModels();
+    RefreshCompiledLevel();
     RefreshSelection();
     SetStatus("Cleared session-only Object Library metadata.");
 }
@@ -452,6 +552,7 @@ void EditorTreePresenter::RebuildByPath(
 void EditorTreePresenter::RefreshSelection()
 {
     const EditorTreeNode* node = SelectedNode();
+    if (node) selectedCompiledLevel_.clear();
     EditorSelectionModel& selection = ActiveSelection();
     selection.Clear();
     selection.Select(node);
@@ -503,12 +604,14 @@ void EditorTreePresenter::RefreshPreview() const
                 historicalDocument_->FindByNodePath(paths.front()))
                 stableId = object->stableRecordId;
         }
+        const std::string renderSelection = paths.empty() && !selectedCompiledLevel_.empty() ?
+            selectedCompiledLevel_ : stableId;
         if (previewChanged_)
             previewChanged_(BuildHistoricalScenePreview(
                 *historicalDocument_, stableId));
         if (renderSceneChanged_)
             renderSceneChanged_(BuildHistoricalRenderScene(
-                *historicalDocument_, renderAssets_, stableId));
+                *historicalDocument_, renderAssets_, renderSelection));
         return;
     }
     if (previewChanged_)
@@ -527,6 +630,9 @@ bool EditorTreePresenter::SelectLogicalPath(const std::string& logicalPath)
         SetStatus("No preview object under cursor.");
         return false;
     }
+    if (logicalPath.rfind("compiled:", 0) == 0)
+        return SelectCompiledLevel(logicalPath);
+    selectedCompiledLevel_.clear();
     std::string nodePath = logicalPath;
     if (IsReadOnly() && historicalDocument_)
     {
@@ -963,6 +1069,7 @@ std::size_t EditorTreePresenter::FindFirst(std::string text)
 
 void EditorTreePresenter::ClearSelection()
 {
+    selectedCompiledLevel_.clear();
     tree_.ClearSelection();
     ActiveSelection().Clear();
     properties_.Clear();

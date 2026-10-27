@@ -10,7 +10,7 @@
 
 namespace
 {
-enum class InspectorItemKind { Root, Chunk, Object, Diagnostics };
+enum class InspectorItemKind { Root, Chunk, Object, Diagnostics, CompiledLevel, CompiledPart };
 
 class InspectorItemData final : public wxTreeItemData
 {
@@ -54,8 +54,7 @@ void wxSceneInspector::ClearManifest()
 {
     manifest_ = {};
     hasManifest_ = false;
-    summary_->SetLabel("No historical scene inspected.");
-    tree_->DeleteAllItems();
+    Rebuild();
     details_->SetValue("Inspection is read-only and session-local.");
 }
 
@@ -63,15 +62,60 @@ void wxSceneInspector::SetManifest(const EditorSceneManifest& manifest)
 {
     manifest_ = manifest;
     hasManifest_ = true;
-    summary_->SetLabel(wxString::Format(
-        "%s | %zu bytes | %zu chunks | %zu objects | compressed %zu/%zu",
-        wxString::FromUTF8(manifest_.format), manifest_.totalSize,
-        manifest_.chunks.size(), manifest_.objects.size(),
-        manifest_.decompressedChunkCount, manifest_.compressedChunkCount));
+    Rebuild();
+}
+
+void wxSceneInspector::SetCompiledParts(std::string levelFile, std::vector<CompiledPart> parts)
+{
+    compiledFile_ = std::move(levelFile);
+    compiledParts_ = std::move(parts);
+    Rebuild();
+}
+
+void wxSceneInspector::SelectCompiledPart(const std::string& assetId)
+{
+    const auto found = compiledItems_.find(assetId);
+    if (found == compiledItems_.end()) return;
+    tree_->EnsureVisible(found->second);
+    tree_->SelectItem(found->second);
+}
+
+void wxSceneInspector::Rebuild()
+{
     tree_->DeleteAllItems();
-    const wxTreeItemId root = tree_->AddRoot(
-        wxString::FromUTF8(manifest_.sourceFile), -1, -1,
+    compiledItems_.clear();
+    if (hasManifest_)
+        summary_->SetLabel(wxString::Format(
+            "%s | %zu bytes | %zu chunks | %zu objects | compressed %zu/%zu",
+            wxString::FromUTF8(manifest_.format), manifest_.totalSize,
+            manifest_.chunks.size(), manifest_.objects.size(),
+            manifest_.decompressedChunkCount, manifest_.compressedChunkCount));
+    else
+        summary_->SetLabel(compiledParts_.empty() ? wxString("No historical scene inspected.") :
+            wxString::Format("No historical scene inspected | compiled game level: %zu parts",
+                compiledParts_.size()));
+    if (!hasManifest_ && compiledParts_.empty()) return;
+    const wxTreeItemId root = tree_->AddRoot(hasManifest_ ?
+        wxString::FromUTF8(manifest_.sourceFile) : wxString("Read-only inspection"), -1, -1,
         new InspectorItemData(InspectorItemKind::Root));
+    if (!compiledParts_.empty())
+    {
+        std::size_t triangles = 0;
+        for (const CompiledPart& part : compiledParts_) triangles += part.triangles;
+        const wxTreeItemId compiled = tree_->AppendItem(root, wxString::Format(
+            "Compiled Game Level (%zu parts, %zu triangles)", compiledParts_.size(), triangles), -1, -1,
+            new InspectorItemData(InspectorItemKind::CompiledLevel));
+        for (std::size_t index = 0; index < compiledParts_.size(); ++index)
+            compiledItems_[compiledParts_[index].assetId] = tree_->AppendItem(compiled,
+                wxString::Format("%s (%zu triangles)", wxString::FromUTF8(compiledParts_[index].label),
+                    compiledParts_[index].triangles), -1, -1,
+                new InspectorItemData(InspectorItemKind::CompiledPart, index));
+    }
+    if (!hasManifest_)
+    {
+        tree_->Expand(root);
+        return;
+    }
     std::vector<wxTreeItemId> parents{root};
     for (std::size_t index = 0; index < manifest_.chunks.size(); ++index)
     {
@@ -118,9 +162,27 @@ void wxSceneInspector::OnSelectionChanged(wxTreeEvent& event)
 {
     const auto* data = dynamic_cast<InspectorItemData*>(
         tree_->GetItemData(event.GetItem()));
-    if (!data || !hasManifest_)
+    if (!data)
         return;
     std::ostringstream output;
+    if (data->kind == InspectorItemKind::CompiledLevel)
+    {
+        output << "Compiled level: " << compiledFile_ << "\nParts: " << compiledParts_.size()
+            << "\nGeometry of the compiled game level that no source object of the open scene"
+               " describes. Read-only; View > Show Compiled Game Level shows or hides it.";
+        details_->SetValue(wxString::FromUTF8(output.str()));
+        return;
+    }
+    if (data->kind == InspectorItemKind::CompiledPart)
+    {
+        if (data->index < compiledParts_.size())
+            for (const EditorProperty& property : compiledParts_[data->index].properties.Properties())
+                output << property.label << ": " << property.value << '\n';
+        details_->SetValue(wxString::FromUTF8(output.str()));
+        return;
+    }
+    if (!hasManifest_)
+        return;
     if (data->kind == InspectorItemKind::Root)
     {
         output << "Source: " << manifest_.sourceFile << '\n'

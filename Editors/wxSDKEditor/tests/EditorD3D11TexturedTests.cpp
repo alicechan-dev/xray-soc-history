@@ -1,3 +1,4 @@
+#include "editor_assets/EditorCompiledLevel.h"
 #include "editor_assets/EditorGameDataRoot.h"
 #include "editor_assets/EditorObjectLibraryLoader.h"
 #include "editor_render/EditorRenderAssetRegistry.h"
@@ -572,6 +573,65 @@ bool RunTexturedRendererTests()
         ok &= Check(regions && renderer.Diagnostics().texturedSlots == 1,
             "a game model draws its child texture with back faces culled");
         fixture.registry.SetGameModels({}, {});
+    }
+
+    // Compiled-level parts draw with the scene's materials and lighting:
+    // shaders.xr classifies their surfaces (def_aref alpha-tests), and their
+    // decoded vertex normals shade them.  Three quads face the camera: gray
+    // with normals up (x -2.5), gray with normals down (x 0), cutout (x 2.5).
+    {
+        const auto quadAt = [](float x, Position normal)
+        {
+            std::vector<CompiledVertexSpec> vertices;
+            for (const Position& p : {Position{-1, -1, 0}, Position{1, -1, 0}, Position{1, 1, 0}, Position{-1, 1, 0}})
+                vertices.push_back({{p.x + x, p.y, 0}, normal, {(p.x + 1.0f) * 0.5f, (1.0f - p.y) * 0.5f}});
+            return vertices;
+        };
+        CompiledBufferSpec buffer;
+        for (const auto& quad : {quadAt(-2.5f, {0, 1, 0}), quadAt(0.0f, {0, -1, 0}), quadAt(2.5f, {0, 0, -1})})
+            buffer.vertices.insert(buffer.vertices.end(), quad.begin(), quad.end());
+        std::vector<CompiledVisualSpec> visuals(3);
+        visuals[0] = {0, 1, 0, 0, 4, 0, 0, 6};
+        visuals[1] = {0, 1, 0, 4, 4, 0, 0, 6};
+        visuals[2] = {0, 2, 0, 8, 4, 0, 0, 6};
+        const Bytes file = BuildCompiledLevel({"", "default/test\\gray,lmap#1", "def_aref/test\\cutout"},
+            {buffer}, {{0, 2, 1, 0, 3, 2}}, visuals);
+        EditorCompiledLevel level;
+        ok &= Check(ParseEditorCompiledLevel(file.data(), file.size(), level, &reason),
+            "a synthetic compiled level parses");
+        EditorCompiledLevelRemainder remainder = BuildEditorCompiledLevelRemainder(level, {});
+        std::vector<std::shared_ptr<const EditorCompiledLevelPart>> parts;
+        for (EditorCompiledLevelPart& part : remainder.parts)
+        {
+            part.geometry.assetId = EditorCompiledLevelAssetId("warp", part.label);
+            parts.push_back(std::make_shared<const EditorCompiledLevelPart>(std::move(part)));
+        }
+        fixture.registry.SetCompiledLevel("warp", parts);
+        EditorRenderScene scene;
+        bool cached = !parts.empty();
+        for (const EditorRenderObjectAsset* asset : fixture.registry.CompiledLevelParts())
+        {
+            cached = cached && fixture.cache.Request(*asset, &reason);
+            scene.Add(fixture.Instance(asset->assetId.c_str(), 0, 0, 0));
+        }
+        ok &= Check(cached && remainder.statistics.remainingTriangles == 6, "compiled parts enter the cache");
+        renderer.SetScene(scene);
+        Image shaded, unlit;
+        ok &= Check(Settle(renderer, textures, front, Textured(true), &shaded), "a shaded compiled frame renders");
+        const auto& d = renderer.Diagnostics();
+        const bool alphaTested = d.alphaTestSlots == 1;
+        ok &= Check(Settle(renderer, textures, front, Textured(), &unlit), "an unlit compiled frame renders");
+        const Rgba up = Projected(shaded, front, -2.5f, 0.5f, 0), down = Projected(shaded, front, 0.0f, 0.5f, 0);
+        const Rgba flatUp = Projected(unlit, front, -2.5f, 0.5f, 0), flatDown = Projected(unlit, front, 0.0f, 0.5f, 0);
+        ok &= Check(up.r > down.r + 20 && Close(flatUp, flatDown.r, flatDown.g, flatDown.b, 2),
+            "compiled vertex normals shade under View > Lighting and not when unlit");
+        if (!(up.r > down.r + 20)) { Report("up", up); Report("down", down); }
+        ok &= Check(alphaTested && IsBackground(Projected(unlit, front, 2.0f, 0, 0)) &&
+            Close(Projected(unlit, front, 3.0f, 0, 0), 255, 255, 0),
+            "a compiled def_aref surface alpha-tests like an object surface");
+        for (const EditorRenderObjectAsset* asset : fixture.registry.CompiledLevelParts())
+            fixture.cache.Erase(asset->assetId);
+        fixture.registry.SetCompiledLevel("warp", {});
     }
 
     // HOM occluders (eoHOM) draw as CEditableObject::Render did: editor\wire

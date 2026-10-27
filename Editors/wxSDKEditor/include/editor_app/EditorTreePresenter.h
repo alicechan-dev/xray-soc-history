@@ -8,6 +8,7 @@
 #include "editor_assets/EditorAssetSelectionModel.h"
 #include "editor_assets/EditorObjectLibraryLoader.h"
 #include "editor_assets/EditorObjectLibraryResolver.h"
+#include "editor_render/EditorCompiledLevelBuilder.h"
 #include "editor_render/EditorRenderAssetRegistry.h"
 #include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_scene/EditorHistoricalConversionPolicy.h"
@@ -81,6 +82,10 @@ public:
     void ReportSelection();
     void RefreshPreview() const;
     bool SelectLogicalPath(const std::string& logicalPath);
+    // Selects the compiled-level reference geometry (no tree node) and shows
+    // what it is; `meshIndex` names the clicked surface when known.
+    bool SelectCompiledLevel(const std::string& assetId,
+        std::size_t meshIndex = static_cast<std::size_t>(-1));
     bool SetLogicalTransform(const std::string& path,
         const EditorTransform& transform);
     bool SetToolMode(EditorToolMode mode);
@@ -107,6 +112,12 @@ public:
     // clears them.  Re-registers the open scene's models.
     void SetGameDataRoot(const std::filesystem::path& gameDataRoot);
     std::size_t GameModelCount() const { return gameModels_; }
+    // Installs a finished compiled-level build (View > Show Compiled Game
+    // Level) and returns an Output line for it; empty while none finished.
+    std::string PollCompiledLevel();
+    bool CompiledLevelBusy() const { return compiledLevelBuilder_.Busy(); }
+    const std::filesystem::path& CompiledLevelFile() const { return compiledLevelFile_; }
+    const std::string& SelectedCompiledLevel() const { return selectedCompiledLevel_; }
     EditorRenderGeometryCache& GeometryCache() { return geometryCache_; }
     const EditorAssetCatalog& AssetCatalog() const { return assetCatalog_; }
     const EditorAssetDescriptor* SelectedAsset() const;
@@ -156,6 +167,12 @@ private:
     std::size_t gameModels_ = 0;
     // Registers the open historical scene's spawn point models.
     void RefreshGameModels();
+    // Starts building the open historical scene's compiled-level geometry.
+    void RefreshCompiledLevel();
+    std::filesystem::path gameDataRoot_;
+    std::filesystem::path compiledLevelFile_;
+    EditorCompiledLevelBuilder compiledLevelBuilder_;
+    std::string selectedCompiledLevel_;  // asset ID while it is selected
     EditorRenderGeometryCache geometryCache_;
 };
 

@@ -27,6 +27,14 @@ public:
     // generation changes only when the set does.
     std::size_t SetGameModels(const std::filesystem::path& meshesRoot,
         const std::vector<std::string>& visualNames);
+    // Replaces the compiled-level assets (EditorRenderAssetSource::
+    // CompiledLevel) with one per part, ID EditorCompiledLevelAssetId(
+    // sceneName, label); no parts removes them.  Other assets are kept; the
+    // generation changes.
+    void SetCompiledLevel(const std::string& sceneName,
+        const std::vector<std::shared_ptr<const EditorCompiledLevelPart>>& parts);
+    // The registered compiled-level parts, in part order.
+    std::vector<const EditorRenderObjectAsset*> CompiledLevelParts() const;
     bool IsLoaded() const { return loaded_; }
     const EditorRenderObjectAsset* Find(std::string_view normalizedId) const;
     EditorRenderObjectAsset* Find(std::string_view normalizedId);

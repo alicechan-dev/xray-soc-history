@@ -1,5 +1,6 @@
 #include "editor_assets/EditorStaticMeshDecoder.h"
 
+#include "editor_assets/EditorCompiledLevel.h"
 #include "editor_assets/EditorOgfModel.h"
 
 #include <algorithm>
@@ -237,6 +238,17 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
     const EditorRenderObjectAsset& asset,
     EditorStaticAssetGeometry& geometry, std::string* reason) const
 {
+    if (asset.source == EditorRenderAssetSource::CompiledLevel)
+    {
+        // Built once from the compiled level and the scene it complements.
+        if (!asset.compiledPart)
+            return Fail(EditorStaticGeometryDecodeStatus::Unsupported,
+                "The compiled-level geometry has not been built.", reason);
+        geometry = asset.compiledPart->geometry;
+        geometry.assetId = asset.assetId;
+        if (reason) reason->clear();
+        return EditorStaticGeometryDecodeStatus::Decoded;
+    }
     if (asset.source == EditorRenderAssetSource::GameModel)
     {
         // A spawn point's game model, under the game-data meshes folder.

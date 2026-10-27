@@ -121,6 +121,8 @@ public:
     const EditorTextureWorkingSet& TextureWorkingSet() const { return textureSet_; }
     // Asset of the first selected scene instance; empty without one.
     std::string SelectedAssetId() const;
+    // The static mesh under the cursor at the last selection click.
+    const EditorStaticMeshPickResult& LastMeshPick() const { return lastMeshPick_; }
     void ToggleFilledMeshes();
     bool AreFilledMeshesVisible() const { return d3dOptions_.filledMeshes; }
     void ToggleShadedMeshes();
@@ -180,6 +182,9 @@ public:
     void SetGameInvisibleVisible(bool visible);
     bool IsGameInvisibleVisible() const { return gameInvisibleVisible_; }
     std::size_t HiddenHomOccluders() const { return hiddenHomOccluders_; }
+    // View > Show Compiled Game Level.
+    void SetCompiledLevelVisible(bool visible);
+    bool IsCompiledLevelVisible() const { return compiledLevelVisible_; }
     void ToggleSmallObjectCulling()
     { d3dOptions_.smallObjectCulling=!d3dOptions_.smallObjectCulling;Refresh(false); }
     bool IsSmallObjectCullingEnabled() const
@@ -259,6 +264,8 @@ private:
     EditorRenderScene renderScene_;
     bool gameInvisibleVisible_ = true;
     std::size_t hiddenHomOccluders_ = 0;
+    bool compiledLevelVisible_ = true;
+    EditorStaticMeshPickResult lastMeshPick_;
     // renderScene_ from sceneSource_ through the View filters.
     void ApplyViewFilters();
     EditorPreviewRenderer renderer_;

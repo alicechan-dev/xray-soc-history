@@ -66,4 +66,9 @@ std::vector<std::string> CollectEditorSpawnVisualNames(const EditorHistoricalSce
 EditorRenderScene HideEditorHomOccluders(const EditorRenderScene& scene,
     const EditorRenderAssetRegistry& registry, std::size_t* hidden = nullptr);
 
+// View > Show Compiled Game Level off: a copy of `scene` whose compiled-level
+// instances (EditorRenderAssetSource::CompiledLevel) are not visible.
+EditorRenderScene HideEditorCompiledLevel(const EditorRenderScene& scene,
+    const EditorRenderAssetRegistry& registry);
+
 #endif

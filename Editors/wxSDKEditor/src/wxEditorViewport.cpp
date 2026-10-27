@@ -260,11 +260,23 @@ void wxEditorViewport::SetGameInvisibleVisible(bool visible)
     Refresh(false);
 }
 
+void wxEditorViewport::SetCompiledLevelVisible(bool visible)
+{
+    if (visible == compiledLevelVisible_) return;
+    compiledLevelVisible_ = visible;
+    ApplyViewFilters();
+    PrepareActiveSceneGeometry();
+    d3dRenderer_.SetScene(renderScene_);
+    Refresh(false);
+}
+
 void wxEditorViewport::ApplyViewFilters()
 {
     hiddenHomOccluders_ = 0;
     renderScene_ = gameInvisibleVisible_ || !renderAssets_ ? sceneSource_ :
         HideEditorHomOccluders(sceneSource_, *renderAssets_, &hiddenHomOccluders_);
+    if (!compiledLevelVisible_ && renderAssets_)
+        renderScene_ = HideEditorCompiledLevel(renderScene_, *renderAssets_);
 }
 
 EditorStaticMeshSurfaceFilter wxEditorViewport::HiddenSurfaceFilter() const
@@ -1025,6 +1037,7 @@ void wxEditorViewport::OnMouseButton(wxMouseEvent& event)
                     static_cast<float>(event.GetY()),d3dOptions_.backfaceCulling,
                     HiddenSurfaceFilter())
                 : EditorStaticMeshPickResult{};
+            lastMeshPick_ = meshPick;
             selectionHandler_(meshPick.hit ? meshPick.logicalPath :
                 controller_.OnPrimaryClick(event.GetX(),event.GetY()));
         }

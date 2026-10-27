@@ -5,6 +5,7 @@
 #include "editor_render/EditorRenderOverlay.h"
 #include "editor_render/EditorSolidShading.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -87,6 +88,10 @@ struct EditorD3D11RenderOptions
     bool isolateSelected = false;
     bool smallObjectCulling = true;
     float smallObjectPixels = 1.5f;
+    // Empty space: EPrefs.scene_clear_color default, DEFAULT_CLEARCOLOR
+    // 0x00555555 (Editors/ECore/Editor/Device.h), so it reads as background,
+    // not as a dark surface.
+    std::array<float, 3> clearColor{85.0f / 255.0f, 85.0f / 255.0f, 85.0f / 255.0f};
     float shadowCasterDistance = 360.0f;
     float shadowSmallObjectWorldSize = 0.20f;
     std::size_t maximumShadowCasterInstances = 4096;

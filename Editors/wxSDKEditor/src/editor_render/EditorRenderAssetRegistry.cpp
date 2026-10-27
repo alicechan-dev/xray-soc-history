@@ -1,5 +1,6 @@
 #include "editor_render/EditorRenderAssetRegistry.h"
 
+#include "editor_assets/EditorCompiledLevel.h"
 #include "editor_assets/EditorOgfModel.h"
 
 #include <algorithm>
@@ -132,4 +133,39 @@ std::size_t EditorRenderAssetRegistry::SetGameModels(const std::filesystem::path
     for (std::size_t i = 0; i < assets_.size(); ++i) index_[assets_[i].assetId] = i;
     ++generation_;
     return after.size();
+}
+
+void EditorRenderAssetRegistry::SetCompiledLevel(const std::string& sceneName,
+    const std::vector<std::shared_ptr<const EditorCompiledLevelPart>>& parts)
+{
+    assets_.erase(std::remove_if(assets_.begin(), assets_.end(), [](const EditorRenderObjectAsset& a)
+        { return a.source == EditorRenderAssetSource::CompiledLevel; }), assets_.end());
+    for (const auto& part : parts)
+    {
+        if (!part || part->geometry.meshes.empty()) continue;
+        EditorRenderObjectAsset asset;
+        asset.assetId = EditorCompiledLevelAssetId(sceneName, part->label);
+        asset.objectKind = EditorObjectKind::Static;
+        asset.source = EditorRenderAssetSource::CompiledLevel;
+        asset.readiness = EditorRenderAssetReadiness::StaticGeometryDecodeCandidate;
+        asset.bounds = part->bounds;
+        asset.meshCount = part->geometry.meshes.size();
+        asset.surfaceCount = part->geometry.surfaces.size();
+        asset.totalVertices = part->geometry.totalVertices;
+        asset.totalTriangles = part->geometry.totalTriangles;
+        asset.sourceRelativeFile = part->geometry.sourceRelativeFile;
+        asset.compiledPart = part;
+        assets_.push_back(std::move(asset));
+    }
+    index_.clear();
+    for (std::size_t i = 0; i < assets_.size(); ++i) index_[assets_[i].assetId] = i;
+    ++generation_;
+}
+
+std::vector<const EditorRenderObjectAsset*> EditorRenderAssetRegistry::CompiledLevelParts() const
+{
+    std::vector<const EditorRenderObjectAsset*> parts;
+    for (const auto& asset : assets_)
+        if (asset.source == EditorRenderAssetSource::CompiledLevel) parts.push_back(&asset);
+    return parts;
 }

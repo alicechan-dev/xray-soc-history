@@ -13,7 +13,9 @@ class EditorRenderAssetRegistry;
 
 struct EditorRenderGeometryCacheLimits
 {
-    std::size_t maximumEntries = 512;
+    // Object Library assets, spawn point game models and compiled level
+    // parts (l01_escape: 246, 132 and 267); the byte limits bound memory.
+    std::size_t maximumEntries = 4096;
     std::size_t maximumTotalBytes = 256ull * 1024ull * 1024ull;
     std::size_t maximumAssetBytes = 96ull * 1024ull * 1024ull;
 };
@@ -47,6 +49,8 @@ public:
         EditorStaticGeometryDecodeStatus status, EditorStaticAssetGeometry geometry,
         std::string decodeReason, std::string* reason = nullptr);
     const EditorStaticAssetGeometry* Find(std::string_view assetId) const;
+    // Forgets one asset's entry (a rebuilt compiled-level asset reuses its ID).
+    void Erase(std::string_view assetId);
     bool Contains(std::string_view assetId) const;
     EditorRenderGeometryCacheStatistics Statistics() const { return statistics_; }
     bool IsBound() const { return registry_ != nullptr && !root_.empty(); }

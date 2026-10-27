@@ -12,7 +12,11 @@
 // decoding while the camera turns), the measured frames run warm.
 // --compare-late-runs then renders the textured sweep with and without
 // merged late-pass runs and compares the pixels (they must be identical).
+// --trace-view <folder> [--trace-cameras <file> | --trace-box ...] traces
+// where views show empty space although the game draws something (see
+// EditorViewTrace.h and docs/tools/wx-editor-compiled-level.md).
 
+#include "editor_assets/EditorCompiledLevel.h"
 #include "editor_assets/EditorGameDataRoot.h"
 #include "editor_assets/EditorOgfModel.h"
 #include "editor_assets/EditorObjectLibraryLoader.h"
@@ -20,6 +24,8 @@
 #include "editor_render/EditorRenderAssetRegistry.h"
 #include "editor_render/EditorRenderAssetWorkingSet.h"
 #include "editor_render/EditorRenderBatch.h"
+#include "editor_render/EditorCompiledLevelBuilder.h"
+#include "EditorViewTrace.h"
 #include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_render/EditorRenderScene.h"
 #include "editor_assets/EditorHistoricalTexture.h"
@@ -44,6 +50,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -67,7 +74,13 @@ struct Arguments
     bool compareLateRuns = false;
     bool findBlack = false;      // diagnostic: identify pure-black pixels
     bool hideGameInvisible = false;
+    bool compiledLevel = true;    // --no-compiled-level turns it off
     std::string dump;            // --find-black: folder for the views (PPM)
+    std::string traceView;       // --trace-view: folder for view.ppm and trace.ppm
+    std::string traceCameras;    // --trace-cameras: file of x,y,z,yaw,pitch lines
+    std::string traceBox;        // --trace-box: x0,y0,z0,x1,y1,z1,step
+    bool traceUntextured = false;  // --trace-untextured: trace solid clay views
+    int traceStride = 4;
     bool haveCamera = false;
     float camera[5]{};
 };
@@ -107,7 +120,13 @@ bool Parse(int argc, char** argv, Arguments& result)
         else if (option == "--compare-late-runs") result.compareLateRuns = true;
         else if (option == "--find-black") result.findBlack = true;
         else if (option == "--hide-game-invisible") result.hideGameInvisible = true;
+        else if (option == "--no-compiled-level") result.compiledLevel = false;
         else if (option == "--dump" && hasValue) result.dump = argv[++i];
+        else if (option == "--trace-view" && hasValue) result.traceView = argv[++i];
+        else if (option == "--trace-cameras" && hasValue) result.traceCameras = argv[++i];
+        else if (option == "--trace-box" && hasValue) result.traceBox = argv[++i];
+        else if (option == "--trace-untextured") result.traceUntextured = true;
+        else if (option == "--trace-stride" && hasValue) result.traceStride = (std::max)(1, std::atoi(argv[++i]));
         else return false;
     }
     return !result.level.empty() && !result.library.empty() &&
@@ -236,6 +255,92 @@ int main(int argc, char** argv)
     }
     const double decodeMilliseconds = Milliseconds(decodeStarted, Clock::now());
     std::sort(decodeTimes.rbegin(), decodeTimes.rend());
+
+    // The compiled game level's geometry that no source object covers, as
+    // the editor's View > Show Compiled Game Level draws it.
+    EditorCompiledLevel compiledLevel;
+    std::vector<EditorCompiledTriangleStatus> compiledStatus;
+    if (!arguments.gameData.empty() && arguments.compiledLevel)
+    {
+        const auto compiledStarted = Clock::now();
+        EditorCompiledLevel& compiled = compiledLevel;
+        const auto file = EditorCompiledLevelFile(arguments.gameData, arguments.level);
+        if (!ReadEditorCompiledLevel(file, compiled, &reason))
+            std::printf("Compiled level: not used (%s)\n", reason.c_str());
+        else
+        {
+            const double readMilliseconds = Milliseconds(compiledStarted, Clock::now());
+            std::vector<EditorCompiledLevelCover> cover;
+            EditorGameDataRoot coverGameData;
+            coverGameData.Configure(arguments.gameData);
+            std::map<std::string, std::vector<std::uint8_t>> invisible;
+            for (const auto& instance : scene.Instances())
+            {
+                const EditorRenderObjectAsset* asset =
+                    instance.assetId.empty() ? nullptr : registry.Find(instance.assetId);
+                if (!asset || asset->source != EditorRenderAssetSource::ObjectLibrary) continue;
+                const auto* geometry = cache.Find(instance.assetId);
+                if (!geometry) continue;
+                auto& hidden = invisible[instance.assetId];
+                if (hidden.empty())
+                    for (const EditorHistoricalSurface& surface : geometry->surfaces)
+                        hidden.push_back(coverGameData.IsGameInvisible(surface) ? 1 : 0);
+                cover.push_back({geometry, ComputeEditorWorldMatrix(instance.transform),
+                    (asset->objectFlags & EditorObjectHomFlag) != 0, &hidden});
+            }
+            const auto coverStarted = Clock::now();
+            EditorCompiledLevelRemainderOptions remainderOptions;
+            remainderOptions.recordStatus = !arguments.traceView.empty();
+            EditorCompiledLevelRemainder remainder = BuildEditorCompiledLevelRemainder(compiled, cover,
+                remainderOptions);
+            compiledStatus = std::move(remainder.status);
+            const double coverMilliseconds = Milliseconds(coverStarted, Clock::now());
+            const auto& statistics = remainder.statistics;
+            const std::string sceneName = arguments.level.stem().string();
+            std::vector<std::shared_ptr<const EditorCompiledLevelPart>> parts;
+            for (EditorCompiledLevelPart& part : remainder.parts)
+            {
+                part.geometry.assetId = EditorCompiledLevelAssetId(sceneName, part.label);
+                parts.push_back(std::make_shared<const EditorCompiledLevelPart>(std::move(part)));
+            }
+            registry.SetCompiledLevel(sceneName, parts);
+            scene = BuildHistoricalRenderScene(document, registry);
+            std::size_t drawn = 0;
+            for (const EditorRenderObjectAsset* asset : registry.CompiledLevelParts())
+                drawn += cache.Request(*asset, &reason) ? 1u : 0u;
+            std::printf("Compiled level: version %u, %zu shaders, %zu vertex and %zu index buffers "
+                "(%zu unsupported), %zu leaf visuals (%zu groups, %zu skipped), %zu sectors, %zu triangles | "
+                "%zu covered, %zu moved copies dropped, by %zu editor triangles | %zu kept (%zu partly covered, "
+                "%zu joining moved copies) in %zu islands and %zu parts (%zu in the cache) | "
+                "read %.0f ms, cover %.0f ms\n", compiled.version, compiled.shaders.size(),
+                compiled.vertexBuffers.size(), compiled.indexBuffers.size(), compiled.unsupportedBuffers,
+                compiled.visuals.size(), compiled.groupVisuals, compiled.skippedVisuals, compiled.sectors,
+                statistics.compiledTriangles, statistics.coveredTriangles, statistics.movedTriangles,
+                statistics.editorTriangles, statistics.remainingTriangles, statistics.partialTriangles,
+                statistics.keptMovedTriangles, statistics.islands, statistics.parts, drawn, readMilliseconds,
+                coverMilliseconds);
+            std::printf("    clipped %zu triangles by %zu scene triangles on their plane; %zu piece triangles\n",
+                statistics.clippedTriangles, statistics.clipOverlaps, statistics.pieceTriangles);
+            for (std::size_t type = 0; type < statistics.typeTriangles.size(); ++type)
+                if (statistics.typeTriangles[type])
+                    std::printf("    %s: %zu triangles, %zu dropped\n",
+                        ToString(static_cast<EditorOgfModelType>(type)), statistics.typeTriangles[type],
+                        statistics.typeCovered[type]);
+            for (std::size_t i = 0; i < parts.size() && i < 8; ++i)
+            {
+                const EditorCompiledLevelPart& part = *parts[i];
+                std::printf("    %s: %zu triangles (%zu partly covered, %zu moved), %zu surfaces, centre %.1f %.1f %.1f, "
+                    "visuals %s, sectors %s\n", part.label.c_str(), part.triangles, part.partialTriangles,
+                    part.keptMovedTriangles, part.geometry.surfaces.size(),
+                    0.5f * (part.bounds.minX + part.bounds.maxX), 0.5f * (part.bounds.minY + part.bounds.maxY),
+                    0.5f * (part.bounds.minZ + part.bounds.maxZ),
+                    FormatEditorCompiledLevelChunks(part.visuals, 6).c_str(),
+                    FormatEditorCompiledLevelChunks(part.sectors, 6).c_str());
+            }
+            if (drawn != parts.size())
+                std::printf("    not all parts drawn: %s\n", reason.c_str());
+        }
+    }
 
     EditorRenderSceneRecords records;
     const auto recordsStarted = Clock::now();
@@ -366,6 +471,221 @@ int main(int argc, char** argv)
         renderer.BindTextures(&textures);
     }
 
+    if (!arguments.traceView.empty())
+    {
+        // Diagnostic: where rendered views show the background although the
+        // game shows compiled geometry there, and why (EditorViewTrace.h).
+        // One view (--camera) writes view.ppm and the classified trace.ppm.
+        // --trace-cameras traces every camera of a file (x,y,z,yaw,pitch per
+        // line, # comments).  --trace-box x0,y0,z0,x1,y1,z1,step looks from
+        // every point of a grid over the box that the game shows as enclosed
+        // open space (no compiled back face around it, a compiled floor 0.8
+        // to 2.5 m below, a ceiling above, at most 10 of 98 directions open,
+        // no surface within 0.3 m) in 18
+        // directions.  Those
+        // write view_N.ppm and trace_N.ppm only for views with a problem.
+        if (!textured || compiledLevel.visuals.empty())
+        { std::cerr << "--trace-view needs --game-data and a compiled level\n"; return 8; }
+        const EditorRenderScene shown = arguments.hideGameInvisible ?
+            HideEditorHomOccluders(scene, registry) : scene;
+        renderer.SetScene(shown);
+        EditorD3D11RenderOptions options;
+        options.texturedPreview = !arguments.traceUntextured;
+        options.drawGameInvisibleSurfaces = !arguments.hideGameInvisible;
+        // Magenta, which no shaded surface here comes close to, so a texel
+        // cannot pass for empty space.
+        options.clearColor = {1.0f, 0.0f, 1.0f};
+        std::vector<EditorViewportCamera> cameras;
+        std::vector<std::array<float, 3>> points;
+        if (!arguments.traceBox.empty())
+        {
+            float box[7]{};
+            if (std::sscanf(arguments.traceBox.c_str(), "%f,%f,%f,%f,%f,%f,%f", &box[0], &box[1], &box[2],
+                    &box[3], &box[4], &box[5], &box[6]) != 7 || !(box[6] > 0.05f))
+            { std::cerr << "--trace-box wants x0,y0,z0,x1,y1,z1,step\n"; return 8; }
+            for (float x = box[0]; x <= box[3] + 1e-3f; x += box[6])
+                for (float y = box[1]; y <= box[4] + 1e-3f; y += box[6])
+                    for (float z = box[2]; z <= box[5] + 1e-3f; z += box[6])
+                        points.push_back({x, y, z});
+        }
+        else if (!arguments.traceCameras.empty())
+        {
+            std::FILE* list = std::fopen(arguments.traceCameras.c_str(), "r");
+            if (!list) { std::cerr << "--trace-cameras: cannot open the file\n"; return 8; }
+            char line[256];
+            while (std::fgets(line, sizeof line, list))
+            {
+                EditorViewportCamera camera = state.camera;
+                if (line[0] != '#' && std::sscanf(line, "%f,%f,%f,%f,%f", &camera.x, &camera.y, &camera.z,
+                        &camera.yaw, &camera.pitch) == 5)
+                    cameras.push_back(camera);
+            }
+            std::fclose(list);
+            if (cameras.empty()) { std::cerr << "--trace-cameras: no cameras\n"; return 8; }
+        }
+        else cameras.push_back(state.camera);
+        const bool single = arguments.traceBox.empty() && arguments.traceCameras.empty();
+
+        // One tracer for a box 30 m around every camera and point.
+        std::array<float, 3> low{1e30f, 1e30f, 1e30f}, high{-1e30f, -1e30f, -1e30f};
+        const auto extend = [&](float x, float y, float z)
+        {
+            const float p[3] = {x, y, z};
+            for (int k = 0; k < 3; ++k)
+            {
+                low[k] = (std::min)(low[k], p[k] - 30.0f);
+                high[k] = (std::max)(high[k], p[k] + 30.0f);
+            }
+        };
+        for (const auto& camera : cameras) extend(camera.x, camera.y, camera.z);
+        for (const auto& point : points) extend(point[0], point[1], point[2]);
+        EditorViewTraceSource source;
+        source.scene = &shown;
+        source.cache = &cache;
+        source.level = &compiledLevel;
+        source.status = &compiledStatus;
+        if (arguments.hideGameInvisible)
+            source.hidden = [&](const EditorStaticAssetGeometry& geometry, std::uint32_t surface)
+            { return gameData.IsGameInvisible(geometry.surfaces[surface]); };
+        // Compiled surfaces the game alpha-tests or blends, as the editor's
+        // material path resolves their engine shader through shaders.xr.
+        std::vector<char> seeThrough;
+        for (const std::string& entry : compiledLevel.shaders)
+        {
+            EditorHistoricalSurface surface;
+            SplitEditorCompiledShader(entry, surface.shader, surface.texture);
+            const EditorMaterialAlphaMode mode =
+                ResolveEditorHistoricalMaterial(surface, &gameData.Shaders()).alphaMode;
+            seeThrough.push_back(mode == EditorMaterialAlphaMode::AlphaTest ||
+                mode == EditorMaterialAlphaMode::AlphaTestBlend || mode == EditorMaterialAlphaMode::Blend);
+        }
+        source.seeThrough = [&seeThrough](std::uint32_t shader)
+        { return shader < seeThrough.size() && seeThrough[shader]; };
+        std::string seeThroughNames;
+        for (std::size_t shader = 0; shader < seeThrough.size(); ++shader)
+            if (seeThrough[shader]) seeThroughNames += "\n    " + compiledLevel.shaders[shader];
+        std::printf("Trace: %zu of %zu compiled shader entries are alpha-tested or blended:%s\n",
+            static_cast<std::size_t>(std::count(seeThrough.begin(), seeThrough.end(), 1)), seeThrough.size(),
+            seeThroughNames.c_str());
+        const auto traceStarted = Clock::now();
+        const EditorViewTrace tracer(source, low, high);
+        std::printf("Trace box (%.1f %.1f %.1f)-(%.1f %.1f %.1f): %zu scene and %zu compiled triangles (%.0f ms)\n",
+            low[0], low[1], low[2], high[0], high[1], high[2], tracer.SceneTriangles(), tracer.CompiledTriangles(),
+            Milliseconds(traceStarted, Clock::now()));
+        if (!points.empty())
+        {
+            const auto placeStarted = Clock::now();
+            std::size_t solid = 0, noFloor = 0, noCeiling = 0, close = 0, enclosed = 0;
+            for (const auto& point : points)
+            {
+                const EditorViewTracePlace place = tracer.Place(point);
+                if (place.back > 2) { ++solid; continue; }
+                if (place.floor < 0.8f || place.floor > 2.5f) { ++noFloor; continue; }
+                if (place.ceiling < 0.0f || place.open > 10) { ++noCeiling; continue; }
+                if (place.nearest < 0.3f) { ++close; continue; }
+                ++enclosed;
+                for (int yaw = 0; yaw < 360; yaw += 60)
+                    for (const float pitch : {-40.0f, 0.0f, 40.0f})
+                    {
+                        EditorViewportCamera camera = state.camera;
+                        camera.x = point[0]; camera.y = point[1]; camera.z = point[2];
+                        camera.yaw = static_cast<float>(yaw);
+                        camera.pitch = pitch;
+                        cameras.push_back(camera);
+                    }
+            }
+            std::printf("Trace box points: %zu, inside the ground or a wall %zu, no floor 0.8-2.5 m below %zu, "
+                "open above or around %zu, within 0.3 m of a surface %zu, enclosed %zu: %zu views (%.0f ms)\n", points.size(),
+                solid, noFloor, noCeiling, close, enclosed, cameras.size(), Milliseconds(placeStarted, Clock::now()));
+        }
+
+        const std::filesystem::path folder(arguments.traceView);
+        const auto writePpm = [](const std::filesystem::path& path, const std::vector<std::uint32_t>& pixels,
+            int width, int height)
+        {
+            std::FILE* file = std::fopen(path.string().c_str(), "wb");
+            if (!file) return;
+            std::fprintf(file, "P6\n%d %d\n255\n", width, height);
+            for (std::uint32_t p : pixels)
+            {
+                const unsigned char rgb[3] = {static_cast<unsigned char>(p & 255),
+                    static_cast<unsigned char>((p >> 8) & 255), static_cast<unsigned char>((p >> 16) & 255)};
+                std::fwrite(rgb, 1, 3, file);
+            }
+            std::fclose(file);
+        };
+        struct Total { std::size_t rays = 0, views = 0, firstView = 0; EditorViewTraceDetail example; };
+        std::map<std::tuple<int, std::string, std::uint32_t>, Total> totals;
+        std::array<std::size_t, EditorViewTraceClasses> counts{};
+        std::size_t problemViews = 0, traced = 0, background = 0;
+        const auto viewsStarted = Clock::now();
+        for (std::size_t index = 0; index < cameras.size(); ++index)
+        {
+            EditorViewportState view = state;
+            view.camera = cameras[index];
+            for (int frame = 0; frame < 2000; ++frame)
+            {
+                textures.Pump();
+                if (!renderer.Render(view, options)) { std::cerr << "Render failed\n"; return 6; }
+                const auto& d = renderer.Diagnostics();
+                if (frame > 4 && d.pendingTextureSlots == 0 && d.uploadsThisFrame == 0 &&
+                    d.textureUploadsThisFrame == 0 && !textures.HasPendingWork())
+                    break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            EditorViewTraceView trace;
+            if (!renderer.ReadPixels(trace.pixels, trace.width, trace.height))
+            { std::cerr << "Readback failed\n"; return 9; }
+            trace.view = view;
+            trace.stride = arguments.traceStride;
+            trace.background = {255, 0, 255};
+            const std::string suffix = single ? std::string() : "_" + std::to_string(index);
+            trace.overlay = folder / ("trace" + suffix + ".ppm");
+            const EditorViewTraceResult result = tracer.Classify(trace);
+            if (single || result.problems)
+            {
+                if (!single) std::printf("[%zu] ", index);
+                PrintEditorViewTrace(view.camera, result, single, single ? 24 : 4);
+                writePpm(folder / ("view" + suffix + ".ppm"), trace.pixels, trace.width, trace.height);
+            }
+            else
+            {
+                std::error_code ignored;
+                std::filesystem::remove(trace.overlay, ignored);
+            }
+            if (result.problems) ++problemViews;
+            traced += result.traced;
+            background += result.background;
+            for (int value = 0; value < EditorViewTraceClasses; ++value) counts[value] += result.counts[value];
+            for (const EditorViewTraceDetail& detail : result.details)
+            {
+                Total& total = totals[{detail.value, detail.shader, detail.visual}];
+                if (total.views++ == 0) { total.firstView = index; total.example = detail; }
+                total.rays += detail.rays;
+            }
+        }
+        if (!single)
+        {
+            std::printf("Traced %zu views (%.0f ms), %zu pixels: %zu background; %zu views with problems\n",
+                cameras.size(), Milliseconds(viewsStarted, Clock::now()), traced, background, problemViews);
+            for (int value = 0; value < EditorViewTraceClasses; ++value)
+                if (counts[value])
+                    std::printf("  %8zu  %s%s\n", counts[value], EditorViewTraceClassName(value),
+                        EditorViewTraceProblem(value) ? "  [problem]" : "");
+            std::vector<std::pair<std::size_t, const std::tuple<int, std::string, std::uint32_t>*>> worst;
+            for (const auto& [key, total] : totals) worst.push_back({total.rays, &key});
+            std::sort(worst.begin(), worst.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (std::size_t i = 0; i < worst.size() && i < 30; ++i)
+            {
+                const Total& total = totals[*worst[i].second];
+                std::printf("    class %d  %6zu rays in %4zu views  visual %u  %s  (e.g. view %zu pixel %d,%d at "
+                    "%.2f m, triangle %u)\n", total.example.value, total.rays, total.views, total.example.visual,
+                    total.example.shader.c_str(), total.firstView, total.example.x, total.example.y,
+                    total.example.distance, total.example.triangle);
+            }
+        }
+        return 0;
+    }
     if (arguments.findBlack)
     {
         // Diagnostic: which surfaces draw pure black (0,0,0) pixels in the

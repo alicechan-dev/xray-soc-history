@@ -106,6 +106,9 @@ Game-Invisible Geometry (on, saved in `wxConfig`) hides HOM occluders and
 surfaces whose xrLC shader is not rendered, which the game never draws;
 clicks then pass through them. See
 [Material fidelity](wx-editor-material-fidelity.md#surfaces-the-game-never-draws-xrlc-flrendering).
+View > Show Compiled Game Level (on, saved in `wxConfig`) draws the geometry
+that exists only in the level's compiled game data; see
+[Compiled game level](wx-editor-compiled-level.md).
 View > Material Inspector opens the read-only material pane. None of these changes the
 document or its history. See
 [Material color space](wx-editor-material-color-space.md),

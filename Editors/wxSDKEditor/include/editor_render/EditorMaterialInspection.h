@@ -51,6 +51,9 @@ struct EditorMaterialInspection
     std::string assetId;
     std::string sourceFile;
     bool libraryEntry = false;
+    // Where an asset without a library entry comes from ("compiled game
+    // level", "game model"); empty for Object Library assets.
+    std::string sourceNote;
     std::string geometryStatus;
     std::size_t meshes = 0;
     std::size_t triangles = 0;

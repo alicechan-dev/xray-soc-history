@@ -11,6 +11,8 @@ set(XR_WX_SDK_EDITOR_MODEL_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_assets/EditorObjectLibraryResolver.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_assets/EditorStaticMeshDecoder.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_assets/EditorOgfModel.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_assets/EditorCompiledLevel.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_render/EditorCompiledLevelBuilder.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_assets/EditorHistoricalMaterial.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_assets/EditorHistoricalTexture.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/editor_assets/EditorDdsTexture.cpp"
@@ -96,6 +98,8 @@ set(XR_WX_SDK_EDITOR_MODEL_HEADERS
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_assets/EditorObjectLibraryResolver.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_assets/EditorStaticMeshDecoder.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_assets/EditorOgfModel.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_assets/EditorCompiledLevel.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_render/EditorCompiledLevelBuilder.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_assets/EditorHistoricalMaterial.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_assets/EditorHistoricalTexture.h"
   "${CMAKE_CURRENT_SOURCE_DIR}/include/editor_assets/EditorDdsTexture.h"
@@ -293,4 +297,9 @@ if(MSVC)
   # The historical root removes /EHsc for runtime compatibility. wxWidgets is
   # built with standard C++ exceptions and RTTI, so restore them locally.
   target_compile_options(wxSDKEditor PRIVATE /W4 /permissive- /EHsc /GR)
+  # A 32-bit build may use 4 GB of address space on 64-bit Windows: a level's
+  # decoded geometry, textures and the compiled-level layer do not fit in 2 GB.
+  if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+    target_link_options(wxSDKEditor PRIVATE /LARGEADDRESSAWARE)
+  endif()
 endif()

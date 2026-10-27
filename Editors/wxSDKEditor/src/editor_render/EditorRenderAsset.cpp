@@ -21,3 +21,14 @@ std::string EditorGameModelAssetId(std::string_view visualName)
             character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character));
     return id;
 }
+
+std::string EditorCompiledLevelAssetId(std::string_view sceneName, std::string_view partLabel)
+{
+    std::string id = "compiled:";
+    for (char character : sceneName)
+        id.push_back(character >= 'A' && character <= 'Z' ? static_cast<char>(character - 'A' + 'a') :
+            character);
+    id += '/';
+    id += partLabel;
+    return id;
+}

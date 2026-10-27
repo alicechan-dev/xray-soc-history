@@ -22,6 +22,9 @@ public:
     // selected slot is kept while the asset stays the same.
     void SetInspection(EditorMaterialInspection inspection, const std::string& origin);
     void ShowPlaceholder(const wxString& text);
+    // Selects the surface slot `index` of the shown asset (a clicked surface).
+    void SelectSlot(std::size_t index);
+    const std::string& AssetId() const { return inspection_.assetId; }
 
 private:
     void ShowSlot();

@@ -153,6 +153,7 @@ enum
     ,IdMaterialDebugNormalRgb
     ,IdMaterialDebugShadowFactor
     ,IdToggleHomOccluders
+    ,IdToggleCompiledLevel
 };
 
 const char* SceneTreePane = "scene_tree";
@@ -175,6 +176,7 @@ const char* StudioSpecularKey = "/viewport/studio_specular";
 const char* KeyLightFollowsCameraKey = "/viewport/key_light_follows_camera";
 const char* LightingRigKey = "/viewport/lighting_rig";
 const char* GameInvisibleKey = "/viewport/show_game_invisible";
+const char* CompiledLevelKey = "/viewport/show_compiled_level";
 const char* LightAzimuthKey = "/viewport/light_azimuth";
 const char* LightElevationKey = "/viewport/light_elevation";
 const char* AmbientStrengthKey = "/viewport/ambient_strength";
@@ -287,6 +289,7 @@ void wxSDKEditorFrame::CreateMenus()
         "&Depth Test Runtime Markers");
     viewMenu->AppendCheckItem(IdToggleObjectBounds, "Object &Bounds");
     viewMenu->AppendCheckItem(IdToggleHomOccluders, "Show &Game-Invisible Geometry");
+    viewMenu->AppendCheckItem(IdToggleCompiledLevel, "Show &Compiled Game Level");
     viewMenu->AppendCheckItem(IdToggleRenderAssetDiagnostics,
         "Render Asset &Diagnostics");
     viewMenu->AppendCheckItem(IdToggleRealMeshWireframe,
@@ -601,6 +604,20 @@ void wxSDKEditorFrame::CreateMenus()
     Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
         event.Check(viewport_->IsGameInvisibleVisible());
     },IdToggleHomOccluders);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        // Geometry that exists only in gamedata\levels\<level>\level (no
+        // source object covers it); the build-1935 editor never read that
+        // file.  Saved in wxConfig.
+        viewport_->SetCompiledLevelVisible(!viewport_->IsCompiledLevelVisible());
+        wxConfig config("wxSDKEditor");
+        config.Write(CompiledLevelKey,viewport_->IsCompiledLevelVisible());config.Flush();
+        SetStatusText(viewport_->IsCompiledLevelVisible() ?
+            wxString("Compiled game level shown where the scene's own objects do not cover it") :
+            wxString("Compiled game level hidden: only the scene's own objects are drawn"));
+    },IdToggleCompiledLevel);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(viewport_->IsCompiledLevelVisible());
+    },IdToggleCompiledLevel);
     Bind(wxEVT_MENU,[this](wxCommandEvent&){
         viewport_->SetMipmapsEnabled(!viewport_->AreMipmapsEnabled());
         wxConfig config("wxSDKEditor");
@@ -954,6 +971,9 @@ void wxSDKEditorFrame::CreateWorkspace()
         bool gameInvisible=true;
         config.Read(GameInvisibleKey,&gameInvisible,true);
         viewport_->SetGameInvisibleVisible(gameInvisible);
+        bool compiledLevel=true;
+        config.Read(CompiledLevelKey,&compiledLevel,true);
+        viewport_->SetCompiledLevelVisible(compiledLevel);
         long rig=static_cast<long>(EditorLightingRig::Studio);
         config.Read(LightingRigKey,&rig,rig);
         if(rig==static_cast<long>(EditorLightingRig::LibraryPreview)&&!viewport_->IsUnlit())
@@ -974,7 +994,26 @@ void wxSDKEditorFrame::CreateWorkspace()
     }
     viewport_->SetGameDataRoot(&gameDataRoot_);
     viewport_->SetSelectionHandler([this](const std::string& logicalPath) {
-        treePresenter_->SelectLogicalPath(logicalPath);
+        const EditorStaticMeshPickResult pick = viewport_->LastMeshPick();
+        const bool picked = pick.hit && pick.logicalPath == logicalPath;
+        if (picked && logicalPath.rfind("compiled:", 0) == 0)
+        {
+            treePresenter_->SelectCompiledLevel(logicalPath, pick.meshIndex);
+            sceneInspector_->SelectCompiledPart(logicalPath);
+        }
+        else
+            treePresenter_->SelectLogicalPath(logicalPath);
+        // The Material Inspector shows the clicked surface.
+        const EditorStaticAssetGeometry* geometry =
+            picked ? treePresenter_->GeometryCache().Find(pick.assetId) : nullptr;
+        if (geometry && pick.meshIndex < geometry->meshes.size() &&
+            pick.triangleIndex < geometry->meshes[pick.meshIndex].faceSurfaces.size())
+        {
+            RefreshMaterialInspector(true);
+            if (materialInspector_->AssetId() == pick.assetId)
+                materialInspector_->SelectSlot(
+                    geometry->meshes[pick.meshIndex].faceSurfaces[pick.triangleIndex]);
+        }
     });
     propertyPanel_ = new wxPropertyPanel(this);
     propertyPanel_->ShowPlaceholder("Properties placeholder");
@@ -1241,6 +1280,7 @@ void wxSDKEditorFrame::OnOpenHistoricalScene(wxCommandEvent&)
         ", bodies_unsupported=" +
         std::to_string(historicalDocument_.GetUnsupportedBodyCount()) +
         ", spawn_models=" + std::to_string(treePresenter_->GameModelCount()) +
+        (treePresenter_->CompiledLevelBusy() ? ", compiled_level=building" : "") +
         ", diagnostics=" + std::to_string(source.diagnostics.size()) + ".";
     output_->AppendText("\n" + wxString::FromUTF8(summary) + "\n");
     SetStatusText(summary);
@@ -1699,9 +1739,37 @@ void wxSDKEditorFrame::OnBackgroundTimer(wxTimerEvent&)
                 wxString::FromUTF8(reason) + "\n");
         }
     }
+    if (treePresenter_)
+    {
+        const std::string compiled = treePresenter_->PollCompiledLevel();
+        if (!compiled.empty())
+        {
+            output_->AppendText("\n" + wxString::FromUTF8(compiled) + "\n");
+            SetStatusText(wxString::FromUTF8(compiled));
+            ShowCompiledLevelParts();
+        }
+    }
     UpdateBackgroundStatus();
     ReportNewStartupTimings();
     RefreshMaterialInspector(false);
+}
+
+void wxSDKEditorFrame::ShowCompiledLevelParts()
+{
+    // The Scene Inspector's "Compiled Game Level" branch: one row per part.
+    std::vector<wxSceneInspector::CompiledPart> rows;
+    for (const EditorRenderObjectAsset* asset : treePresenter_->RenderAssets().CompiledLevelParts())
+    {
+        if (!asset->compiledPart) continue;
+        wxSceneInspector::CompiledPart row;
+        row.assetId = asset->assetId;
+        row.label = asset->compiledPart->label;
+        row.triangles = asset->compiledPart->triangles;
+        row.properties = BuildEditorCompiledLevelPartProperties(*asset->compiledPart, asset->assetId,
+            treePresenter_->CompiledLevelFile());
+        rows.push_back(std::move(row));
+    }
+    sceneInspector_->SetCompiledParts(treePresenter_->CompiledLevelFile().string(), std::move(rows));
 }
 
 void wxSDKEditorFrame::RefreshMaterialInspector(bool force)
@@ -1737,9 +1805,17 @@ void wxSDKEditorFrame::RefreshMaterialInspector(bool force)
         return;
     }
     const auto entries = treePresenter_->ObjectLibrary().Find(assetId);
-    materialInspector_->SetInspection(InspectEditorMaterials(assetId,
+    EditorMaterialInspection inspection = InspectEditorMaterials(assetId,
         entries.empty() ? nullptr : entries.front(), geometry, &gameDataRoot_,
-        &viewport_->TextureWorkingSet()), origin);
+        &viewport_->TextureWorkingSet());
+    if (const EditorRenderObjectAsset* asset = treePresenter_->RenderAssets().Find(assetId))
+    {
+        if (asset->source == EditorRenderAssetSource::CompiledLevel)
+            inspection.sourceNote = "compiled game level: read-only, no source object in this SDK";
+        else if (asset->source == EditorRenderAssetSource::GameModel)
+            inspection.sourceNote = "game model from gamedata\\meshes, no .object";
+    }
+    materialInspector_->SetInspection(std::move(inspection), origin);
 }
 
 void wxSDKEditorFrame::OnObjectLibrarySummary(wxCommandEvent&)
