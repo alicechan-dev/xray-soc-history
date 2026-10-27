@@ -14,6 +14,7 @@
 // merged late-pass runs and compares the pixels (they must be identical).
 
 #include "editor_assets/EditorGameDataRoot.h"
+#include "editor_assets/EditorOgfModel.h"
 #include "editor_assets/EditorObjectLibraryLoader.h"
 #include "editor_render/EditorFrameStatistics.h"
 #include "editor_render/EditorRenderAssetRegistry.h"
@@ -203,7 +204,19 @@ int main(int argc, char** argv)
     { std::cerr << "Object Library load failed: " << reason << '\n'; return 4; }
     EditorRenderGeometryCache cache;
     cache.Bind(library.Root(), &registry);
-    const EditorRenderScene scene = BuildHistoricalRenderScene(document, registry);
+    // Spawn points draw their game models from <game data>\meshes, as in the editor.
+    std::size_t gameModels = 0;
+    const auto modelsStarted = Clock::now();
+    if (!arguments.gameData.empty())
+        gameModels = registry.SetGameModels(std::filesystem::path(arguments.gameData) / "meshes",
+            CollectEditorSpawnVisualNames(document));
+    const double modelMilliseconds = Milliseconds(modelsStarted, Clock::now());
+    EditorRenderScene scene = BuildHistoricalRenderScene(document, registry);
+    std::size_t spawnModelInstances = 0;
+    for (const auto& instance : scene.Instances())
+        spawnModelInstances += instance.assetId.rfind("ogf:", 0) == 0 ? 1u : 0u;
+    std::printf("Spawn point game models: %zu registered, %zu instances (%.1f ms)\n", gameModels,
+        spawnModelInstances, modelMilliseconds);
     EditorRenderAssetWorkingSet workingSet;
     workingSet.Rebuild(scene, registry);
     const double loadMilliseconds = Milliseconds(loadStarted, Clock::now());

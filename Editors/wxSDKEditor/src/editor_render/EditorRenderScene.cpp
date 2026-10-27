@@ -7,6 +7,8 @@
 #include "editor_render/EditorRenderAssetRegistry.h"
 #include "editor_scene/EditorHistoricalSceneDocument.h"
 
+#include <algorithm>
+
 namespace
 {
 void AddNode(const EditorTreeNode& node, const EditorRenderAssetRegistry& registry,
@@ -61,6 +63,21 @@ EditorRenderScene BuildHistoricalRenderScene(
                 }
             }
         }
+        else if (object.bodyDecode.hasSpawnPoint && object.bodyDecode.spawnPoint.hasVisualCandidate)
+        {
+            // CSpawnPoint::CLE_Visual draws the entity's game model at the
+            // spawn transform; only registered models (EditorRenderAsset-
+            // Registry::SetGameModels) count.
+            const std::string id =
+                EditorGameModelAssetId(object.bodyDecode.spawnPoint.visualCandidate);
+            if (const EditorRenderObjectAsset* asset = registry.Find(id))
+            {
+                instance.assetId = id;
+                instance.objectBounds = asset->bounds;
+                instance.readiness = asset->readiness;
+                instance.fallback = !asset->bounds.valid;
+            }
+        }
         scene.Add(std::move(instance));
     }
     return scene;
@@ -84,4 +101,16 @@ EditorRenderScene HideEditorHomOccluders(const EditorRenderScene& scene,
     }
     if (hidden) *hidden = count;
     return result;
+}
+
+std::vector<std::string> CollectEditorSpawnVisualNames(const EditorHistoricalSceneDocument& document)
+{
+    std::vector<std::string> names;
+    for (const EditorHistoricalSceneObjectData& object : document.Objects())
+        if (object.transformConfirmed && object.bodyDecode.hasSpawnPoint &&
+            object.bodyDecode.spawnPoint.hasVisualCandidate)
+            names.push_back(object.bodyDecode.spawnPoint.visualCandidate);
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return names;
 }

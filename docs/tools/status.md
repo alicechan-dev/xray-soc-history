@@ -54,6 +54,10 @@ The material-fidelity stage then did the following:
   `l01_escape`, the objects under two thirds of the compiled level's
   matching geometry). See
   [Transforms](wx-editor-transforms.md#rotation-convention).
+* Draws spawn points' game models (`gamedata\meshes\*.ogf`) as
+  `CSpawnPoint::CLE_Visual` did: 132 models, 577 placements in `l01_escape`.
+  Creatures stand in their bind pose (approximate). See
+  [Spawn points](wx-editor-historical-spawn-point.md#game-models).
 
 All 8,625 production surfaces resolve: fidelity Exact 8,483, Approximate
 122, Partial 20, Unsupported 0. Frames with shadows got about 0.2 ms

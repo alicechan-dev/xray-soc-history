@@ -1240,6 +1240,7 @@ void wxSDKEditorFrame::OnOpenHistoricalScene(wxCommandEvent&)
         std::to_string(source.decompressionFailureCount) +
         ", bodies_unsupported=" +
         std::to_string(historicalDocument_.GetUnsupportedBodyCount()) +
+        ", spawn_models=" + std::to_string(treePresenter_->GameModelCount()) +
         ", diagnostics=" + std::to_string(source.diagnostics.size()) + ".";
     output_->AppendText("\n" + wxString::FromUTF8(summary) + "\n");
     SetStatusText(summary);
@@ -1404,6 +1405,9 @@ bool wxSDKEditorFrame::ConfigureGameDataRoot(const std::filesystem::path& select
     output_->AppendText(wxString::Format("\nGame-data root %s: %s (%.1f ms)\n",
         wxString(selected.wstring()), wxString::FromUTF8(report.Summary()), milliseconds));
     objectLibraryBrowser_->RefreshDetails();
+    // Spawn points draw their game models from <root>\meshes.
+    if (treePresenter_) treePresenter_->SetGameDataRoot(report.Usable() ? report.gameDataRoot :
+        std::filesystem::path());
     viewport_->Refresh(false);
     if (!report.Usable())
     {
@@ -1425,6 +1429,7 @@ bool wxSDKEditorFrame::ConfigureGameDataRoot(const std::filesystem::path& select
 void wxSDKEditorFrame::ClearGameDataRoot()
 {
     gameDataRoot_.Clear();
+    if (treePresenter_) treePresenter_->SetGameDataRoot({});
     wxConfig config("wxSDKEditor");
     config.DeleteEntry(GameDataRootKey);
     config.Flush();

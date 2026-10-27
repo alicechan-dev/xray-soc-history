@@ -1,4 +1,5 @@
 #include "editor_scene/EditorHistoricalObjectBodyDecoder.h"
+#include "editor_scene/objects/EditorHistoricalSpawnPacket.h"
 
 #include <cstdint>
 #include <cstring>
@@ -158,7 +159,52 @@ Bytes FuzzyPayload(std::uint8_t shape = 0, std::int16_t pointCount = 1)
     return fuzzy;
 }
 
-Bytes SpawnEntityBody(bool attachment = false)
+// A runtime spawn packet laid out as build-1935 CSE_Abstract::Spawn_Write and
+// CSE_ALifeObject::STATE_Write write it for `version`, with `visual` as the
+// string after the object state.  The state size counts its own two bytes
+// unless `stateSizeCountsItself` is false (the mistake the reader must not
+// make).
+Bytes SpawnPacket(std::uint16_t version, const char* visual, bool trailingState = true,
+    bool stateSizeCountsItself = true)
+{
+    Bytes packet;
+    U16(packet, 1);  // M_SPAWN
+    CString(packet, "trader");
+    CString(packet, "escape_trader");
+    packet.push_back(0);  // s_gameid
+    packet.push_back(0);  // s_RP
+    Float(packet, -252.5f); Float(packet, -10.0f); Float(packet, -133.0f);
+    Float(packet, 0.0f); Float(packet, 1.5f); Float(packet, 0.0f);
+    U16(packet, 0); U16(packet, 0xffff); U16(packet, 0xffff); U16(packet, 0xffff);
+    U16(packet, 0x21);  // M_SPAWN_VERSION | M_SPAWN_OBJECT_LOCAL
+    U16(packet, version);
+    if (version > 69) U16(packet, 3);
+    if (version > 70) packet.insert(packet.end(), {2, 7, 7});  // client data
+    if (version > 79) U16(packet, 12);
+    if (version > 82) Float(packet, 1.0f);
+    Bytes state;
+    if (version > 24) { if (version < 83) Float(state, 1.0f); }
+    else state.push_back(1);
+    if (version < 83) U32(state, 0);
+    if (version < 4) U16(state, 0);
+    U16(state, 0xffff);
+    Float(state, 0.0f);
+    if (version >= 4) U32(state, 1);
+    if (version >= 8) U32(state, 0xffffffff);
+    if (version > 22 && version <= 79) U16(state, 12);
+    if (version > 23) CString(state, "group");
+    if (version > 49) U32(state, 0);
+    if (version > 57) CString(state, "[logic]");
+    if (version > 61) U32(state, 0x12345678);
+    CString(state, visual);
+    if (trailingState) U32(state, 0xdeadbeef);  // the entity's own state
+    U16(packet, static_cast<std::uint16_t>(state.size() + (stateSizeCountsItself ? 2 : 0)));
+    Append(packet, state);
+    U16(packet, 2);  // UPDATE block size
+    return packet;
+}
+
+Bytes SpawnEntityBody(bool attachment = false, const Bytes& runtimePacket = {1, 2, 3, 4, 5})
 {
     Bytes body;
     Append(body, Chunk(0xe411, {0x14, 0x00}));
@@ -166,8 +212,8 @@ Bytes SpawnEntityBody(bool attachment = false)
     CString(reference, "stalker");
     Append(body, Chunk(0xe419, reference));
     Bytes packet;
-    U32(packet, 5);
-    packet.insert(packet.end(), {1, 2, 3, 4, 5});
+    U32(packet, static_cast<std::uint32_t>(runtimePacket.size()));
+    Append(packet, runtimePacket);
     Append(body, Chunk(0xe420, packet));
     if (attachment)
         Append(body, Chunk(0xe421, {9, 8, 7}));
@@ -393,6 +439,68 @@ int RunEditorHistoricalObjectBodyDecoderTests()
             "spawn-body/0x0000E419" &&
         spawnEntity.spawnPoint.runtimePacketProvenance.chunkId == 0xe420,
         "spawn-point field provenance retains offsets and chunk paths");
+    check(!spawnEntity.spawnPoint.hasVisualCandidate && spawnEntity.spawnPoint.packetVersion == 0,
+        "an unreadable runtime packet leaves no model candidate");
+
+    for (const std::uint16_t version : {std::uint16_t(20), std::uint16_t(60), std::uint16_t(66),
+             std::uint16_t(85)})
+    {
+        const Bytes bytes = SpawnPacket(version, "actors\\trader");
+        EditorHistoricalSpawnPacket packet;
+        std::string reason;
+        check(ReadEditorHistoricalSpawnPacket(bytes.data(), bytes.size(), packet, &reason) &&
+            packet.section == "trader" && packet.name == "escape_trader" &&
+            packet.position[0] == -252.5f && packet.angle[1] == 1.5f && packet.version == version &&
+            packet.groupControl == (version > 23 ? "group" : "") &&
+            packet.customData == (version > 57 ? "[logic]" : "") &&
+            packet.hasVisualCandidate && packet.visualCandidate == "actors\\trader",
+            "spawn packet header and object state follow the packet version");
+    }
+    {
+        EditorHistoricalSpawnPacket packet;
+        const Bytes noVisual = SpawnPacket(66, "");
+        check(ReadEditorHistoricalSpawnPacket(noVisual.data(), noVisual.size(), packet) &&
+            !packet.hasVisualCandidate, "an empty model name is no candidate");
+        // The state block ends at the model name: only a size that counts its
+        // own two bytes reaches the name's terminator.
+        const Bytes exact = SpawnPacket(66, "actors\\trader", false);
+        check(ReadEditorHistoricalSpawnPacket(exact.data(), exact.size(), packet) &&
+            packet.hasVisualCandidate, "the state size counts its own two bytes");
+        const Bytes shortState = SpawnPacket(66, "actors\\trader", false, false);
+        check(ReadEditorHistoricalSpawnPacket(shortState.data(), shortState.size(), packet) &&
+            !packet.hasVisualCandidate, "the model name never runs past the state block");
+
+        Bytes notSpawn = SpawnPacket(66, "actors\\trader");
+        notSpawn[0] = 2;
+        Bytes noVersion = SpawnPacket(66, "actors\\trader");
+        const std::size_t flagsAt = 2 + 7 + 14 + 2 + 24 + 8;
+        noVersion[flagsAt] = 0x01;
+        Bytes truncatedHeader = SpawnPacket(85, "actors\\trader");
+        truncatedHeader.resize(30);
+        Bytes truncatedState = SpawnPacket(66, "actors\\trader");
+        const std::size_t sizeAt = flagsAt + 4;
+        truncatedState[sizeAt] = 6;  // the state ends inside the object fields
+        truncatedState[sizeAt + 1] = 0;
+        Bytes overrunState = SpawnPacket(66, "actors\\trader");
+        overrunState[sizeAt + 1] = 0x7f;
+        std::string reason;
+        check(!ReadEditorHistoricalSpawnPacket(notSpawn.data(), notSpawn.size(), packet, &reason) &&
+            !reason.empty() &&
+            !ReadEditorHistoricalSpawnPacket(noVersion.data(), noVersion.size(), packet) &&
+            !ReadEditorHistoricalSpawnPacket(truncatedHeader.data(), truncatedHeader.size(), packet) &&
+            !ReadEditorHistoricalSpawnPacket(truncatedState.data(), truncatedState.size(), packet) &&
+            !ReadEditorHistoricalSpawnPacket(overrunState.data(), overrunState.size(), packet) &&
+            !packet.hasVisualCandidate,
+            "malformed spawn packets are refused");
+    }
+    const EditorHistoricalObjectBodyDecodeResult modelSpawn =
+        DecodeHistoricalObjectBody(6, SpawnEntityBody(false, SpawnPacket(66, "actors\\trader")), 0, "body");
+    check(modelSpawn.status == EditorHistoricalObjectDecodeStatus::Partial &&
+        modelSpawn.spawnPoint.hasRuntimePacket && modelSpawn.spawnPoint.packetVersion == 66 &&
+        modelSpawn.spawnPoint.hasVisualCandidate &&
+        modelSpawn.spawnPoint.visualCandidate == "actors\\trader" &&
+        modelSpawn.unsupportedChunks.size() == 1,
+        "the spawn-point decoder reads the model candidate and keeps the packet opaque");
 
     Bytes fullSpawn = SpawnEntityBody(true);
     Bytes spawnFlags;

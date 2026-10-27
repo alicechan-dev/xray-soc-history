@@ -312,6 +312,21 @@ int RunEditorHistoricalSceneDocumentTests()
             "opaque, 128 bytes" &&
         spawnProperties.Find("spawn.entity_reference")->readOnly,
         "spawn-point fields and opaque summary appear read-only");
+    check(spawnProperties.Find("spawn.model") &&
+        spawnProperties.Find("spawn.model")->value == "none read from the packet",
+        "a spawn point without a model candidate says so");
+    {
+        EditorHistoricalSceneObjectData withModel = spawnDocument.Objects()[0];
+        withModel.bodyDecode.spawnPoint.hasVisualCandidate = true;
+        withModel.bodyDecode.spawnPoint.visualCandidate = "actors\\trader";
+        withModel.bodyDecode.spawnPoint.packetVersion = 66;
+        const EditorPropertySet modelProperties = BuildHistoricalSceneObjectPropertySet(withModel);
+        check(modelProperties.Find("spawn.model") &&
+            modelProperties.Find("spawn.model")->value ==
+                "meshes\\actors\\trader.ogf (packet version 66)" &&
+            modelProperties.Find("spawn.model")->readOnly,
+            "a spawn point names the game model read from its packet");
+    }
     const EditorPreviewScene spawnPreview = BuildHistoricalScenePreview(
         spawnDocument, spawnDocument.Objects()[0].stableRecordId);
     check(spawnPreview.GetObjects().size() == 2 &&

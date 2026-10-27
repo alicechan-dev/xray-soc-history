@@ -1,5 +1,7 @@
 #include "editor_assets/EditorStaticMeshDecoder.h"
 
+#include "editor_assets/EditorOgfModel.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -235,6 +237,35 @@ EditorStaticGeometryDecodeStatus EditorStaticMeshDecoder::Decode(
     const EditorRenderObjectAsset& asset,
     EditorStaticAssetGeometry& geometry, std::string* reason) const
 {
+    if (asset.source == EditorRenderAssetSource::GameModel)
+    {
+        // A spawn point's game model, under the game-data meshes folder.
+        std::error_code error;
+        const auto root = std::filesystem::weakly_canonical(asset.sourceRoot, error);
+        const auto source = std::filesystem::weakly_canonical(
+            root / std::filesystem::path(asset.sourceRelativeFile), error);
+        if (error || root.empty() || !IsInside(root, source) ||
+            !std::filesystem::is_regular_file(source, error))
+            return Fail(EditorStaticGeometryDecodeStatus::Malformed,
+                "Game model escapes or is absent from the meshes folder.", reason);
+        const auto fileSize = std::filesystem::file_size(source, error);
+        if (error || fileSize > limits_.maximumFileSize)
+            return Fail(EditorStaticGeometryDecodeStatus::Malformed,
+                "Game model exceeds the configured file-size limit.", reason);
+        std::vector<std::uint8_t> bytes(static_cast<std::size_t>(fileSize));
+        std::ifstream stream(source, std::ios::binary);
+        if (!stream.read(reinterpret_cast<char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size())))
+            return Fail(EditorStaticGeometryDecodeStatus::Malformed,
+                "Game model could not be read.", reason);
+        EditorStaticAssetGeometry candidate;
+        candidate.assetId = asset.assetId;
+        candidate.sourceRelativeFile = asset.sourceRelativeFile;
+        const EditorStaticGeometryDecodeStatus status =
+            DecodeEditorOgfModel(bytes.data(), bytes.size(), candidate, reason);
+        if (status == EditorStaticGeometryDecodeStatus::Decoded) geometry = std::move(candidate);
+        return status;
+    }
     if (asset.objectKind != EditorObjectKind::Static ||
         asset.readiness != EditorRenderAssetReadiness::StaticGeometryDecodeCandidate)
         return Fail(EditorStaticGeometryDecodeStatus::Unsupported,

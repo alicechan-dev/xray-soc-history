@@ -1,6 +1,11 @@
 #include "editor_render/EditorRenderAssetRegistry.h"
 
+#include "editor_assets/EditorOgfModel.h"
+
+#include <algorithm>
+#include <fstream>
 #include <limits>
+#include <set>
 
 bool EditorRenderAssetRegistry::Build(const EditorObjectLibrary& library,
     std::string* reason)
@@ -63,4 +68,68 @@ EditorRenderAssetStatistics EditorRenderAssetRegistry::Statistics() const
         case EditorRenderAssetReadiness::SkeletalDeferred:++s.skeletalDeferred;break;
         case EditorRenderAssetReadiness::Malformed:++s.malformed;break;default:++s.unsupported;break;}}
     return s;
+}
+
+std::size_t EditorRenderAssetRegistry::SetGameModels(const std::filesystem::path& meshesRoot,
+    const std::vector<std::string>& visualNames)
+{
+    std::vector<EditorRenderObjectAsset> models;
+    std::error_code error;
+    const std::filesystem::path root = meshesRoot.empty() ? std::filesystem::path() :
+        std::filesystem::weakly_canonical(meshesRoot, error);
+    if (!root.empty() && !error && std::filesystem::is_directory(root, error))
+    {
+        std::set<std::string> seen;
+        for (const std::string& name : visualNames)
+        {
+            const std::string id = EditorGameModelAssetId(name);
+            if (name.empty() || !seen.insert(id).second) continue;
+            // A relative name under the meshes folder; never a path out of it.
+            const std::filesystem::path relative = std::filesystem::path(name + ".ogf");
+            if (relative.is_absolute() || relative.has_root_name() ||
+                name.find("..") != std::string::npos) continue;
+            const std::filesystem::path file =
+                std::filesystem::weakly_canonical(root / relative, error);
+            const std::filesystem::path inside = file.lexically_relative(root);
+            if (error || inside.empty() || *inside.begin() == ".." ||
+                !std::filesystem::is_regular_file(file, error)) continue;
+            const auto size = std::filesystem::file_size(file, error);
+            if (error || size > 32u * 1024u * 1024u) continue;
+            std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+            std::ifstream stream(file, std::ios::binary);
+            if (!stream.read(reinterpret_cast<char*>(bytes.data()),
+                    static_cast<std::streamsize>(bytes.size()))) continue;
+            EditorOgfSummary summary;
+            if (!ReadEditorOgfSummary(bytes.data(), bytes.size(), summary) || !summary.bounds.valid)
+                continue;
+            EditorRenderObjectAsset asset;
+            asset.assetId = id;
+            asset.objectKind = EditorObjectKind::Static;  // drawn at its bind pose
+            asset.source = EditorRenderAssetSource::GameModel;
+            asset.sourceRoot = root;
+            asset.sourceRelativeFile = relative.generic_string();
+            asset.readiness = EditorRenderAssetReadiness::StaticGeometryDecodeCandidate;
+            asset.bounds = summary.bounds;
+            asset.meshCount = asset.surfaceCount = summary.children;
+            asset.totalVertices = summary.vertices;
+            asset.totalTriangles = summary.triangles;
+            models.push_back(std::move(asset));
+        }
+    }
+    std::vector<std::string> before, after;
+    for (const auto& asset : assets_)
+        if (asset.source == EditorRenderAssetSource::GameModel)
+            before.push_back(asset.assetId + "|" + asset.sourceRoot.string());
+    for (const auto& asset : models) after.push_back(asset.assetId + "|" + asset.sourceRoot.string());
+    std::sort(before.begin(), before.end());
+    std::sort(after.begin(), after.end());
+    if (before == after) return models.size();
+    assets_.erase(std::remove_if(assets_.begin(), assets_.end(), [](const EditorRenderObjectAsset& a)
+        { return a.source == EditorRenderAssetSource::GameModel; }), assets_.end());
+    // "ogf:" IDs never collide with Object Library IDs.
+    for (auto& asset : models) assets_.push_back(std::move(asset));
+    index_.clear();
+    for (std::size_t i = 0; i < assets_.size(); ++i) index_[assets_[i].assetId] = i;
+    ++generation_;
+    return after.size();
 }

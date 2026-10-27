@@ -55,6 +55,10 @@ EditorRenderScene BuildHistoricalRenderScene(
     const EditorRenderAssetRegistry& registry,
     const std::string& selectedStableId = {});
 
+// Distinct model-name candidates of the document's spawn points, for
+// EditorRenderAssetRegistry::SetGameModels.
+std::vector<std::string> CollectEditorSpawnVisualNames(const EditorHistoricalSceneDocument& document);
+
 // View > Show Game-Invisible Geometry off: a copy of `scene` whose instances of eoHOM
 // assets are not visible (not drawn, decoded or picked).  The game never
 // draws them; the build-1935 editor always did.  `hidden` receives how many

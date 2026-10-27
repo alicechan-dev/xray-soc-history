@@ -103,6 +103,10 @@ public:
     EditorRenderAssetStatistics RenderAssetStatistics() const
     { return renderAssets_.Statistics(); }
     EditorRenderAssetRegistry& RenderAssets() { return renderAssets_; }
+    // The game-data root whose meshes folder holds spawn point models; empty
+    // clears them.  Re-registers the open scene's models.
+    void SetGameDataRoot(const std::filesystem::path& gameDataRoot);
+    std::size_t GameModelCount() const { return gameModels_; }
     EditorRenderGeometryCache& GeometryCache() { return geometryCache_; }
     const EditorAssetCatalog& AssetCatalog() const { return assetCatalog_; }
     const EditorAssetDescriptor* SelectedAsset() const;
@@ -148,6 +152,10 @@ private:
     EditorAssetSelectionModel assetSelection_;
     EditorObjectLibrary objectLibrary_;
     EditorRenderAssetRegistry renderAssets_;
+    std::filesystem::path gameMeshesRoot_;
+    std::size_t gameModels_ = 0;
+    // Registers the open historical scene's spawn point models.
+    void RefreshGameModels();
     EditorRenderGeometryCache geometryCache_;
 };
 

@@ -1,4 +1,5 @@
 #include "editor_assets/EditorObjectLibraryLoader.h"
+#include "editor_assets/EditorOgfModel.h"
 #include "editor_assets/EditorStaticMeshDecoder.h"
 #include "editor_model/EditorTreeModel.h"
 #include "editor_model/EditorTreeSnapshot.h"
@@ -11,6 +12,7 @@
 #include "editor_render/EditorSolidShading.h"
 #include "editor_render/EditorStaticMeshPicking.h"
 #include "editor_render/EditorRenderScene.h"
+#include "editor_scene/EditorHistoricalSceneDocument.h"
 #include "editor_render/EditorSoftwareWireframeRenderer.h"
 #include "editor_view/EditorCameraFraming.h"
 #include "editor_view/EditorViewportController.h"
@@ -75,6 +77,179 @@ EditorRenderInstance Instance(const EditorRenderObjectAsset& asset)
     instance.readiness = asset.readiness;
     instance.fallback = false;
     return instance;
+}
+
+EditorStaticGeometryDecodeStatus DecodeOgf(const Bytes& bytes, EditorStaticAssetGeometry& geometry,
+    std::string* reason = nullptr)
+{
+    return DecodeEditorOgfModel(bytes.data(), bytes.size(), geometry, reason);
+}
+
+// Spawn-point game models (gamedata\meshes\*.ogf): decoding, the registry's
+// path guard and the historical scene placement.  `registry` already holds
+// Object Library assets, which must survive.
+int RunGameModelTests(const std::filesystem::path& root, EditorRenderAssetRegistry& registry)
+{
+    using editor_test_objects::OgfChildSpec;
+    using editor_test_objects::BuildOgfModel;
+    int failures = 0;
+    OgfChildSpec body;
+    body.texture = "act\\act_trader";
+    body.shader = "models\\model";
+    body.positions = {{0.0f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f}, {1.0f, 0.0f, 0.0f}};
+    body.uvs = {{0.0f, 1.0f}, {0.0f, 0.0f}, {1.0f, 1.0f}};
+    body.triangles = {{0, 1, 2}};
+    OgfChildSpec head;
+    head.texture = "act\\act_head";
+    head.shader = "models\\model_alpha";
+    head.positions = {{-1.0f, 2.0f, -1.0f}, {-1.0f, 3.0f, -1.0f}, {1.0f, 3.0f, 1.0f}, {1.0f, 2.0f, 1.0f}};
+    head.uvs = {{0.25f, 0.75f}, {0.25f, 0.25f}, {0.75f, 0.25f}, {0.75f, 0.75f}};
+    head.triangles = {{0, 1, 2}, {0, 2, 3}};
+    head.twoLink = true;
+    const Bytes model = BuildOgfModel({body, head});
+
+    EditorOgfSummary summary;
+    failures += Check(ReadEditorOgfSummary(model.data(), model.size(), summary) && summary.supported &&
+        summary.formatVersion == 4 && summary.type == 10 && summary.children == 2 &&
+        summary.vertices == 7 && summary.triangles == 3 && summary.bounds.valid &&
+        summary.bounds.minX == -1.0f && summary.bounds.maxY == 3.0f,
+        "OGF summary reads the header bounds and child counts");
+    EditorStaticAssetGeometry geometry;
+    std::string reason;
+    failures += Check(DecodeOgf(model, geometry, &reason) == EditorStaticGeometryDecodeStatus::Decoded &&
+        geometry.meshes.size() == 2 && geometry.surfaces.size() == 2 && geometry.totalTriangles == 3 &&
+        geometry.totalVertices == 7, "OGF children decode into one mesh each");
+    if (geometry.meshes.size() == 2 && geometry.surfaces.size() == 2)
+    {
+        const auto& first = geometry.meshes[0];
+        const auto& second = geometry.meshes[1];
+        failures += Check(geometry.surfaces[0].texture == "act\\act_trader" &&
+            geometry.surfaces[0].shader == "models\\model" &&
+            geometry.surfaces[1].texture == "act\\act_head" &&
+            geometry.surfaces[1].shader == "models\\model_alpha",
+            "each OGF child is a surface with its texture and engine shader");
+        failures += Check(first.buffer.positions.size() == 3 && first.buffer.positions[1].y == 2.0f &&
+            first.buffer.renderVertices[2].uv.u == 1.0f && first.buffer.renderVertices[2].uv.v == 1.0f &&
+            first.buffer.normals[0].y == 1.0f, "1-link vertices read P, N and UV");
+        failures += Check(second.buffer.positions.size() == 4 && second.buffer.positions[0].x == -1.0f &&
+            second.buffer.positions[2].z == 1.0f && second.buffer.renderVertices[1].uv.u == 0.25f &&
+            second.buffer.renderVertices[1].uv.v == 0.25f,
+            "2-link vertices skip the two bone indices and the weight");
+        failures += Check(first.buffer.triangles.size() == 1 && first.buffer.triangles[0].a == 0 &&
+            first.buffer.triangles[0].b == 1 && first.buffer.triangles[0].c == 2 &&
+            second.buffer.triangles.size() == 2 && second.buffer.triangles[1].c == 3 &&
+            first.faceSurfaces == std::vector<std::uint32_t>{0} &&
+            second.faceSurfaces == std::vector<std::uint32_t>{1, 1} &&
+            second.buffer.cornerUvs.size() == 6 && second.uvStatus == EditorMeshUvStatus::Available,
+            "OGF triangles keep their order, surface and corner UVs");
+    }
+    {
+        const Bytes animated = BuildOgfModel({body}, 3);
+        failures += Check(DecodeOgf(animated, geometry) == EditorStaticGeometryDecodeStatus::Decoded,
+            "MT_SKELETON_ANIM models decode at the bind pose");
+    }
+    {
+        Bytes truncated = model;
+        truncated.pop_back();
+        Bytes oldVersion = model;
+        oldVersion[8] = 3;  // OGF_HEADER format version
+        Bytes normal = model;
+        normal[9] = 0;      // MT_NORMAL
+        OgfChildSpec badIndex = body;
+        badIndex.triangles = {{0, 1, 3}};
+        Bytes compressed = model;
+        compressed[3] |= 0x80;  // CFS_CompressMark on OGF_HEADER
+        EditorStaticAssetGeometry untouched;
+        untouched.assetId = "keep";
+        failures += Check(DecodeOgf(truncated, untouched) == EditorStaticGeometryDecodeStatus::Malformed &&
+            DecodeOgf(oldVersion, untouched) == EditorStaticGeometryDecodeStatus::Malformed &&
+            DecodeOgf(normal, untouched) == EditorStaticGeometryDecodeStatus::Unsupported &&
+            DecodeOgf(BuildOgfModel({badIndex}), untouched) == EditorStaticGeometryDecodeStatus::Malformed &&
+            DecodeOgf(compressed, untouched) == EditorStaticGeometryDecodeStatus::Malformed &&
+            DecodeOgf(BuildOgfModel({}), untouched) == EditorStaticGeometryDecodeStatus::Malformed &&
+            untouched.assetId == "keep" && untouched.meshes.empty(),
+            "malformed or unsupported OGF files are refused without output");
+    }
+
+    // Registry: names under the meshes folder only, supported models only.
+    const auto meshes = root / "gamedata" / "meshes";
+    failures += Check(Write(meshes / "actors" / "trader.ogf", model) &&
+        Write(meshes / "broken.ogf", Bytes{1, 2, 3}) &&
+        Write(root / "gamedata" / "outside.ogf", model) &&
+        Write(root / "gamedata" / "meshes_extra" / "trader.ogf", model), "write game model fixtures");
+    const std::size_t generation = registry.Generation();
+    const std::size_t registered = registry.SetGameModels(meshes, {"Actors\\Trader", "actors\\trader",
+        "missing", "broken", "..\\outside", "..\\meshes_extra\\trader",
+        (root / "gamedata" / "outside").string(), ""});
+    const EditorRenderObjectAsset* trader = registry.Find(EditorGameModelAssetId("ACTORS\\trader"));
+    failures += Check(registered == 1 && trader && trader->source == EditorRenderAssetSource::GameModel &&
+        trader->assetId == "ogf:actors\\trader" && trader->bounds.valid && trader->totalTriangles == 3 &&
+        trader->readiness == EditorRenderAssetReadiness::StaticGeometryDecodeCandidate &&
+        registry.Find("triangle") && registry.Generation() != generation,
+        "registry adds supported game models and keeps Object Library assets");
+    failures += Check(!registry.Find(EditorGameModelAssetId("broken")) &&
+        !registry.Find(EditorGameModelAssetId("..\\outside")) &&
+        !registry.Find(EditorGameModelAssetId("..\\meshes_extra\\trader")),
+        "registry skips unreadable models and names outside the meshes folder");
+    const std::size_t sameGeneration = registry.Generation();
+    failures += Check(registry.SetGameModels(meshes, {"actors\\trader"}) == 1 &&
+        registry.Generation() == sameGeneration, "an unchanged model set keeps the generation");
+    if (trader)
+    {
+        EditorStaticAssetGeometry decoded;
+        failures += Check(EditorStaticMeshDecoder().Decode(root / "unused-library", *trader, decoded, &reason) ==
+            EditorStaticGeometryDecodeStatus::Decoded && decoded.totalTriangles == 3 &&
+            decoded.assetId == trader->assetId, "the static mesh decoder reads game models from their root");
+    }
+
+    // Historical scene: a spawn point draws its registered model at its transform.
+    EditorSceneManifest manifest;
+    manifest.hasVersion = true;
+    manifest.version = 5;
+    manifest.sourceFile = "fixture.level";
+    const auto spawn = [](std::uint32_t index, const char* name, const char* visual)
+    {
+        EditorSceneObjectRecord object;
+        object.recordIndex = index;
+        object.sourceOffset = 100 * index;
+        object.hasClassId = true;
+        object.classId = 6;  // OBJCLASS_SPAWNPOINT
+        object.hasName = true;
+        object.name = name;
+        object.hasTransform = true;
+        object.position = {5.0f, 0.0f, -2.0f};
+        object.scale = {1.0f, 1.0f, 1.0f};
+        object.bodyDecode.status = EditorHistoricalObjectDecodeStatus::Partial;
+        object.bodyDecode.hasSpawnPoint = true;
+        object.bodyDecode.spawnPoint.hasVisualCandidate = visual != nullptr;
+        if (visual) object.bodyDecode.spawnPoint.visualCandidate = visual;
+        return object;
+    };
+    manifest.objects.push_back(spawn(1, "trader", "actors\\Trader"));
+    manifest.objects.push_back(spawn(2, "trader_copy", "actors\\trader"));
+    manifest.objects.push_back(spawn(3, "graph_point", "not_a_model"));
+    manifest.objects.push_back(spawn(4, "zone", nullptr));
+    EditorHistoricalSceneDocument document;
+    failures += Check(document.BuildFromManifest(std::move(manifest), &reason), "spawn scene document");
+    const std::vector<std::string> names = CollectEditorSpawnVisualNames(document);
+    failures += Check(names == std::vector<std::string>{"actors\\Trader", "actors\\trader", "not_a_model"},
+        "spawn visual names are collected once each");
+    const EditorRenderScene scene = BuildHistoricalRenderScene(document, registry);
+    std::size_t placed = 0, fallbacks = 0;
+    for (const EditorRenderInstance& instance : scene.Instances())
+    {
+        if (instance.assetId == "ogf:actors\\trader" && !instance.fallback &&
+            instance.objectBounds.valid && instance.transform.x == 5.0f)
+            ++placed;
+        if (instance.assetId.empty() && instance.fallback) ++fallbacks;
+    }
+    failures += Check(scene.Instances().size() == 4 && placed == 2 && fallbacks == 2,
+        "spawn points with a registered model draw it; the others stay markers");
+
+    failures += Check(registry.SetGameModels({}, {"actors\\trader"}) == 0 &&
+        !registry.Find(EditorGameModelAssetId("actors\\trader")) && registry.Find("triangle"),
+        "clearing the meshes root removes only the game models");
+    return failures;
 }
 }
 
@@ -705,6 +880,8 @@ int RunEditorStaticMeshTests()
         bounded.Statistics().unsupported == 1,
         "cache memory accounting refuses over-budget geometry");
     bounded.Clear();
+
+    failures += RunGameModelTests(root, registry);
 
     std::error_code error;
     std::filesystem::remove_all(root, error);

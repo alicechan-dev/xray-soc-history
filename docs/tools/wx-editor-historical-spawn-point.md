@@ -35,7 +35,7 @@ of entity-reference and packet chunks rather than a serialized type chunk.
 | `0xE413` | respawn metadata | `u8 team`, `u8 type`, `u16 reserved` | subtype 0 | Safe Inert Scalar | decode exactly |
 | `0xE422` | environment modifier | 3 floats, color, float, 2 colors | subtype 1 | Safe Inert Scalar | decode finite floats and raw colors |
 | `0xE419` | entity section | stringZ | runtime entity | Safe Inert String | expose read-only; never resolve |
-| `0xE420` | server spawn packet | `u32 size` plus bytes | runtime entity | Runtime-Coupled / Retained Opaque Data | validate envelope and report size only |
+| `0xE420` | server spawn packet | `u32 size` plus bytes | runtime entity | Runtime-Coupled / Retained Opaque Data | validate envelope; read only the leading fields (see Game Models) |
 | `0xE421` | attached object | nested serialized object bytes | optional | Retained Opaque Data | report size only |
 | `0xE418` | flags | `u32` | optional legacy constant | Safe Inert Scalar | retain raw when present |
 
@@ -70,8 +70,9 @@ Properties and Scene Inspector expose subtype, inert section, packet and
 attachment sizes, safe subtype values, raw colors/flags, provenance, retained
 chunk counts, and diagnostics. They never display packet bytes or resolve a
 section. Preview uses the existing semantic Spawn cross marker and may append
-the inert section to its label. It does not instantiate an entity, load a
-visual, draw an attached shape, run a script, or infer faction/team data.
+the inert section to its label. It does not instantiate an entity, draw an
+attached shape, run a script, or infer faction/team data; the one model it
+draws is described under Game Models.
 
 Limits remain stricter than the observed data: 4 MiB body, 64 child chunks,
 4,096-byte strings, 1 MiB per opaque packet/attachment, and 32 retained
@@ -88,3 +89,43 @@ stabilize this four-class document/model boundary before adding minor classes.
 Converted Spawn Point markers retain class-first preview semantics after
 editable category/transform changes. Packet and attachment bytes remain absent;
 only allowlisted bounded byte-count summaries may enter snapshot provenance.
+
+## Game Models
+
+The build-1935 LevelEditor draws a runtime entity's game model at the spawn
+transform (`CSpawnPoint::CLE_Visual`, `SpawnPoint.cpp`). wxSDKEditor does the
+same for the models it can find, without creating an entity:
+
+- `ReadEditorHistoricalSpawnPacket` (`editor_scene/objects/
+  EditorHistoricalSpawnPacket.h`) reads the leading fields exactly as
+  xrSE_Factory does: `CSE_Abstract::Spawn_Read` (M_SPAWN, section, name, game
+  id, RP, position, angle, respawn/ID/parent/phantom, flags, version, then
+  script version, client data, spawn ID and probability by version), the
+  state block size (which counts its own two bytes), and
+  `CSE_ALifeObject::STATE_Read` (probability, graph ID, distance, direct
+  control, node, spawn ID, group control, flags, custom data and story ID by
+  version; story ID is a u32). The next string is
+  `CSE_Visual::visual_name` for visual entities and is kept as a candidate.
+  The rest of the packet stays opaque; the spawn-point decoder stores the
+  packet version and candidate only.
+- A candidate counts only when `gamedata\meshes\<name>.ogf` exists under the
+  configured game-data root, lies inside its `meshes` folder, is at most
+  32 MB and is a supported skeleton model (`EditorRenderAssetRegistry::
+  SetGameModels`). Names that escape the folder (`..`, absolute paths) are
+  skipped by a lexical-relative check.
+- `DecodeEditorOgfModel` (`editor_assets/EditorOgfModel.h`) reads OGF format
+  4 MT_SKELETON_RIGID and MT_SKELETON_ANIM models: one mesh and surface per
+  OGF_CHILDREN child (texture and engine shader from OGF_TEXTURE), 1-link and
+  2-link vertices, u16 indices in .object face order. Vertices are drawn as
+  stored, which is the bind pose. Animated creatures therefore stand in their
+  bind pose (often a T-pose); the build-1935 editor played their startup
+  motion, so their pose is **approximate**. Rigid models (doors, boxes,
+  weapons, lamps) are exact.
+- Properties show the candidate as "Game Model" (`meshes\<name>.ogf` and the
+  packet version) or "none read from the packet"; the scene-open Output line
+  reports `spawn_models=N`.
+
+On l01_escape, 1,004 spawn packets yield 716 candidates naming 142 distinct
+models, of which 132 exist and decode (577 placements, 0 failures, about
+50 ms to register). The trader, his door, the ammo boxes, weapons, radio,
+lamps and gas cylinder in the trader's room are among them.

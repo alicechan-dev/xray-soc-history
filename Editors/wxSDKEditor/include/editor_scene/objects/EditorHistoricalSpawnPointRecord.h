@@ -15,6 +15,11 @@ struct EditorHistoricalSpawnPointRecord
     std::string entityReference;
     bool hasRuntimePacket = false;
     std::size_t runtimePacketSize = 0;
+    // From the packet's leading fields (EditorHistoricalSpawnPacket): the
+    // spawn version and the string where visual entities keep their model.
+    std::uint16_t packetVersion = 0;
+    bool hasVisualCandidate = false;
+    std::string visualCandidate;
     bool hasAttachedObject = false;
     std::size_t attachedObjectSize = 0;
     bool hasFlags = false;

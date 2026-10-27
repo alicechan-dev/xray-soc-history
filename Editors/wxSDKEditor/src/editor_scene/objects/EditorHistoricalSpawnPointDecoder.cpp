@@ -2,10 +2,12 @@
 
 #include "editor_scene/EditorBinaryReader.h"
 #include "editor_scene/EditorHistoricalObjectBodyDecoder.h"
+#include "editor_scene/objects/EditorHistoricalSpawnPacket.h"
 
 #include <cmath>
 #include <set>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -296,6 +298,17 @@ EditorHistoricalObjectBodyDecodeResult DecodeHistoricalSpawnPointBody(
         }
         result.spawnPoint.hasRuntimePacket = true;
         result.spawnPoint.runtimePacketSize = packetSize;
+        // Only the leading fields every entity shares are read; the rest of
+        // the packet stays opaque.
+        std::vector<std::uint8_t> packetBytes(packetSize);
+        EditorHistoricalSpawnPacket packet;
+        if (packetReader.ReadBytes(packetBytes.data(), packetBytes.size()) &&
+            ReadEditorHistoricalSpawnPacket(packetBytes.data(), packetBytes.size(), packet))
+        {
+            result.spawnPoint.packetVersion = packet.version;
+            result.spawnPoint.hasVisualCandidate = packet.hasVisualCandidate;
+            result.spawnPoint.visualCandidate = std::move(packet.visualCandidate);
+        }
         result.spawnPoint.runtimePacketProvenance =
             Provenance(*runtimePacket, sourceBase, bodyPath);
         if (!RetainUnsupported(result, *runtimePacket, bodyPath, limits))

@@ -171,6 +171,12 @@ EditorPropertySet BuildHistoricalSceneObjectPropertySet(
             spawn.hasRuntimePacket ?
                 ("opaque, " + std::to_string(spawn.runtimePacketSize) +
                     " bytes") : "not present"));
+        if (spawn.hasRuntimePacket)
+            properties.Add(Property("spawn.model", "Game Model",
+                spawn.hasVisualCandidate ?
+                    "meshes\\" + spawn.visualCandidate + ".ogf (packet version " +
+                        std::to_string(spawn.packetVersion) + ")" :
+                    "none read from the packet"));
         properties.Add(Property("spawn.attached_object", "Attached Object",
             spawn.hasAttachedObject ?
                 ("opaque, " + std::to_string(spawn.attachedObjectSize) +

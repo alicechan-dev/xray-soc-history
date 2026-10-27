@@ -12,3 +12,12 @@ const char* ToString(EditorRenderAssetReadiness value)
     default: return "Unsupported";
     }
 }
+
+std::string EditorGameModelAssetId(std::string_view visualName)
+{
+    std::string id = "ogf:";
+    for (char character : visualName)
+        id.push_back(character == '/' ? '\\' : static_cast<char>(
+            character >= 'A' && character <= 'Z' ? character - 'A' + 'a' : character));
+    return id;
+}

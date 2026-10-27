@@ -88,6 +88,7 @@ bool EditorTreePresenter::OpenHistoricalScene(
     if (!historicalDocument_->BuildFromManifest(std::move(manifest), reason))
         return false;
     mode_ = EditorDocumentMode::HistoricalSceneReadOnly;
+    RefreshGameModels();
     tools_.Reset();
     properties_.SetEditingEnabled(false);
     Rebuild(nullptr, true);
@@ -266,10 +267,26 @@ bool EditorTreePresenter::InstallObjectLibrary(EditorObjectLibrary library,
     objectLibrary_ = std::move(library);
     renderAssets_ = std::move(registry);
     geometryCache_.Bind(objectLibrary_.Root(), &renderAssets_);
+    RefreshGameModels();
     RefreshSelection();
     SetStatus("Loaded read-only Object Library metadata: " +
         std::to_string(statistics.entriesLoaded) + " entries.");
     return true;
+}
+
+void EditorTreePresenter::SetGameDataRoot(const std::filesystem::path& gameDataRoot)
+{
+    gameMeshesRoot_ = gameDataRoot.empty() ? std::filesystem::path() : gameDataRoot / "meshes";
+    RefreshGameModels();
+    RefreshSelection();
+}
+
+void EditorTreePresenter::RefreshGameModels()
+{
+    // CSpawnPoint::CLE_Visual: spawn points draw their entity's game model.
+    const bool historical = IsReadOnly() && historicalDocument_;
+    gameModels_ = renderAssets_.SetGameModels(historical ? gameMeshesRoot_ : std::filesystem::path(),
+        historical ? CollectEditorSpawnVisualNames(*historicalDocument_) : std::vector<std::string>{});
 }
 
 void EditorTreePresenter::ClearObjectLibrary()
@@ -277,6 +294,7 @@ void EditorTreePresenter::ClearObjectLibrary()
     geometryCache_.Clear();
     objectLibrary_.Clear();
     renderAssets_.Clear();
+    RefreshGameModels();
     RefreshSelection();
     SetStatus("Cleared session-only Object Library metadata.");
 }

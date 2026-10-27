@@ -377,6 +377,83 @@ inline Bytes BuildBgraDds(std::uint32_t width, std::uint32_t height, const Bytes
         0x000000ff, 0xff000000);
 }
 
+// gamedata\meshes\*.ogf (Fmesh.h, format version 4): a skeleton model whose
+// OGF_CHILDREN hold one MT_SKELETON_GEOMDEF_ST child per OgfChildSpec, with
+// 1-link (P N T B u v bone, 60 bytes) or 2-link (bone0 bone1 P N T B weight
+// u v, 64 bytes) vertices.
+struct OgfChildSpec
+{
+    std::string texture = "textures\\default";
+    std::string shader = "models\\model";
+    std::vector<Position> positions;
+    std::vector<Uv> uvs;   // one per vertex
+    std::vector<Triangle> triangles;
+    bool twoLink = false;
+};
+
+// OGF_HEADER: format version, model type, shader id, bbox, bsphere (44 bytes).
+inline Bytes OgfHeaderChunk(std::uint8_t type, const std::vector<Position>& points)
+{
+    Bytes header;
+    header.push_back(4); header.push_back(type); U16(header, 0);
+    Position low{0.0f, 0.0f, 0.0f}, high = low;
+    if (!points.empty()) low = high = points.front();
+    for (const Position& point : points)
+    {
+        low = {(std::min)(low.x, point.x), (std::min)(low.y, point.y), (std::min)(low.z, point.z)};
+        high = {(std::max)(high.x, point.x), (std::max)(high.y, point.y), (std::max)(high.z, point.z)};
+    }
+    F32(header, low.x); F32(header, low.y); F32(header, low.z);
+    F32(header, high.x); F32(header, high.y); F32(header, high.z);
+    F32(header, 0.5f * (low.x + high.x)); F32(header, 0.5f * (low.y + high.y));
+    F32(header, 0.5f * (low.z + high.z)); F32(header, 1.0f);
+    Bytes chunk;
+    Chunk(chunk, 1, header);
+    return chunk;
+}
+
+// type: 10 MT_SKELETON_RIGID, 3 MT_SKELETON_ANIM.
+inline Bytes BuildOgfModel(const std::vector<OgfChildSpec>& children, std::uint8_t type = 10)
+{
+    Bytes list;
+    std::vector<Position> all;
+    for (std::size_t c = 0; c < children.size(); ++c)
+    {
+        const OgfChildSpec& spec = children[c];
+        Bytes child = OgfHeaderChunk(5, spec.positions), payload;
+        Z(payload, spec.texture); Z(payload, spec.shader);
+        Chunk(child, 2, payload); payload.clear();
+        U32(payload, spec.twoLink ? 2u * 0x12071980u : 0x12071980u);
+        U32(payload, static_cast<std::uint32_t>(spec.positions.size()));
+        for (std::size_t v = 0; v < spec.positions.size(); ++v)
+        {
+            const Position& p = spec.positions[v];
+            const Uv uv = v < spec.uvs.size() ? spec.uvs[v] : Uv{0.0f, 0.0f};
+            if (spec.twoLink) { U16(payload, 0); U16(payload, 1); }
+            F32(payload, p.x); F32(payload, p.y); F32(payload, p.z);
+            F32(payload, 0.0f); F32(payload, 1.0f); F32(payload, 0.0f);   // N
+            F32(payload, 1.0f); F32(payload, 0.0f); F32(payload, 0.0f);   // T
+            F32(payload, 0.0f); F32(payload, 0.0f); F32(payload, 1.0f);   // B
+            if (spec.twoLink) F32(payload, 0.5f);
+            F32(payload, uv.u); F32(payload, uv.v);
+            if (!spec.twoLink) U32(payload, 0);
+        }
+        Chunk(child, 3, payload); payload.clear();
+        U32(payload, static_cast<std::uint32_t>(3 * spec.triangles.size()));
+        for (const Triangle& t : spec.triangles)
+        {
+            U16(payload, static_cast<std::uint16_t>(t.a)); U16(payload, static_cast<std::uint16_t>(t.b));
+            U16(payload, static_cast<std::uint16_t>(t.c));
+        }
+        Chunk(child, 4, payload);
+        Chunk(list, static_cast<std::uint32_t>(c), child);
+        all.insert(all.end(), spec.positions.begin(), spec.positions.end());
+    }
+    Bytes file = OgfHeaderChunk(type, all);
+    Chunk(file, 9, list);
+    return file;
+}
+
 inline bool Write(const std::filesystem::path& path, const Bytes& bytes)
 {
     std::filesystem::create_directories(path.parent_path());

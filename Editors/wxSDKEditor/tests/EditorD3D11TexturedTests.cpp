@@ -546,6 +546,34 @@ bool RunTexturedRendererTests()
             "a click passes through hidden game-invisible surfaces");
     }
 
+    // A spawn point's game model (gamedata\meshes\*.ogf) draws like an Object
+    // Library mesh: its child's texture, its winding facing the camera.
+    {
+        OgfChildSpec door;
+        door.texture = "test\\checker";
+        door.shader = "default";
+        door.positions = {{-1, -1, 0}, {1, -1, 0}, {1, 1, 0}, {-1, 1, 0}};
+        for (const Position& p : door.positions) door.uvs.push_back({(p.x + 1.0f) * 0.5f, (1.0f - p.y) * 0.5f});
+        door.triangles = {{0, 2, 1}, {0, 3, 2}};
+        const auto meshes = fixture.root / "gamedata" / "meshes";
+        const std::string id = EditorGameModelAssetId("dynamics\\door");
+        const EditorRenderObjectAsset* asset = nullptr;
+        if (Write(meshes / "dynamics" / "door.ogf", BuildOgfModel({door})) &&
+            fixture.registry.SetGameModels(meshes, {"dynamics\\door"}) == 1)
+            asset = fixture.registry.Find(id);
+        ok &= Check(asset && fixture.cache.Request(*asset, &reason), "the game model decodes into the cache");
+        Image image;
+        ok &= Check(asset && render({fixture.Instance(id.c_str(), 0, 0, 0)}, Textured(), image, front),
+            "a game model frame renders");
+        const bool regions = Close(Projected(image, front, -0.5f, 0.5f, 0), 255, 0, 0) &&
+            Close(Projected(image, front, 0.5f, 0.5f, 0), 0, 255, 0) &&
+            Close(Projected(image, front, -0.5f, -0.5f, 0), 0, 0, 255) &&
+            Close(Projected(image, front, 0.5f, -0.5f, 0), 255, 255, 255);
+        ok &= Check(regions && renderer.Diagnostics().texturedSlots == 1,
+            "a game model draws its child texture with back faces culled");
+        fixture.registry.SetGameModels({}, {});
+    }
+
     // HOM occluders (eoHOM) draw as CEditableObject::Render did: editor\wire
     // (opaque, unlit white, no texture) with black edges.
     {

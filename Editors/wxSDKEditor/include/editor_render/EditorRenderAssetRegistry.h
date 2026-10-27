@@ -20,6 +20,13 @@ class EditorRenderAssetRegistry
 public:
     bool Build(const EditorObjectLibrary& library, std::string* reason = nullptr);
     void Clear();
+    // Replaces the game-model assets (EditorRenderAssetSource::GameModel) with
+    // one per visual name that names a supported model
+    // <meshesRoot>\<name>.ogf; other names are skipped.  Object Library assets
+    // are kept.  Returns how many game models are registered.  The
+    // generation changes only when the set does.
+    std::size_t SetGameModels(const std::filesystem::path& meshesRoot,
+        const std::vector<std::string>& visualNames);
     bool IsLoaded() const { return loaded_; }
     const EditorRenderObjectAsset* Find(std::string_view normalizedId) const;
     EditorRenderObjectAsset* Find(std::string_view normalizedId);
