@@ -27,24 +27,19 @@ class InstanceTransform
 {
 public:
     explicit InstanceTransform(const EditorTransform& transform) :
-        transform_(transform),
-        cosRoll_(std::cos(transform.roll)),sinRoll_(std::sin(transform.roll)),
-        cosPitch_(std::cos(transform.pitch)),sinPitch_(std::sin(transform.pitch)),
-        cosYaw_(std::cos(transform.yaw)),sinYaw_(std::sin(transform.yaw)) {}
+        transform_(transform),basis_(ComputeEditorTransformBasis(transform)) {}
 
-    Vector3 Apply(const EditorGeometryPosition& source) const
+    Vector3 Apply(const EditorGeometryPosition& p) const
     {
-        float x=source.x*transform_.sx,y=source.y*transform_.sy,
-            z=source.z*transform_.sz;
-        const float rzX=x*cosRoll_-y*sinRoll_,rzY=x*sinRoll_+y*cosRoll_;x=rzX;y=rzY;
-        const float rxY=y*cosPitch_-z*sinPitch_,rxZ=y*sinPitch_+z*cosPitch_;y=rxY;z=rxZ;
-        const float ryX=x*cosYaw_+z*sinYaw_,ryZ=-x*sinYaw_+z*cosYaw_;x=ryX;z=ryZ;
-        return {x+transform_.x,y+transform_.y,z+transform_.z};
+        const auto& b=basis_;
+        return {p.x*b[0]+p.y*b[3]+p.z*b[6]+transform_.x,
+            p.x*b[1]+p.y*b[4]+p.z*b[7]+transform_.y,
+            p.x*b[2]+p.y*b[5]+p.z*b[8]+transform_.z};
     }
 
 private:
     const EditorTransform& transform_;
-    float cosRoll_,sinRoll_,cosPitch_,sinPitch_,cosYaw_,sinYaw_;
+    std::array<float,9> basis_;
 };
 
 Vector3 Subtract(const Vector3& a,const Vector3& b)

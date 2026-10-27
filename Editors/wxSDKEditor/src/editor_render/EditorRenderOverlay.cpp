@@ -14,15 +14,10 @@ constexpr float Pi = 3.14159265358979323846f;
 EditorRenderPoint3D Transform(EditorRenderPoint3D point,
     const EditorTransform& transform)
 {
-    point.x *= transform.sx; point.y *= transform.sy; point.z *= transform.sz;
-    const float cr=std::cos(transform.roll), sr=std::sin(transform.roll);
-    point = {point.x*cr-point.y*sr, point.x*sr+point.y*cr, point.z};
-    const float cp=std::cos(transform.pitch), sp=std::sin(transform.pitch);
-    point = {point.x, point.y*cp-point.z*sp, point.y*sp+point.z*cp};
-    const float cy=std::cos(transform.yaw), sy=std::sin(transform.yaw);
-    point = {point.x*cy+point.z*sy, point.y, -point.x*sy+point.z*cy};
-    point.x += transform.x; point.y += transform.y; point.z += transform.z;
-    return point;
+    const std::array<float, 9> b = ComputeEditorTransformBasis(transform);
+    return {point.x*b[0]+point.y*b[3]+point.z*b[6]+transform.x,
+        point.x*b[1]+point.y*b[4]+point.z*b[7]+transform.y,
+        point.x*b[2]+point.y*b[5]+point.z*b[8]+transform.z};
 }
 
 void AddLine(EditorRenderOverlayBatch& batch,

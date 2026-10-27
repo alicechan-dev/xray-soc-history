@@ -58,14 +58,10 @@ double SecondsNow()
 EditorRenderPoint3D TransformSolidPoint(const EditorGeometryPosition& source,
     const EditorTransform& transform)
 {
-    float x=source.x*transform.sx,y=source.y*transform.sy,z=source.z*transform.sz;
-    const float cz=std::cos(transform.roll),sz=std::sin(transform.roll);
-    const float rzX=x*cz-y*sz,rzY=x*sz+y*cz;x=rzX;y=rzY;
-    const float cx=std::cos(transform.pitch),sx=std::sin(transform.pitch);
-    const float rxY=y*cx-z*sx,rxZ=y*sx+z*cx;y=rxY;z=rxZ;
-    const float cy=std::cos(transform.yaw),sy=std::sin(transform.yaw);
-    const float ryX=x*cy+z*sy,ryZ=-x*sy+z*cy;x=ryX;z=ryZ;
-    return {x+transform.x,y+transform.y,z+transform.z};
+    const std::array<float,9> b=ComputeEditorTransformBasis(transform);
+    return {source.x*b[0]+source.y*b[3]+source.z*b[6]+transform.x,
+        source.x*b[1]+source.y*b[4]+source.z*b[7]+transform.y,
+        source.x*b[2]+source.y*b[5]+source.z*b[8]+transform.z};
 }
 
 bool IsSceneInstanceVisible(const EditorRenderInstance& instance,

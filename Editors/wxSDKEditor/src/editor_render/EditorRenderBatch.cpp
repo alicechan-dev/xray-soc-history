@@ -63,18 +63,12 @@ struct Range
 
 std::array<float, 16> ComputeEditorWorldMatrix(const EditorTransform& transform)
 {
-    // Scale * RotZ(roll) * RotX(pitch) * RotY(yaw) * Translation, matching the
-    // software renderer, picking and the historical X-Ray convention.
-    const float cz = std::cos(transform.roll), sz = std::sin(transform.roll);
-    const float cx = std::cos(transform.pitch), sx = std::sin(transform.pitch);
-    const float cy = std::cos(transform.yaw), sy = std::sin(transform.yaw);
-    const float scaleX = transform.sx, scaleY = transform.sy, scaleZ = transform.sz;
-    return {scaleX * (cz * cy + sz * sx * sy), scaleX * (sz * cx),
-        scaleX * (-cz * sy + sz * sx * cy), 0.0f,
-        scaleY * (-sz * cy + cz * sx * sy), scaleY * (cz * cx),
-        scaleY * (sz * sy + cz * sx * cy), 0.0f,
-        scaleZ * (cx * sy), scaleZ * (-sx), scaleZ * (cx * cy), 0.0f,
-        transform.x, transform.y, transform.z, 1.0f};
+    // Scale, then Fmatrix::setHPB(yaw, pitch, roll), then translation (row
+    // vectors), the build-1935 object matrix shared with picking and the
+    // software renderer.
+    const std::array<float, 9> basis = ComputeEditorTransformBasis(transform);
+    return {basis[0], basis[1], basis[2], 0.0f, basis[3], basis[4], basis[5], 0.0f,
+        basis[6], basis[7], basis[8], 0.0f, transform.x, transform.y, transform.z, 1.0f};
 }
 
 void EditorRenderSceneRecords::Clear()

@@ -449,8 +449,9 @@ bool RunProductionRendererTests(HWND window)
         ok &= Check(IsGray(Projected(image, state, 1.7f, 2.6f, 0)) &&
             IsBackground(Projected(image, state, 0, 2.6f + 0.8f, 0)),
             "per-instance nonuniform scale is applied");
+        // Fmatrix::setHPB(yaw): local +X turns toward world +Z.
         const float c = std::cos(1.2f), s = std::sin(1.2f);
-        ok &= Check(IsGray(Projected(image, state, 0.9f * c, -2.6f, -0.9f * s)) &&
+        ok &= Check(IsGray(Projected(image, state, 0.9f * c, -2.6f, 0.9f * s)) &&
             IsBackground(Projected(image, state, 0.95f, -2.6f, 0)),
             "per-instance yaw rotation is applied");
 

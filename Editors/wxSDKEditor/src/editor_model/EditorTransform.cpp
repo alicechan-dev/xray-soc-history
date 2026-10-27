@@ -27,3 +27,15 @@ void EditorTransform::Translate(float dx, float dy, float dz)
     y += dy;
     z += dz;
 }
+
+std::array<float, 9> ComputeEditorTransformBasis(const EditorTransform& transform)
+{
+    // Fmatrix::setHPB(h, p, b) rows i, j, k.
+    const float sh = std::sin(transform.yaw), ch = std::cos(transform.yaw);
+    const float sp = std::sin(transform.pitch), cp = std::cos(transform.pitch);
+    const float sb = std::sin(transform.roll), cb = std::cos(transform.roll);
+    const float cc = ch * cb, cs = ch * sb, sc = sh * cb, ss = sh * sb;
+    return {transform.sx * (cc - sp * ss), transform.sx * (-cp * sb), transform.sx * (sp * cs + sc),
+        transform.sy * (sp * sc + cs), transform.sy * (cp * cb), transform.sy * (ss - sp * cc),
+        transform.sz * (-cp * sh), transform.sz * sp, transform.sz * (cp * ch)};
+}

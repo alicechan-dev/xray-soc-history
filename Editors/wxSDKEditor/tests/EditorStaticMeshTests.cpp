@@ -5,6 +5,7 @@
 #include "editor_render/EditorGeometryDecodeWorker.h"
 #include "editor_render/EditorRenderAssetRegistry.h"
 #include "editor_render/EditorRenderAssetWorkingSet.h"
+#include "editor_render/EditorRenderBatch.h"
 #include "editor_render/EditorRenderGeometryCache.h"
 #include "editor_render/EditorRenderProjection.h"
 #include "editor_render/EditorSolidShading.h"
@@ -171,10 +172,43 @@ int RunEditorStaticMeshTests()
     failures += Check(ComputeEditorNormalMatrix(normalTransform,normalMatrix)&&
         TransformEditorNormal(normalMatrix,{0,1,0},transformedNormal)&&
         transformedNormal.y>0.999f,"identity normal matrix preserves normals");
+    // Fmatrix::setHPB(h = 90 degrees): local +Z turns to world -X.
     normalTransform.yaw=1.57079632679f;
     failures += Check(ComputeEditorNormalMatrix(normalTransform,normalMatrix)&&
         TransformEditorNormal(normalMatrix,{0,0,1},transformedNormal)&&
-        transformedNormal.x>0.999f,"rotation normal matrix rotates normals");
+        transformedNormal.x<-0.999f,"rotation normal matrix rotates normals");
+
+    // Object rotation follows build-1935 CCustomObject: setHPB(yaw, pitch,
+    // roll) after the scale.  Single-axis cases from Fmatrix::setHPB, and a
+    // tree whose compiled OGF_TREEDEF2 xform in l01_escape's level
+    // (1.015 0 -0.251 / 0 1.046 0 / 0.251 0 1.015) matches its scene
+    // record (yaw -0.243, scale 1.046).
+    {
+        const auto near=[](const std::array<float,9>& b,std::array<float,9> expected)
+        {
+            for(int i=0;i<9;++i) if(std::fabs(b[i]-expected[i])>0.002f) return false;
+            return true;
+        };
+        const float half=1.57079632679f;
+        EditorTransform t;
+        t.yaw=half;
+        failures += Check(near(ComputeEditorTransformBasis(t),{0,0,1, 0,1,0, -1,0,0}),
+            "yaw turns local +X toward world +Z");
+        t=EditorTransform{}; t.pitch=half;
+        failures += Check(near(ComputeEditorTransformBasis(t),{1,0,0, 0,0,-1, 0,1,0}),
+            "pitch turns local +Y toward world -Z");
+        t=EditorTransform{}; t.roll=half;
+        failures += Check(near(ComputeEditorTransformBasis(t),{0,-1,0, 1,0,0, 0,0,1}),
+            "roll turns local +X toward world -Y");
+        t=EditorTransform{}; t.yaw=-0.243f; t.sx=t.sy=t.sz=1.046f;
+        failures += Check(near(ComputeEditorTransformBasis(t),
+            {1.015f,0,-0.2517f, 0,1.046f,0, 0.2517f,0,1.015f}),
+            "a scene transform matches the compiled game level's matrix for it");
+        t.x=332.69f;
+        const auto world=ComputeEditorWorldMatrix(t);
+        failures += Check(world[2]<-0.25f&&world[8]>0.25f&&world[12]==332.69f&&world[15]==1.0f,
+            "the instance world matrix uses the same basis");
+    }
     normalTransform={};normalTransform.sx=2.0f;
     failures += Check(ComputeEditorNormalMatrix(normalTransform,normalMatrix)&&
         TransformEditorNormal(normalMatrix,{0.7071067f,0.7071067f,0},transformedNormal)&&

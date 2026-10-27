@@ -47,6 +47,13 @@ The material-fidelity stage then did the following:
   hidden surfaces are passed through). The background is the build-1935
   editor's neutral gray (0x555555) instead of a dark teal that read as a
   surface.
+* Fixed object rotation: every renderer, the picker and the overlays now
+  build an object's matrix as the build-1935 LevelEditor does,
+  `setHPB(yaw, pitch, roll)`. Earlier builds applied each angle with the
+  opposite sign, so every rotated object was drawn turned the wrong way (on
+  `l01_escape`, the objects under two thirds of the compiled level's
+  matching geometry). See
+  [Transforms](wx-editor-transforms.md#rotation-convention).
 
 All 8,625 production surfaces resolve: fidelity Exact 8,483, Approximate
 122, Partial 20, Unsupported 0. Frames with shadows got about 0.2 ms

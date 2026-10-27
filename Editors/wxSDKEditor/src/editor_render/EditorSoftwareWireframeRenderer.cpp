@@ -34,24 +34,10 @@ float DegreesToRadians(float value) { return value * Pi / 180.0f; }
 Point3 TransformPosition(const EditorGeometryPosition& point,
     const EditorTransform& transform)
 {
-    Point3 result{point.x * transform.sx, point.y * transform.sy,
-        point.z * transform.sz};
-    const float cr = std::cos(transform.roll);
-    const float sr = std::sin(transform.roll);
-    result = {result.x * cr - result.y * sr,
-        result.x * sr + result.y * cr, result.z};
-    const float cp = std::cos(transform.pitch);
-    const float sp = std::sin(transform.pitch);
-    result = {result.x, result.y * cp - result.z * sp,
-        result.y * sp + result.z * cp};
-    const float cy = std::cos(transform.yaw);
-    const float sy = std::sin(transform.yaw);
-    result = {result.x * cy + result.z * sy, result.y,
-        -result.x * sy + result.z * cy};
-    result.x += transform.x;
-    result.y += transform.y;
-    result.z += transform.z;
-    return result;
+    const std::array<float, 9> b = ComputeEditorTransformBasis(transform);
+    return {point.x * b[0] + point.y * b[3] + point.z * b[6] + transform.x,
+        point.x * b[1] + point.y * b[4] + point.z * b[7] + transform.y,
+        point.x * b[2] + point.y * b[5] + point.z * b[8] + transform.z};
 }
 
 Point3 ToView(const Point3& world, const EditorWireframeCamera& camera)

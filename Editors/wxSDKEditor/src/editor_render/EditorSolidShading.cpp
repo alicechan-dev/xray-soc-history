@@ -7,15 +7,6 @@ namespace
 {
 using Matrix3 = std::array<float, 9>;
 
-Matrix3 Multiply(const Matrix3& a, const Matrix3& b)
-{
-    Matrix3 result{};
-    for (int row=0;row<3;++row) for(int column=0;column<3;++column)
-        for(int k=0;k<3;++k)
-            result[row*3+column]+=a[row*3+k]*b[k*3+column];
-    return result;
-}
-
 bool Normalize(EditorGeometryNormal& value)
 {
     const double length=std::sqrt(static_cast<double>(value.x)*value.x+
@@ -55,14 +46,9 @@ bool ComputeEditorNormalMatrix(const EditorTransform& transform,
     std::array<float, 9>& matrix)
 {
     if(!transform.IsFinite()) return false;
-    const float cz=std::cos(transform.roll),sz=std::sin(transform.roll);
-    const float cx=std::cos(transform.pitch),sx=std::sin(transform.pitch);
-    const float cy=std::cos(transform.yaw),sy=std::sin(transform.yaw);
-    const Matrix3 scale{transform.sx,0,0,0,transform.sy,0,0,0,transform.sz};
-    const Matrix3 rz{cz,sz,0,-sz,cz,0,0,0,1};
-    const Matrix3 rx{1,0,0,0,cx,sx,0,-sx,cx};
-    const Matrix3 ry{cy,0,-sy,0,1,0,sy,0,cy};
-    const Matrix3 world=Multiply(Multiply(Multiply(scale,rz),rx),ry);
+    const std::array<float,9> basis=ComputeEditorTransformBasis(transform);
+    const Matrix3 world{basis[0],basis[1],basis[2],basis[3],basis[4],basis[5],
+        basis[6],basis[7],basis[8]};
     const float determinant=world[0]*(world[4]*world[8]-world[5]*world[7])-
         world[1]*(world[3]*world[8]-world[5]*world[6])+
         world[2]*(world[3]*world[7]-world[4]*world[6]);
