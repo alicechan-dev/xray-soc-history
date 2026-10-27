@@ -101,8 +101,12 @@ Wireframe Overlay, Backface Culling, Isolate Selected, Object Bounds, and
 diagnostic software-wireframe controls. View > Lighting (rig, shadows,
 light direction, ambient strength) and View > Texture Filtering (filter,
 mipmaps) are saved in `wxConfig`. View > Material Debug is session-only
-and draws its legend at the bottom left of the viewport. View > Material
-Inspector opens the read-only material pane. None of these changes the
+and draws its legend at the bottom left of the viewport. View > Show
+Game-Invisible Geometry (on, saved in `wxConfig`) hides HOM occluders and
+surfaces whose xrLC shader is not rendered, which the game never draws;
+clicks then pass through them. See
+[Material fidelity](wx-editor-material-fidelity.md#surfaces-the-game-never-draws-xrlc-flrendering).
+View > Material Inspector opens the read-only material pane. None of these changes the
 document or its history. See
 [Material color space](wx-editor-material-color-space.md),
 [Mipmap policy](wx-editor-mipmap-policy.md),

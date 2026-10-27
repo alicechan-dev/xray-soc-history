@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -121,16 +123,28 @@ EditorStaticMeshPickResult CastEditorStaticMeshRay(
         const auto* geometry=cache.Find(instance.assetId);
         if(!geometry) continue;
         const InstanceTransform transform(instance.transform);
-        for(const auto& mesh:geometry->meshes)
+        // A mirroring scale flips winding but not facing; the renderer culls
+        // such instances with the opposite winding (BackMirrored).
+        const bool mirrored=instance.transform.sx*instance.transform.sy*instance.transform.sz<0.0f;
+        std::vector<char> skipped;
+        if(ray.skipSurface)
         {
+            skipped.resize(geometry->surfaces.size());
+            for(std::size_t surface=0;surface<skipped.size();++surface)
+                skipped[surface]=ray.skipSurface(*geometry,static_cast<std::uint32_t>(surface))?1:0;
+        }
+        for(std::size_t meshIndex=0;meshIndex<geometry->meshes.size();++meshIndex)
+        {
+            const auto& mesh=geometry->meshes[meshIndex];
             const bool rendered=!mesh.buffer.renderVertices.empty()&&
                 !mesh.buffer.renderTriangles.empty();
             const auto& triangles=rendered?mesh.buffer.renderTriangles:
                 mesh.buffer.triangles;
             const std::size_t vertexCount=rendered?mesh.buffer.renderVertices.size():
                 mesh.buffer.positions.size();
-            for(const auto& triangle:triangles)
+            for(std::size_t triangleIndex=0;triangleIndex<triangles.size();++triangleIndex)
             {
+                const auto& triangle=triangles[triangleIndex];
                 if(triangle.a>=vertexCount||triangle.b>=vertexCount||
                     triangle.c>=vertexCount) continue;
                 const auto position=[&](std::uint32_t index)->EditorGeometryPosition
@@ -139,12 +153,26 @@ EditorStaticMeshPickResult CastEditorStaticMeshRay(
                 const Vector3 a=transform.Apply(position(triangle.a));
                 const Vector3 b=transform.Apply(position(triangle.b));
                 const Vector3 c=transform.Apply(position(triangle.c));
+                const std::uint32_t surface=triangleIndex<mesh.faceSurfaces.size()?
+                    mesh.faceSurfaces[triangleIndex]:EditorUnassignedSurface;
+                if(surface<skipped.size()&&skipped[surface]) continue;
+                if(ray.cullBackFaces)
+                {
+                    // Front faces wind clockwise on screen (D3D default):
+                    // their (b-a)x(c-a) points back along the ray.
+                    const bool twoSided=surface<geometry->surfaces.size()&&
+                        geometry->surfaces[surface].TwoSided();
+                    const bool front=
+                        (Dot(Cross(Subtract(b,a),Subtract(c,a)),direction)<0.0f)!=mirrored;
+                    if(!twoSided&&!front) continue;
+                }
                 float distance=0.0f;
                 if(RayTriangle(origin,direction,a,b,c,distance)&&distance<nearest)
                 {
                     nearest=distance;result.hit=true;result.distance=distance;
                     result.logicalPath=instance.logicalPath;
                     result.assetId=instance.assetId;
+                    result.meshIndex=meshIndex;result.triangleIndex=triangleIndex;
                     if(ray.anyHit) return result;
                 }
             }
@@ -155,7 +183,8 @@ EditorStaticMeshPickResult CastEditorStaticMeshRay(
 
 EditorStaticMeshPickResult PickEditorStaticMesh(
     const EditorRenderScene& scene,const EditorRenderGeometryCache& cache,
-    const EditorViewportState& state,float screenX,float screenY)
+    const EditorViewportState& state,float screenX,float screenY,bool cullBackFaces,
+    EditorStaticMeshSurfaceFilter skipSurface)
 {
     if(state.width<=0||state.height<=0||!std::isfinite(screenX)||
         !std::isfinite(screenY)) return {};
@@ -175,5 +204,7 @@ EditorStaticMeshPickResult PickEditorStaticMesh(
     ray.directionZ=basis.forward.z+basis.right.z*nx*tangent*aspect+
         basis.up.z*ny*tangent;
     ray.maximumDistance=camera.farPlane;
+    ray.cullBackFaces=cullBackFaces;
+    ray.skipSurface=std::move(skipSurface);
     return CastEditorStaticMeshRay(scene,cache,ray);
 }

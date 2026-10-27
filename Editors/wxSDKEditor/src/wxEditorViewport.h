@@ -13,6 +13,7 @@
 #include "editor_render/EditorGeometryDecodeWorker.h"
 #include "editor_render/EditorRenderOverlay.h"
 #include "editor_render/EditorSoftwareWireframeRenderer.h"
+#include "editor_render/EditorStaticMeshPicking.h"
 #include "editor_render/EditorTextureWorkingSet.h"
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 
@@ -172,6 +173,13 @@ public:
     bool IsWireframeOverlayVisible() const { return d3dOptions_.wireframeOverlay; }
     void ToggleIsolateSelected();
     bool IsolateSelected() const { return d3dOptions_.isolateSelected; }
+    // View > Show Game-Invisible Geometry (on, as build 1935 drew it).  Off
+    // hides what the game never draws: eoHOM instances (not drawn, decoded
+    // or picked) and surfaces whose xrLC shader lacks flRendering (not drawn
+    // or picked).
+    void SetGameInvisibleVisible(bool visible);
+    bool IsGameInvisibleVisible() const { return gameInvisibleVisible_; }
+    std::size_t HiddenHomOccluders() const { return hiddenHomOccluders_; }
     void ToggleSmallObjectCulling()
     { d3dOptions_.smallObjectCulling=!d3dOptions_.smallObjectCulling;Refresh(false); }
     bool IsSmallObjectCullingEnabled() const
@@ -241,11 +249,18 @@ private:
         double previewMilliseconds, double overlayBuildMilliseconds);
     void AppendPerformanceLabels(EditorRenderOverlayBatch& overlay) const;
     void PrepareActiveSceneGeometry();
+    // Surfaces a click passes through while game-invisible geometry is hidden.
+    EditorStaticMeshSurfaceFilter HiddenSurfaceFilter() const;
     void ProcessGeometryDecodeBatch();
     void ReportAssetProgress();
 
     EditorPreviewScene previewScene_;
+    EditorRenderScene sceneSource_;  // as set; renderScene_ applies View filters
     EditorRenderScene renderScene_;
+    bool gameInvisibleVisible_ = true;
+    std::size_t hiddenHomOccluders_ = 0;
+    // renderScene_ from sceneSource_ through the View filters.
+    void ApplyViewFilters();
     EditorPreviewRenderer renderer_;
     EditorSoftwareWireframeRenderer wireframeRenderer_;
     EditorD3D11Renderer d3dRenderer_;

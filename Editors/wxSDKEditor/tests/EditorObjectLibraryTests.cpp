@@ -14,6 +14,9 @@
 #include "editor_render/EditorSoftwareWireframeRenderer.h"
 #include "editor_view/EditorTreePreviewAdapter.h"
 #include "editor_view/EditorViewportController.h"
+#include "editor_assets/EditorGameDataRoot.h"
+#include "editor_assets/EditorHistoricalTexture.h"
+#include "editor_render/EditorStaticMeshPicking.h"
 
 #include <algorithm>
 #include <chrono>
@@ -36,11 +39,11 @@ void F32(Bytes& out, float value) { std::uint32_t bits=0; std::memcpy(&bits,&val
 void Z(Bytes& out, const char* value) { while (*value) out.push_back(*value++); out.push_back(0); }
 void Chunk(Bytes& out, std::uint32_t id, const Bytes& payload)
 { U32(out,id); U32(out,static_cast<std::uint32_t>(payload.size())); out.insert(out.end(),payload.begin(),payload.end()); }
-Bytes ValidObject()
+Bytes ValidObject(std::uint32_t flags = 0)
 {
     Bytes body, payload;
     U16(payload,0x0010); Chunk(body,0x0900,payload); payload.clear();
-    U32(payload,0); Chunk(body,0x0903,payload); payload.clear();
+    U32(payload,flags); Chunk(body,0x0903,payload); payload.clear();
     U32(payload,17); U32(payload,0); Chunk(body,0x0911,payload); payload.clear();
     U32(payload,1); Z(payload,"surface"); Z(payload,"models\\model");
     Z(payload,"default"); Z(payload,"materials\\default");
@@ -122,8 +125,42 @@ int RunEditorObjectLibraryTests()
     const auto* renderAsset=registry.Find("buildings\\house");
     failures += Check(renderAsset && renderAsset->readiness==
         EditorRenderAssetReadiness::StaticGeometryDecodeCandidate &&
-        renderAsset->totalVertices==3 && renderAsset->totalTriangles==1,
-        "render asset readiness");
+        renderAsset->totalVertices==3 && renderAsset->totalTriangles==1 &&
+        renderAsset->objectFlags==0, "render asset readiness");
+    {
+        // View > Show HOM Occluders off hides eoHOM instances only.
+        const auto homRoot = root / "hom-library";
+        EditorObjectLibrary homLibrary;
+        EditorRenderAssetRegistry homRegistry;
+        failures += Check(Write(homRoot / "house.object", ValidObject()) &&
+            Write(homRoot / "occluder.object", ValidObject(EditorObjectHomFlag)) &&
+            loader.Load(homRoot, homLibrary, statistics, &reason) &&
+            homRegistry.Build(homLibrary, &reason) && homRegistry.Find("occluder") &&
+            homRegistry.Find("occluder")->objectFlags == EditorObjectHomFlag,
+            "render assets carry the object flags");
+        EditorRenderScene scene;
+        const auto add = [&scene](const char* path, const char* asset, bool visible)
+        {
+            EditorRenderInstance instance;
+            instance.logicalPath = path; instance.assetId = asset; instance.visible = visible;
+            scene.Add(instance);
+        };
+        add("a", "house", true);
+        add("b", "occluder", true);
+        add("c", "occluder", false);
+        add("d", "", true);
+        std::size_t hidden = 0;
+        const EditorRenderScene filtered = HideEditorHomOccluders(scene, homRegistry, &hidden);
+        const auto visible = [&filtered](const char* path)
+        {
+            const EditorRenderInstance* instance = filtered.FindByLogicalPath(path);
+            return instance && instance->visible;
+        };
+        failures += Check(hidden == 1 && filtered.Instances().size() == 4 && visible("a") &&
+            !visible("b") && !visible("c") && visible("d") &&
+            filtered.FindByLogicalPath("b") && filtered.FindByLogicalPath("b")->assetId == "occluder",
+            "hiding HOM occluders keeps every other instance and the path index");
+    }
     EditorTreeModel model;
     auto& modelRoot = model.CreateRoot("Scene");
     auto& node = model.AddChild(modelRoot, "house", "historical",
@@ -608,4 +645,99 @@ int DiagnoseFramedObject(const std::filesystem::path& libraryRoot,
         afterFrame.statistics.decodedAssets > 0 &&
         afterFrame.statistics.trianglesSubmitted > 0 &&
         afterFrame.statistics.linesDrawn > 0 ? 0 : 3;
+}
+
+// Read-only diagnostic: casts rays from (x, y, z) over yaw 0..360 and the
+// given pitch range (2 degree steps) and reports, per asset surface, how many
+// rays hit it first, with the material the preview draws.  "black texels"
+// marks surfaces drawn without alpha test or blending whose texture has
+// transparent texels (BC1 transparent black shows as black).
+int TraceEditorSceneRays(const std::filesystem::path& libraryRoot,
+    const std::filesystem::path& sceneFile, const std::filesystem::path& gameDataRoot,
+    float x, float y, float z, float pitchMinimum, float pitchMaximum)
+{
+    EditorObjectLibrary library;
+    EditorObjectLibraryLoadStatistics load;
+    std::string reason;
+    EditorRenderAssetRegistry registry;
+    if (!EditorObjectLibraryLoader().Load(libraryRoot, library, load, &reason) ||
+        !registry.Build(library, &reason))
+    { std::cerr << "Object Library load failed: " << reason << '\n'; return 2; }
+    EditorSceneManifest manifest;
+    EditorHistoricalSceneDocument document;
+    if (!EditorHistoricalSceneProbe().ProbeSceneFile(sceneFile, manifest, &reason) ||
+        !document.BuildFromManifest(std::move(manifest), &reason))
+    { std::cerr << "Scene open failed: " << reason << '\n'; return 2; }
+    const EditorRenderScene scene = BuildHistoricalRenderScene(document, registry);
+    EditorRenderGeometryCache cache;
+    cache.Bind(library.Root(), &registry);
+    for (const auto& instance : scene.Instances())
+        if (const EditorRenderObjectAsset* asset = registry.Find(instance.assetId))
+            if (asset->objectKind == EditorObjectKind::Static && !cache.Contains(asset->assetId))
+                cache.Request(*asset, &reason);
+    EditorGameDataRoot gameData;
+    gameData.Configure(gameDataRoot);
+    struct Hits { std::size_t rays = 0; float nearest = 1.0e9f; std::string path; };
+    std::map<std::pair<std::string, std::uint32_t>, Hits> hits;
+    std::size_t total = 0, misses = 0;
+    constexpr float Degrees = 3.14159265f / 180.0f;
+    for (float pitch = pitchMinimum; pitch <= pitchMaximum + 0.001f; pitch += 2.0f)
+        for (float yaw = 0.0f; yaw < 360.0f; yaw += 2.0f)
+        {
+            ++total;
+            EditorStaticMeshRay ray;
+            ray.originX = x; ray.originY = y; ray.originZ = z;
+            ray.directionX = std::cos(pitch * Degrees) * std::sin(yaw * Degrees);
+            ray.directionY = std::sin(pitch * Degrees);
+            ray.directionZ = std::cos(pitch * Degrees) * std::cos(yaw * Degrees);
+            ray.maximumDistance = 3000.0f;
+            const EditorStaticMeshPickResult result = CastEditorStaticMeshRay(scene, cache, ray);
+            if (!result.hit) { ++misses; continue; }
+            const EditorStaticAssetGeometry* geometry = cache.Find(result.assetId);
+            std::uint32_t surface = EditorUnassignedSurface;
+            if (geometry && result.meshIndex < geometry->meshes.size() &&
+                result.triangleIndex < geometry->meshes[result.meshIndex].faceSurfaces.size())
+                surface = geometry->meshes[result.meshIndex].faceSurfaces[result.triangleIndex];
+            Hits& entry = hits[{result.assetId, surface}];
+            ++entry.rays;
+            if (result.distance < entry.nearest) { entry.nearest = result.distance; entry.path = result.logicalPath; }
+        }
+    std::vector<std::pair<std::pair<std::string, std::uint32_t>, Hits>> sorted(hits.begin(), hits.end());
+    std::sort(sorted.begin(), sorted.end(),
+        [](const auto& a, const auto& b) { return a.second.rays > b.second.rays; });
+    std::cout << "rays " << total << " | no hit " << misses << '\n';
+    for (const auto& [key, entry] : sorted)
+    {
+        const EditorStaticAssetGeometry* geometry = cache.Find(key.first);
+        std::cout << entry.rays << " rays, nearest " << entry.nearest << " m (" << entry.path << ") "
+                  << key.first;
+        if (!geometry || key.second >= geometry->surfaces.size())
+        { std::cout << " | unassigned faces\n"; continue; }
+        const EditorHistoricalSurface& s = geometry->surfaces[key.second];
+        EditorHistoricalMaterial material = gameData.ResolveMaterial(s);
+        if (geometry->objectFlags & EditorObjectHomFlag)
+            material = EditorHomOccluderMaterial(std::move(material));
+        std::cout << " | " << s.name << " | " << s.shader << " (" << material.blenderClass << ", "
+                  << ToString(material.alphaMode) << ") | " << (s.texture.empty() ? "-" : s.texture);
+        bool transparent = false;
+        if (!material.textureId.empty())
+        {
+            const EditorTextureResolution resolved = gameData.Textures().Resolve(material.textureId);
+            EditorDdsTexture texture;
+            if (resolved.status == EditorTextureResolutionStatus::Resolved &&
+                LoadEditorHistoricalTexture(gameData.Textures().Root(), resolved.relativePath,
+                    texture) == EditorTextureLoadStatus::Loaded)
+            {
+                transparent = EditorTextureHasTransparentTexels(texture);
+                std::cout << " [" << texture.sourceFormat << " " << texture.width << "x"
+                          << texture.height << (transparent ? ", transparent texels" : "") << "]";
+            }
+            else std::cout << " [" << ToString(resolved.status) << "]";
+        }
+        if (material.homOccluder) std::cout << " HOM";
+        if (transparent && material.alphaMode == EditorMaterialAlphaMode::Opaque)
+            std::cout << " <- black texels drawn opaque";
+        std::cout << '\n';
+    }
+    return 0;
 }

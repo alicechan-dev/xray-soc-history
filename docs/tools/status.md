@@ -39,6 +39,12 @@ The material-fidelity stage then did the following:
   instead of their placeholder surface shaders. `l01_escape`'s
   `lex_escape_homa` had drawn as flat brown slabs over the level. 10
   objects, 11 instances in 10 levels.
+* Reads `shaders_xrlc.xr`: 147 surfaces whose level-compiler shader has no
+  Rendering flag (collision walls, tree collision shapes) are never drawn
+  by the game. One is a 55,000 m² boundary wall in `l01_escape` that drew
+  solid black. View > Show Game-Invisible Geometry (saved) hides these and
+  the HOM occluders; clicks pick only what is drawn (culled back faces and
+  hidden surfaces are passed through).
 
 All 8,625 production surfaces resolve: fidelity Exact 8,483, Approximate
 122, Partial 20, Unsupported 0. Frames with shadows got about 0.2 ms

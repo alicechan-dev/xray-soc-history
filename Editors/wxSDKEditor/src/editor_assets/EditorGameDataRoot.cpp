@@ -37,6 +37,8 @@ std::string EditorGameDataRootReport::Summary() const
     if (textures.skippedLinks) text += ", " + std::to_string(textures.skippedLinks) + " links skipped";
     text += shadersLoaded ? "; shaders.xr: " + std::to_string(blenders) + " blenders" :
         "; shaders.xr unavailable (" + shaderReason + ")";
+    if (compilerShadersLoaded)
+        text += "; shaders_xrlc.xr: " + std::to_string(compilerShaders) + " compiler shaders";
     if (descriptionsLoaded)
         text += "; textures.ltx: " + std::to_string(associations) + " associations, " +
             std::to_string(specifications) + " specifications (metadata)";
@@ -107,6 +109,14 @@ const EditorGameDataRootReport& EditorGameDataRoot::Configure(
     else
         report_.shadersLoaded = shaders_.Load(report_.shaderLibrary, &report_.shaderReason);
     report_.blenders = shaders_.Count();
+    // Optional; without it every surface counts as rendered by the game.
+    const std::filesystem::path compilerLibrary = report_.gameDataRoot / "shaders_xrlc.xr";
+    if (!IsFile(compilerLibrary))
+        report_.compilerShaderReason = "shaders_xrlc.xr is absent";
+    else
+        report_.compilerShadersLoaded = compilerShaders_.Load(compilerLibrary,
+            &report_.compilerShaderReason);
+    report_.compilerShaders = compilerShaders_.Count();
     // Optional; its absence changes nothing in the preview.
     if (report_.texturesIndexed && IsFile(report_.textureRoot / "textures.ltx"))
         report_.descriptionsLoaded = descriptions_.Load(report_.textureRoot / "textures.ltx");
@@ -121,8 +131,15 @@ void EditorGameDataRoot::Clear()
     report_ = {};
     textures_.Clear();
     shaders_.Clear();
+    compilerShaders_.Clear();
     descriptions_.Clear();
     ++generation_;
+}
+
+bool EditorGameDataRoot::IsGameInvisible(const EditorHistoricalSurface& surface) const
+{
+    const EditorCompilerShader* shader = compilerShaders_.Find(surface.compilerShader);
+    return shader && !(shader->flags & EditorCompilerShaderRendering);
 }
 
 EditorHistoricalMaterial EditorGameDataRoot::ResolveMaterial(
@@ -130,6 +147,12 @@ EditorHistoricalMaterial EditorGameDataRoot::ResolveMaterial(
 {
     EditorHistoricalMaterial material =
         ResolveEditorHistoricalMaterial(surface, shaders_.IsLoaded() ? &shaders_ : nullptr);
+    if (const EditorCompilerShader* compiler = compilerShaders_.Find(surface.compilerShader))
+    {
+        material.compilerShaderKnown = true;
+        material.compilerShaderFlags = compiler->flags;
+        material.gameInvisible = !(compiler->flags & EditorCompilerShaderRendering);
+    }
     if (!textures_.IsBuilt() || material.fidelity == EditorMaterialFidelity::Unsupported)
         return material;
     // A texture sequence is drawn at its frame of time 0, not animated.

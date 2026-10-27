@@ -219,6 +219,18 @@ int ShaderLibraryTests()
         homUnsupported.status == EditorMaterialStatus::Resolved &&
         homMissing.status == EditorMaterialStatus::Resolved && homMissing.whiteBase,
         "the surface shader does not matter to a HOM surface");
+    // shaders_xrlc.xr: which surfaces the level compiler renders.
+    EditorHistoricalCompilerShaderLibrary compiler;
+    const Bytes compilerFile = editor_test_objects::StandardCompilerShaderLibrary();
+    failures += Check(compiler.Parse(compilerFile.data(), compilerFile.size()) && compiler.Count() == 2 &&
+        compiler.Find("DEF_SHADERS\\Def_Kolizion") && compiler.Find("def_shaders\\def_kolizion")->flags == 0x09 &&
+        !compiler.Find("missing") && DescribeEditorCompilerShaderFlags(0x09) == "Collision, LIGHT_Vertex",
+        "compiler shader records are read and found case-insensitively");
+    Bytes torn = compilerFile; torn.pop_back();
+    Bytes unterminated(144, 'a');
+    failures += Check(!compiler.Parse(torn.data(), torn.size()) && !compiler.IsLoaded() &&
+        !compiler.Parse(unterminated.data(), unterminated.size()) && !compiler.Parse(nullptr, 0),
+        "partial records and unterminated names are rejected");
     EditorHistoricalSurface surface;
     surface.shader = "def_aref"; surface.texture = "x";
     const auto noLibrary = ResolveEditorHistoricalMaterial(surface, nullptr);
@@ -599,6 +611,8 @@ int GameDataRootTests(const std::filesystem::path& root)
     Write(root / "sdk" / "gamedata_unpacked" / "textures" / "prop" / "fence.dds", dds);
     Write(root / "sdk" / "gamedata_unpacked" / "shaders.xr",
         editor_test_objects::StandardShaderLibrary());
+    Write(root / "sdk" / "gamedata_unpacked" / "shaders_xrlc.xr",
+        editor_test_objects::StandardCompilerShaderLibrary());
 
     const auto candidates = FindEditorGameDataRootCandidates(root / "sdk" / "objects");
     failures += Check(candidates.size() == 2 &&
@@ -626,6 +640,24 @@ int GameDataRootTests(const std::filesystem::path& root)
     surface.shader = "def_aref"; surface.texture = "prop\\fence";
     failures += Check(complete.ResolveMaterial(surface).alphaMode == EditorMaterialAlphaMode::AlphaTest,
         "materials resolve through the configured shaders.xr");
+    // def_kolizion: collision only; the game never draws the surface.
+    surface.compilerShader = "def_shaders\\def_kolizion";
+    const EditorHistoricalMaterial collision = complete.ResolveMaterial(surface);
+    surface.compilerShader = "default";
+    const EditorHistoricalMaterial rendered = complete.ResolveMaterial(surface);
+    surface.compilerShader = "not_in_library";
+    const EditorHistoricalMaterial unknown = complete.ResolveMaterial(surface);
+    failures += Check(report.compilerShadersLoaded && report.compilerShaders == 2 &&
+        report.Summary().find("2 compiler shaders") != std::string::npos &&
+        collision.gameInvisible && collision.compilerShaderKnown && collision.compilerShaderFlags == 0x09 &&
+        collision.alphaMode == EditorMaterialAlphaMode::AlphaTest &&
+        !rendered.gameInvisible && rendered.compilerShaderKnown &&
+        !unknown.gameInvisible && !unknown.compilerShaderKnown,
+        "shaders_xrlc.xr marks surfaces without flRendering as game-invisible, nothing else");
+    surface.compilerShader = "def_shaders\\def_kolizion";
+    failures += Check(complete.IsGameInvisible(surface) &&
+        EditorHomOccluderMaterial(collision).gameInvisible,
+        "the quick check agrees; HOM surfaces are game-invisible too");
 
     EditorGameDataRoot texturesOnly;
     const std::size_t generation = texturesOnly.Generation();

@@ -256,7 +256,12 @@ std::vector<std::pair<std::string, std::string>> DescribeEditorMaterialSlot(
     add("Blender Class", m.blenderClass.empty() ? std::string("(") + ToString(m.status) + ")" : m.blenderClass);
     add("Material Status", ToString(m.status));
     add("Fidelity", std::string(ToString(m.fidelity)) + (m.fidelityNote.empty() ? "" : ": " + m.fidelityNote));
-    if (!s.compilerShader.empty()) add("Compiler Shader (xrLC)", s.compilerShader);
+    if (!s.compilerShader.empty())
+        add("Compiler Shader (xrLC)", s.compilerShader + (m.compilerShaderKnown ?
+            " [" + DescribeEditorCompilerShaderFlags(m.compilerShaderFlags) + "]" : ""));
+    if (m.gameInvisible && !m.homOccluder)
+        add("In Game", "not drawn: the compiler shader has no Rendering flag (collision or "
+            "shadow only); View > Show Game-Invisible Geometry hides it");
     if (!s.gameMaterial.empty()) add("Game Material", s.gameMaterial);
     add("Surface Texture", s.texture.empty() ? "(none)" : s.texture);
     if (m.textureFromBlender) add("Base Texture (blender)", m.textureReference);

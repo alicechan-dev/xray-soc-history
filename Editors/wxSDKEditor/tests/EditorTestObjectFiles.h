@@ -351,6 +351,25 @@ inline Bytes StandardShaderLibrary()
         MatrixRecord("000d", 1, 1, 4.0f, 2.0f));
 }
 
+// shaders_xrlc.xr: 144-byte Shader_xrLC records (Name[128], u32 flags, three
+// floats).  "default" renders (0x37); "def_shaders\def_kolizion" is
+// collision only (0x09), as in the build-1935 library.
+inline Bytes CompilerShaderRecord(const char* name, std::uint32_t flags)
+{
+    Bytes record(144, 0);
+    for (std::size_t i = 0; name[i] && i < 127; ++i) record[i] = static_cast<unsigned char>(name[i]);
+    for (int i = 0; i < 4; ++i) record[128 + i] = static_cast<unsigned char>((flags >> (8 * i)) & 255);
+    return record;
+}
+
+inline Bytes StandardCompilerShaderLibrary()
+{
+    Bytes library = CompilerShaderRecord("default", 0x37);
+    const Bytes collision = CompilerShaderRecord("def_shaders\\def_kolizion", 0x09);
+    library.insert(library.end(), collision.begin(), collision.end());
+    return library;
+}
+
 // Uncompressed A8R8G8B8 DDS from BGRA texels (one mip).
 inline Bytes BuildBgraDds(std::uint32_t width, std::uint32_t height, const Bytes& texels)
 {

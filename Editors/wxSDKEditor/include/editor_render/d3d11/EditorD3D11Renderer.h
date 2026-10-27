@@ -68,6 +68,9 @@ struct EditorD3D11RenderOptions
     EditorTextureFilter textureFilter = EditorTextureFilter::Anisotropic8;
     // false samples level 0 only (comparison against the mip chain).
     bool mipmaps = true;
+    // false skips slots the game never draws (EditorHistoricalMaterial::
+    // gameInvisible: xrLC shader without flRendering, HOM) in every pass.
+    bool drawGameInvisibleSurfaces = true;
     EditorMaterialDebugMode materialDebug = EditorMaterialDebugMode::Off;
     bool shadedMeshes = true;
     bool shadows = true;
@@ -252,6 +255,9 @@ struct EditorD3D11Diagnostics
     // eoHOM objects drawn with editor\wire, and their black edge draws.
     std::size_t homOccluderInstances = 0;
     std::size_t homEdgeDrawCalls = 0;
+    // Slots of drawn batches the game never draws, and those skipped.
+    std::size_t gameInvisibleSlots = 0;
+    std::size_t gameInvisibleSlotsSkipped = 0;
     std::string status;
 };
 

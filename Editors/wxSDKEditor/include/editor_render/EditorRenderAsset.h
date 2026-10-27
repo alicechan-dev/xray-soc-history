@@ -23,6 +23,7 @@ struct EditorRenderObjectAsset
 {
     std::string assetId;
     EditorObjectKind objectKind = EditorObjectKind::Unknown;
+    std::uint32_t objectFlags = 0;  // EOBJ_CHUNK_FLAGS of the library entry
     EditorRenderAssetReadiness readiness = EditorRenderAssetReadiness::Unsupported;
     EditorRenderBounds bounds;
     std::size_t meshCount = 0;

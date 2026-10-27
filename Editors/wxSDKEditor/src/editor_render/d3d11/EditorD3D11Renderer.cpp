@@ -560,6 +560,7 @@ public:
         UINT opaqueIndexCount = 0;
         UINT casterIndexCount = 0;  // opaque plus alpha-test indices
         bool homOccluder = false;   // eoHOM: editor\wire slots and black edges
+        bool gameInvisible = false; // some slot is EditorHistoricalMaterial::gameInvisible
         std::size_t bytes = 0;
         EditorGeometryNormal normalMinimum{};
         EditorGeometryNormal normalMaximum{};
@@ -1169,10 +1170,14 @@ public:
         }
         std::vector<std::size_t> order(groups.size());
         for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+        // Within a category, slots the game never draws follow the others,
+        // so the opaque shadow-caster prefix holds drawn surfaces only.
         std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b)
         {
             if (resource.slots[a].category != resource.slots[b].category)
                 return resource.slots[a].category < resource.slots[b].category;
+            if (resource.slots[a].material.gameInvisible != resource.slots[b].material.gameInvisible)
+                return resource.slots[b].material.gameInvisible;
             return groups[a].first < groups[b].first;
         });
         std::vector<std::uint32_t> indices;
@@ -1184,8 +1189,11 @@ public:
             MaterialSlot slot = std::move(resource.slots[index]);
             slot.startIndex = static_cast<UINT>(indices.size());
             indices.insert(indices.end(), groups[index].second.begin(), groups[index].second.end());
-            if (slot.category == 0) resource.opaqueIndexCount = static_cast<UINT>(indices.size());
-            if (slot.category <= 1) resource.casterIndexCount = static_cast<UINT>(indices.size());
+            // Surfaces the game never draws cast no preview shadow.
+            const bool caster = !slot.material.gameInvisible;
+            if (slot.category == 0 && caster) resource.opaqueIndexCount = static_cast<UINT>(indices.size());
+            if (slot.category <= 1 && caster) resource.casterIndexCount = static_cast<UINT>(indices.size());
+            resource.gameInvisible |= slot.material.gameInvisible;
             ordered.push_back(std::move(slot));
         }
         resource.slots = std::move(ordered);
@@ -2030,6 +2038,23 @@ public:
             { start = 0; indexCount = resource.indexCount; return true; }, draws);
     }
 
+    // Clay, wireframe and clay shadows with game-invisible surfaces hidden:
+    // every other slot's range, without material state.
+    bool DrawVisibleSlots(const Geometry& resource,
+        const EditorRenderBatchCollection& collection, const EditorRenderBatch& batch,
+        std::size_t count, UINT bulkBase, bool bulk, std::size_t chunkSize,
+        std::size_t& draws)
+    {
+        return DrawBatchRanges(resource, collection, batch, count, bulkBase, bulk,
+            chunkSize, resource.slots.size(), [&](std::size_t index, UINT& start, UINT& indexCount)
+            {
+                const MaterialSlot& slot = resource.slots[index];
+                if (slot.material.gameInvisible) return false;
+                start = slot.startIndex; indexCount = slot.indexCount;
+                return true;
+            }, draws);
+    }
+
     void DrawOverlayLines(const EditorRenderOverlayBatch& overlay,
         bool depthTest)
     {
@@ -2382,6 +2407,7 @@ public:
         // requests carry that order as their priority; uploads have their own
         // per-frame budget.
         const bool textured = options.texturedPreview && options.filledMeshes;
+        const bool hideInvisible = !options.drawGameInvisibleSurfaces;
         textureUploadStarted = Clock::now();
         if (textured)
         {
@@ -2480,8 +2506,11 @@ public:
                 if(count==0){++diagnostics.shadowBatchesSkipped;continue;}
                 std::size_t draws=0;
                 const bool drawn = !textured ?
-                    DrawBatchInstances(resource,shadowBatches,batch,count,
-                        shadowInstanceBase,bulk,chunkSize,draws) :
+                    (hideInvisible && resource.gameInvisible ?
+                        DrawVisibleSlots(resource,shadowBatches,batch,count,
+                            shadowInstanceBase,bulk,chunkSize,draws) :
+                        DrawBatchInstances(resource,shadowBatches,batch,count,
+                            shadowInstanceBase,bulk,chunkSize,draws)) :
                     DrawBatchRanges(resource,shadowBatches,batch,count,shadowInstanceBase,
                         bulk,chunkSize,resource.slots.size()+1,
                         [&](std::size_t index, UINT& first, UINT& indexCount)
@@ -2491,7 +2520,7 @@ public:
                             else
                             {
                                 const MaterialSlot& slot = resource.slots[index - 1];
-                                if (slot.category != 1) return false;
+                                if (slot.category != 1 || slot.material.gameInvisible) return false;
                                 first = slot.startIndex; indexCount = slot.indexCount;
                                 if (slot.display == SlotDisplay::Textured)
                                 {
@@ -2590,8 +2619,11 @@ public:
                 {
                     if (wanted != boundState)
                     { context->RSSetState(wanted); boundState = wanted; }
-                    drawn = DrawBatchInstances(resource, mainBatches, batch,
-                        batch.instanceCount, 0, bulk, chunkSize, draws);
+                    drawn = hideInvisible && resource.gameInvisible ?
+                        DrawVisibleSlots(resource, mainBatches, batch, batch.instanceCount, 0,
+                            bulk, chunkSize, draws) :
+                        DrawBatchInstances(resource, mainBatches, batch,
+                            batch.instanceCount, 0, bulk, chunkSize, draws);
                 }
                 else
                 {
@@ -2601,6 +2633,11 @@ public:
                         [&](std::size_t index, UINT& first, UINT& indexCount)
                         {
                             const MaterialSlot& slot = resource.slots[index];
+                            if (slot.material.gameInvisible)
+                            {
+                                ++diagnostics.gameInvisibleSlots;
+                                if (hideInvisible) { ++diagnostics.gameInvisibleSlotsSkipped; return false; }
+                            }
                             if (slot.category == 2) { blended = true; return false; }
                             BindSlot(slot, wanted, bound);
                             first = slot.startIndex; indexCount = slot.indexCount;
@@ -2696,7 +2733,8 @@ public:
                     [&](std::size_t index, UINT& first, UINT& indexCount)
                     {
                         const MaterialSlot& slot = resource.slots[index];
-                        if (slot.category != 2) return false;
+                        if (slot.category != 2 || (hideInvisible && slot.material.gameInvisible))
+                            return false;
                         BindSlot(slot, wanted, bound);
                         first = slot.startIndex; indexCount = slot.indexCount;
                         return true;

@@ -204,7 +204,49 @@ struct EditorHistoricalMaterial
     // Surface of a HOM occluder, drawn with editor\wire (see
     // EditorHomOccluderMaterial) instead of its own shader.
     bool homOccluder = false;
+    // The surface's xrLC compiler shader as found in shaders_xrlc.xr.  Without
+    // flRendering the level compiler leaves its faces out of the visible
+    // geometry (collision or shadow only): the game never draws them, while
+    // the build-1935 editor drew them with the engine shader.
+    bool compilerShaderKnown = false;
+    std::uint32_t compilerShaderFlags = 0;
+    bool gameInvisible = false;
 };
+
+// Shader_xrLC flags (Editors/ECore/Engine/Shader_xrLC.h).
+constexpr std::uint32_t EditorCompilerShaderCollision = 1u << 0;
+constexpr std::uint32_t EditorCompilerShaderRendering = 1u << 1;
+
+struct EditorCompilerShader
+{
+    std::string name;
+    std::uint32_t flags = 0;
+};
+
+// shaders_xrlc.xr, the level compiler's library (Shader_xrLC_LIB::Load): a
+// flat array of 144-byte Shader_xrLC records (char Name[128], u32 flags,
+// float vert_translucency, vert_ambient, lm_density).  Names match
+// case-insensitively, as Shader_xrLC_LIB::Get does with stricmp.
+class EditorHistoricalCompilerShaderLibrary
+{
+public:
+    static constexpr std::size_t RecordBytes = 144;
+    bool Load(const std::filesystem::path& file, std::string* reason = nullptr);
+    bool Parse(const std::uint8_t* data, std::size_t size, std::string* reason = nullptr);
+    void Clear();
+
+    bool IsLoaded() const { return loaded_; }
+    std::size_t Count() const { return shaders_.size(); }
+    const EditorCompilerShader* Find(std::string_view name) const;
+
+private:
+    std::vector<EditorCompilerShader> shaders_;
+    std::unordered_map<std::string, std::size_t> byName_;  // lower-case name
+    bool loaded_ = false;
+};
+
+// "Collision, Rendering, ..." in Shader_xrLC flag order.
+std::string DescribeEditorCompilerShaderFlags(std::uint32_t flags);
 
 // CEditableObject::eoHOM (Editors/ECore/Editor/EditObject.h): the object is
 // an occlusion mesh.  The level builder writes it only to level.hom

@@ -89,9 +89,12 @@ struct TextureAudit
     bool base = false;               // referenced as a base texture
     std::string reason;
     std::string sequence;            // "<id>.seq": the frame drawn at time 0
-    double belowOpaque = -1.0;       // single level: share of texels with alpha < 255
+    double belowOpaque = -1.0;       // share of level-0 texels with alpha < 255
     std::set<std::string> shaders, assets, levels;
     std::set<std::string> alphaModes;  // of the surfaces using it as a base texture
+    // "asset: surface (shader)" of surfaces that draw it without alpha test
+    // or blending: transparent texels then show their color (BC1: black).
+    std::set<std::string> opaqueUses;
 };
 
 struct AssetAudit
@@ -242,6 +245,9 @@ int main(int argc, char** argv)
         unusedSurfaces = 0, multiTcSurfaces = 0, alphaTested = 0, unlit = 0,
         detailSurfaces = 0, literalBase = 0, whiteBase = 0, meshes = 0, homSurfaces = 0;
     std::vector<std::string> homAssets;
+    // Surfaces whose xrLC shader lacks flRendering, by compiler shader.
+    std::map<std::string, std::size_t> gameInvisibleShaders;
+    std::set<std::string> gameInvisibleAssets;
     for (const EditorRenderObjectAsset& asset : registry.Assets())
     {
         if (asset.objectKind != EditorObjectKind::Static) { ++decodeStatus["skeletal/other"]; continue; }
@@ -283,6 +289,11 @@ int main(int argc, char** argv)
                 ++homSurfaces;
             }
             audit.materials.push_back(material);
+            if (material.gameInvisible && !material.homOccluder)
+            {
+                ++gameInvisibleShaders[surface.compilerShader];
+                gameInvisibleAssets.insert(asset.assetId);
+            }
             ++surfaces;
             twoSided += surface.TwoSided() ? 1u : 0u;
             multiTcSurfaces += surface.textureCoordinateSets > 1 ? 1u : 0u;
@@ -306,6 +317,9 @@ int main(int argc, char** argv)
                 TextureAudit& texture = textures[material.textureId];
                 texture.base = true;
                 texture.alphaModes.insert(ToString(material.alphaMode));
+                if (material.alphaMode == EditorMaterialAlphaMode::Opaque)
+                    texture.opaqueUses.insert(asset.assetId + ": " + surface.name + " (" +
+                        surface.shader + ")");
                 texture.shaders.insert(surface.shader);
                 texture.assets.insert(asset.assetId);
             }
@@ -334,6 +348,12 @@ int main(int argc, char** argv)
     std::printf("  HOM occluder objects (eoHOM, drawn with editor\\wire, textures not loaded) %zu,"
         " surfaces %zu\n", homAssets.size(), homSurfaces);
     for (const std::string& id : homAssets) std::printf("    %s\n", id.c_str());
+    std::size_t gameInvisibleSurfaces = 0;
+    for (const auto& entry : gameInvisibleShaders) gameInvisibleSurfaces += entry.second;
+    std::printf("  surfaces the game never draws (xrLC shader without Rendering; %s): %zu in %zu assets\n",
+        gameData.Report().compilerShadersLoaded ? "shaders_xrlc.xr loaded" : "shaders_xrlc.xr absent",
+        gameInvisibleSurfaces, gameInvisibleAssets.size());
+    PrintCounts("by compiler shader", gameInvisibleShaders);
     PrintCounts("layout", sourceChunks);
     PrintCounts("material status", materialStatus);
     PrintCounts("alpha mode", alphaModes);
@@ -368,10 +388,9 @@ int main(int argc, char** argv)
         audit.sourceMips = texture.mips.size();
         ++formats[texture.sourceFormat];
         alphaFormats += texture.alphaChannel ? 1u : 0u;
-        if (audit.sourceMips == 1)
+        audit.belowOpaque = 0.0;
+        if (EditorTextureHasTransparentTexels(texture))
         {
-            // What the texture working set uploads (EditorTextureWorkingSet::Load).
-            ++singleLevel;
             EditorDdsTexture top = texture;
             if (top.format == EditorTextureFormat::BGRA8 ||
                 DecompressEditorBlockTexture(top, std::size_t{64} << 20))
@@ -383,6 +402,12 @@ int main(int argc, char** argv)
                         below += top.bytes[level.offset + y * level.rowPitch + x * 4 + 3] < 255 ? 1u : 0u;
                 audit.belowOpaque = static_cast<double>(below) / (level.width * level.height);
             }
+            else audit.belowOpaque = -1.0;  // transparent, share unknown (unaligned BC)
+        }
+        if (audit.sourceMips == 1)
+        {
+            // What the texture working set uploads (EditorTextureWorkingSet::Load).
+            ++singleLevel;
             std::string why;
             if (GenerateEditorTextureMips(texture, {}, &why) && texture.generatedMips) ++generated;
             else
@@ -420,6 +445,20 @@ int main(int argc, char** argv)
             " %zu asset(s) | %s\n", entry.first.c_str(), audit.format.c_str(), audit.width,
             audit.height, audit.gpuMips, audit.belowOpaque * 100.0,
             modes.empty() ? "(detail only)" : modes.c_str(), audit.assets.size(), shaders.c_str());
+    }
+    // Opaque surfaces show transparent texels as their stored color (BC1
+    // transparent black), exactly as the build-1935 Blend_SET pass does.
+    std::size_t opaqueTransparent = 0;
+    for (const auto& entry : textures)
+        opaqueTransparent += entry.second.belowOpaque != 0.0 && !entry.second.opaqueUses.empty() ? 1u : 0u;
+    std::printf("  textures with transparent texels drawn by opaque surfaces: %zu\n", opaqueTransparent);
+    for (const auto& entry : textures)
+    {
+        const TextureAudit& audit = entry.second;
+        if (audit.belowOpaque == 0.0 || audit.opaqueUses.empty()) continue;
+        std::printf("    %s: %s %ux%u, %zu level(s), alpha < 255: %.1f%%\n", entry.first.c_str(),
+            audit.format.c_str(), audit.width, audit.height, audit.sourceMips, audit.belowOpaque * 100.0);
+        for (const auto& use : audit.opaqueUses) std::printf("      %s\n", use.c_str());
     }
     std::size_t sequences = 0;
     for (const auto& entry : textures) sequences += entry.second.sequence.empty() ? 0u : 1u;

@@ -55,4 +55,11 @@ EditorRenderScene BuildHistoricalRenderScene(
     const EditorRenderAssetRegistry& registry,
     const std::string& selectedStableId = {});
 
+// View > Show Game-Invisible Geometry off: a copy of `scene` whose instances of eoHOM
+// assets are not visible (not drawn, decoded or picked).  The game never
+// draws them; the build-1935 editor always did.  `hidden` receives how many
+// instances were hidden.
+EditorRenderScene HideEditorHomOccluders(const EditorRenderScene& scene,
+    const EditorRenderAssetRegistry& registry, std::size_t* hidden = nullptr);
+
 #endif

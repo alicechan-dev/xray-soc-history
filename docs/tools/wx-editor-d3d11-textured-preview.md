@@ -41,7 +41,8 @@ Per frame, a slot settles into one display state:
 | Unsupported blender | cyan checker |
 | No UVs | flat yellow |
 | Unassigned faces | flat grey |
-| HOM occluder (`eoHOM`) | `editor\wire`: unlit white, black edges, no texture, no UVs needed |
+| HOM occluder (`eoHOM`) | `editor\wire`: unlit white, black edges, no texture, no UVs needed; hidden by View > Show Game-Invisible Geometry |
+| xrLC shader without `flRendering` | as its engine shader, as build 1935 drew it; hidden by View > Show Game-Invisible Geometry |
 
 ## Shading
 

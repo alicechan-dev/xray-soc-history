@@ -24,7 +24,11 @@ immutable geometry is reused.
 
 Rendering is static triangles with semantic selection color, optional
 wireframe overlay, configurable back-face culling (mirrored instances keep
-correct winding), and direct static-mesh triangle picking for selection. With
+correct winding), and direct static-mesh triangle picking for selection.
+Picking follows what is drawn: with culling on, back faces of one-sided
+surfaces are skipped (mirrored instances compensated, two-sided surfaces
+always count), and surfaces hidden by View > Show Game-Invisible Geometry
+are passed through. With
 the textured preview (the default), each asset is drawn per material slot.
 Slots use the historical surface texture, the blender's alpha test or
 blending, and the two-sided flag. Fallback colors cover missing textures,

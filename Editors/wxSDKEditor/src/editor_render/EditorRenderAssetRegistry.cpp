@@ -11,6 +11,7 @@ bool EditorRenderAssetRegistry::Build(const EditorObjectLibrary& library,
     for (const auto& entry : library.Entries()) {
         EditorRenderObjectAsset asset;
         asset.assetId = entry.referenceId; asset.objectKind = entry.kind;
+        asset.objectFlags = entry.flags;
         asset.bounds = entry.bounds; asset.meshCount = entry.meshCount;
         asset.surfaceCount = entry.surfaceCount; asset.sourceRelativeFile = entry.sourceRelativeFile;
         asset.meshes = entry.meshes; asset.diagnostics = entry.diagnostics;

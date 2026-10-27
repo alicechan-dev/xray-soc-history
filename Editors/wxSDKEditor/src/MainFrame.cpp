@@ -152,6 +152,7 @@ enum
     ,IdMaterialDebugUnlit
     ,IdMaterialDebugNormalRgb
     ,IdMaterialDebugShadowFactor
+    ,IdToggleHomOccluders
 };
 
 const char* SceneTreePane = "scene_tree";
@@ -173,6 +174,7 @@ const char* ShadingModeKey = "/viewport/shading_mode";
 const char* StudioSpecularKey = "/viewport/studio_specular";
 const char* KeyLightFollowsCameraKey = "/viewport/key_light_follows_camera";
 const char* LightingRigKey = "/viewport/lighting_rig";
+const char* GameInvisibleKey = "/viewport/show_game_invisible";
 const char* LightAzimuthKey = "/viewport/light_azimuth";
 const char* LightElevationKey = "/viewport/light_elevation";
 const char* AmbientStrengthKey = "/viewport/ambient_strength";
@@ -284,6 +286,7 @@ void wxSDKEditorFrame::CreateMenus()
     viewMenu->AppendCheckItem(IdToggleRuntimeMarkerDepth,
         "&Depth Test Runtime Markers");
     viewMenu->AppendCheckItem(IdToggleObjectBounds, "Object &Bounds");
+    viewMenu->AppendCheckItem(IdToggleHomOccluders, "Show &Game-Invisible Geometry");
     viewMenu->AppendCheckItem(IdToggleRenderAssetDiagnostics,
         "Render Asset &Diagnostics");
     viewMenu->AppendCheckItem(IdToggleRealMeshWireframe,
@@ -584,6 +587,20 @@ void wxSDKEditorFrame::CreateMenus()
     Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
         event.Check(event.GetId()-IdFilterPoint==static_cast<int>(viewport_->TextureFilter()));
     },IdFilterPoint,IdFilterAnisotropic16);
+    Bind(wxEVT_MENU,[this](wxCommandEvent&){
+        // The build-1935 editor drew HOM occluders and surfaces whose xrLC
+        // shader is not rendered; the game draws neither.  Saved in wxConfig.
+        viewport_->SetGameInvisibleVisible(!viewport_->IsGameInvisibleVisible());
+        wxConfig config("wxSDKEditor");
+        config.Write(GameInvisibleKey,viewport_->IsGameInvisibleVisible());config.Flush();
+        SetStatusText(viewport_->IsGameInvisibleVisible() ?
+            wxString("Game-invisible geometry shown, as build 1935 drew it") :
+            wxString::Format("Game-invisible geometry hidden: %zu HOM occluder instance(s) and "
+                "surfaces whose xrLC shader is not rendered", viewport_->HiddenHomOccluders()));
+    },IdToggleHomOccluders);
+    Bind(wxEVT_UPDATE_UI,[this](wxUpdateUIEvent& event){
+        event.Check(viewport_->IsGameInvisibleVisible());
+    },IdToggleHomOccluders);
     Bind(wxEVT_MENU,[this](wxCommandEvent&){
         viewport_->SetMipmapsEnabled(!viewport_->AreMipmapsEnabled());
         wxConfig config("wxSDKEditor");
@@ -934,6 +951,9 @@ void wxSDKEditorFrame::CreateWorkspace()
         if(previewMode>=static_cast<long>(EditorViewportPreviewMode::UnlitTextured)&&
             previewMode<=static_cast<long>(EditorViewportPreviewMode::Wireframe))
             viewport_->SetPreviewMode(static_cast<EditorViewportPreviewMode>(previewMode));
+        bool gameInvisible=true;
+        config.Read(GameInvisibleKey,&gameInvisible,true);
+        viewport_->SetGameInvisibleVisible(gameInvisible);
         long rig=static_cast<long>(EditorLightingRig::Studio);
         config.Read(LightingRigKey,&rig,rig);
         if(rig==static_cast<long>(EditorLightingRig::LibraryPreview)&&!viewport_->IsUnlit())

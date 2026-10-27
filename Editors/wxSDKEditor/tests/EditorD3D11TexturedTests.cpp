@@ -5,6 +5,7 @@
 #include "editor_render/EditorRenderProjection.h"
 #include "editor_render/EditorRenderScene.h"
 #include "editor_render/EditorSolidShading.h"
+#include "editor_render/EditorStaticMeshPicking.h"
 #include "editor_render/EditorTextureWorkingSet.h"
 #include "editor_render/d3d11/EditorD3D11Renderer.h"
 #include "editor_view/EditorViewportState.h"
@@ -303,6 +304,11 @@ struct Fixture
         { ok = ok && Write(objects / (std::string(name) + ".object"),
             BuildObject({mesh}, false, 0x0011, surfaces, 0x0907, EditorObjectHomFlag)); };
         homObject("hom", UvQuad(), {Surface("s", "def_aref", "test\\homonly")});
+        // xrLC def_kolizion: collision only, never drawn by the game.
+        SurfaceSpec collision = Surface("s", "default", "test\\red");
+        collision.compilerShader = "def_shaders\\def_kolizion";
+        object("collisionwall", UvQuad(), {collision});
+        ok = ok && Write(root / "gamedata" / "shaders_xrlc.xr", StandardCompilerShaderLibrary());
         homObject("homplate", UvPlate(1.5f, 1), {Surface("s", "default", "test\\gray")});
         if (!ok) return false;
         std::string reason;
@@ -508,6 +514,35 @@ bool RunTexturedRendererTests()
             "fallback slots are counted by cause");
         ok &= Check(textures.Statistics().missing >= 1 && textures.Statistics().unsupported >= 1 &&
             textures.Statistics().malformed >= 1, "the working set records each failure");
+    }
+
+    // A surface whose xrLC shader is not rendered draws as build 1935 drew it
+    // (here opaque red) until game-invisible surfaces are hidden; hidden, it
+    // is not drawn in any mode and a click passes through it.
+    {
+        Image shown, hidden, clay;
+        render({fixture.Instance("collisionwall", 0, 0, 0)}, Textured(), shown, front);
+        EditorD3D11RenderOptions hide = Textured();
+        hide.drawGameInvisibleSurfaces = false;
+        render({fixture.Instance("collisionwall", 0, 0, 0)}, hide, hidden, front);
+        const auto& d = renderer.Diagnostics();
+        const bool skipped = d.gameInvisibleSlots == 1 && d.gameInvisibleSlotsSkipped == 1;
+        EditorD3D11RenderOptions hideClay = hide;
+        hideClay.texturedPreview = false;
+        render({fixture.Instance("collisionwall", 0, 0, 0)}, hideClay, clay, front);
+        ok &= Check(Close(Projected(shown, front, 0.5f, -0.5f, 0), 255, 0, 0) &&
+            IsBackground(Projected(hidden, front, 0.5f, -0.5f, 0)) && skipped &&
+            IsBackground(Projected(clay, front, 0.5f, -0.5f, 0)),
+            "game-invisible surfaces draw as specified, or not at all when hidden");
+        EditorRenderScene scene;
+        scene.Add(fixture.Instance("collisionwall", 0, 0, 0));
+        const auto point = ProjectEditorWorldPoint({0.5f, -0.5f, 0}, MakeEditorRenderFrameContext(front));
+        const EditorStaticMeshSurfaceFilter skip = [&](const EditorStaticAssetGeometry& geometry,
+            std::uint32_t surface) { return fixture.gameData.IsGameInvisible(geometry.surfaces[surface]); };
+        ok &= Check(fixture.gameData.Report().compilerShadersLoaded &&
+            PickEditorStaticMesh(scene, fixture.cache, front, point.screenX, point.screenY, true).hit &&
+            !PickEditorStaticMesh(scene, fixture.cache, front, point.screenX, point.screenY, true, skip).hit,
+            "a click passes through hidden game-invisible surfaces");
     }
 
     // HOM occluders (eoHOM) draw as CEditableObject::Render did: editor\wire
@@ -736,6 +771,39 @@ bool RunTexturedRendererTests()
             "two-sided back faces shade like front faces");
         if (!Close(twoSided, facing.r, facing.g, facing.b, 4)) { Report("two-sided", twoSided); Report("front", facing); }
         ok &= Check(renderer.Diagnostics().twoSidedSlots == 1, "one two-sided slot");
+
+        // Picking with back-face culling selects what is drawn: the culled
+        // one-sided quad is missed, the two-sided one is hit.  Mirroring
+        // flips winding, not facing: a mirrored front-facing quad is drawn
+        // and hit, a mirrored away-facing one is culled and missed.
+        EditorRenderInstance mirrored = fixture.Instance("gray", 0, -2.5f, 0);
+        mirrored.transform.sx = -1.0f;
+        EditorRenderInstance mirroredAway = fixture.Instance("onesided", 0, 2.5f, 0);
+        mirroredAway.transform.sx = -1.0f;
+        EditorRenderScene scene;
+        for (const auto& instance : {fixture.Instance("twosided", -1.5f, 0, 0),
+                 fixture.Instance("onesided", 1.5f, 0, 0), mirrored, mirroredAway})
+            scene.Add(instance);
+        Image mirroredImage;
+        render({mirrored, mirroredAway}, Textured(true), mirroredImage, front);
+        const auto pick = [&](float x, float y, bool cull)
+        {
+            const auto point = ProjectEditorWorldPoint({x, y, 0}, MakeEditorRenderFrameContext(front));
+            return PickEditorStaticMesh(scene, fixture.cache, front, point.screenX, point.screenY, cull);
+        };
+        const bool twoSidedHit = pick(-1.5f, 0, true).hit, culledMissed = !pick(1.5f, 0, true).hit,
+            unculledHit = pick(1.5f, 0, false).hit, mirroredHit = pick(0, -2.5f, true).hit,
+            mirroredDrawn = !IsBackground(Projected(mirroredImage, front, 0, -2.5f, 0)),
+            awayMissed = !pick(0, 2.5f, true).hit,
+            awayCulled = IsBackground(Projected(mirroredImage, front, 0, 2.5f, 0));
+        const bool picks = twoSidedHit && culledMissed && unculledHit && mirroredHit &&
+            mirroredDrawn && awayMissed && awayCulled;
+        ok &= Check(picks, "culled picks hit exactly the faces the renderer draws, mirrored ones included");
+        if (!picks)
+            std::cerr << "  two-sided hit " << twoSidedHit << ", culled missed " << culledMissed
+                << ", unculled hit " << unculledHit << ", mirrored hit " << mirroredHit
+                << ", mirrored drawn " << mirroredDrawn << ", mirrored away missed " << awayMissed
+                << ", mirrored away culled " << awayCulled << '\n';
     }
 
     // Mip chain selection: a quad far smaller than its 16x16 texture samples

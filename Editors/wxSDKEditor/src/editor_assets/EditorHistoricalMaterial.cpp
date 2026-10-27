@@ -353,6 +353,72 @@ const EditorHistoricalBlender* EditorHistoricalShaderLibrary::Find(
     return found == blenders_.end() ? nullptr : &found->second;
 }
 
+bool EditorHistoricalCompilerShaderLibrary::Load(const std::filesystem::path& file,
+    std::string* reason)
+{
+    Clear();
+    std::error_code error;
+    const auto bytes = std::filesystem::file_size(file, error);
+    if (error) return Fail("Compiler shader library is not readable.", reason);
+    // Shader_xrLC_LIB never holds more than a few hundred records.
+    if (bytes > 4096 * RecordBytes) return Fail("Compiler shader library exceeds the size limit.", reason);
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(bytes));
+    std::ifstream stream(file, std::ios::binary);
+    if (!stream.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())))
+        return Fail("Compiler shader library could not be read.", reason);
+    return Parse(data.data(), data.size(), reason);
+}
+
+bool EditorHistoricalCompilerShaderLibrary::Parse(const std::uint8_t* data, std::size_t size,
+    std::string* reason)
+{
+    Clear();
+    // Shader_xrLC_LIB::Load: R_ASSERT(length == count * sizeof(Shader_xrLC)).
+    if (size == 0 || size % RecordBytes != 0)
+        return Fail("Compiler shader library is not a whole number of records.", reason);
+    std::vector<EditorCompilerShader> shaders;
+    for (std::size_t offset = 0; offset < size; offset += RecordBytes)
+    {
+        const std::uint8_t* record = data + offset;
+        const void* end = std::memchr(record, 0, 128);
+        if (!end) return Fail("Compiler shader name is not terminated.", reason);
+        EditorCompilerShader shader;
+        shader.name.assign(reinterpret_cast<const char*>(record),
+            static_cast<const std::uint8_t*>(end) - record);
+        std::memcpy(&shader.flags, record + 128, 4);
+        shaders.push_back(std::move(shader));
+    }
+    shaders_ = std::move(shaders);
+    for (std::size_t i = 0; i < shaders_.size(); ++i)
+        byName_.emplace(Lower(shaders_[i].name), i);  // the first of a name wins, as Get()
+    loaded_ = true;
+    if (reason) reason->clear();
+    return true;
+}
+
+void EditorHistoricalCompilerShaderLibrary::Clear()
+{
+    shaders_.clear();
+    byName_.clear();
+    loaded_ = false;
+}
+
+const EditorCompilerShader* EditorHistoricalCompilerShaderLibrary::Find(std::string_view name) const
+{
+    const auto found = byName_.find(Lower(name));
+    return found == byName_.end() ? nullptr : &shaders_[found->second];
+}
+
+std::string DescribeEditorCompilerShaderFlags(std::uint32_t flags)
+{
+    static const char* const names[] = {"Collision", "Rendering", "OptimizeUV",
+        "LIGHT_Vertex", "LIGHT_CastShadow", "LIGHT_Sharp"};
+    std::string text;
+    for (std::size_t bit = 0; bit < 6; ++bit)
+        if (flags & (1u << bit)) text += (text.empty() ? "" : ", ") + std::string(names[bit]);
+    return text.empty() ? std::string("none") : text;
+}
+
 namespace
 {
 // Stage transform at time 0.  CMatrix::Calculate (xr_3da/SH_Matrix.cpp)
@@ -626,6 +692,9 @@ EditorHistoricalMaterial EditorHomOccluderMaterial(EditorHistoricalMaterial mate
     // Not level geometry: no light-map shadows in the game, none here.
     wire.castsShadow = false;
     wire.homOccluder = true;
+    wire.compilerShaderKnown = material.compilerShaderKnown;
+    wire.compilerShaderFlags = material.compilerShaderFlags;
+    wire.gameInvisible = true;  // level.hom only
     wire.fidelityNote = "HOM occluder: drawn with editor\\wire (unlit white, black edges); "
         "the surface shader is not used and the game does not draw the object.";
     return wire;

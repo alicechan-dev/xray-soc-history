@@ -26,6 +26,10 @@ struct EditorGameDataRootReport
     std::size_t blenders = 0;
     std::string textureReason;
     std::string shaderReason;
+    // shaders_xrlc.xr beside shaders.xr (optional): which surfaces the game draws.
+    bool compilerShadersLoaded = false;
+    std::size_t compilerShaders = 0;
+    std::string compilerShaderReason;
     bool descriptionsLoaded = false;  // textures.ltx (metadata only)
     std::size_t associations = 0;
     std::size_t specifications = 0;
@@ -59,7 +63,10 @@ public:
     const EditorGameDataRootReport& Report() const { return report_; }
     const EditorHistoricalTextureCatalog& Textures() const { return textures_; }
     const EditorHistoricalShaderLibrary& Shaders() const { return shaders_; }
+    const EditorHistoricalCompilerShaderLibrary& CompilerShaders() const { return compilerShaders_; }
     const EditorTextureDescriptions& Descriptions() const { return descriptions_; }
+    // The surface's xrLC shader has no flRendering (collision or shadow only).
+    bool IsGameInvisible(const EditorHistoricalSurface& surface) const;
     // Changes whenever the configuration changes; caches keyed on materials
     // or textures compare it to invalidate.
     std::size_t Generation() const { return generation_; }
@@ -70,6 +77,7 @@ private:
     EditorGameDataRootReport report_;
     EditorHistoricalTextureCatalog textures_;
     EditorHistoricalShaderLibrary shaders_;
+    EditorHistoricalCompilerShaderLibrary compilerShaders_;
     EditorTextureDescriptions descriptions_;
     std::size_t generation_ = 0;
 };

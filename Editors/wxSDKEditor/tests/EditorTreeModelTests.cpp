@@ -860,8 +860,15 @@ int AuditEditorObjectLibrary(const std::filesystem::path& libraryRoot,
 int DiagnoseFramedObject(const std::filesystem::path& libraryRoot,
     const std::filesystem::path& sceneFile, const std::string& objectName);
 
+int TraceEditorSceneRays(const std::filesystem::path& libraryRoot,
+    const std::filesystem::path& sceneFile, const std::filesystem::path& gameDataRoot,
+    float x, float y, float z, float pitchMinimum, float pitchMaximum);
+
 int main(int argc, char** argv)
 {
+    if (argc == 10 && std::string(argv[1]) == "--trace-rays")
+        return TraceEditorSceneRays(argv[2], argv[3], argv[4], std::stof(argv[5]),
+            std::stof(argv[6]), std::stof(argv[7]), std::stof(argv[8]), std::stof(argv[9]));
     if (argc == 5 && std::string(argv[1]) == "--diagnose-framed-object")
         return DiagnoseFramedObject(argv[2], argv[3], argv[4]);
     if (argc == 4 && std::string(argv[1]) == "--audit-object-library")

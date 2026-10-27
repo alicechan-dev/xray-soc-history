@@ -32,7 +32,8 @@ Each surface is a slot in the list. Slots with warnings are prefixed with
 |---|---|
 | Surface, Engine Shader, Blender Class | from the `.object` and `shaders.xr` |
 | Material Status, Fidelity | resolver status and fidelity note |
-| Compiler Shader, Game Material | xrLC shader and game material as stored |
+| Compiler Shader, Game Material | xrLC shader and game material as stored; the xrLC shader's `shaders_xrlc.xr` flags in brackets |
+| In Game | for an xrLC shader without Rendering: "not drawn" (collision or shadow only) |
 | Surface Texture, Base Texture (blender) | the surface reference, and a blender's own texture if it replaces it |
 | Texture Status, Texture File | working-set state (Queued, Ready, Resident, Missing, ...) or catalog resolution |
 | Dimensions, Format, Mip Levels | when the viewport has loaded the texture; generated levels are marked |

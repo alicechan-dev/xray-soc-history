@@ -125,7 +125,44 @@ as plain geometry.
 Without this, HOM meshes drew their placeholder surface shader. For
 example, `lex\lex_escape_homa` in `l01_escape` is a 650 x 490 m occluder
 with `def_shaders\def_aref` and `mtl\mtl_fence4` mapped at about 3 texels
-per metre. It drew as large flat brown slabs and bars over the level.
+per metre. It drew as large flat brown slabs and bars over the level. One
+of its pieces plugs the trader bunker's doorway, hiding the stairs down.
+
+View > Show Game-Invisible Geometry hides them (see below).
+
+### Surfaces the game never draws (xrLC `flRendering`)
+
+Every surface also names a level-compiler shader (`m_ShaderXRLCName`). The
+game-data root reads `shaders_xrlc.xr`, `Shader_xrLC_LIB`'s flat array of
+144-byte `Shader_xrLC` records: `Name[128]`, flags, `vert_translucency`,
+`vert_ambient`, `lm_density` (`Editors/ECore/Engine/Shader_xrLC.h`). Names
+match case-insensitively, as `Shader_xrLC_LIB::Get` does with `stricmp`.
+xrLC skips faces whose shader lacks `flRendering`
+(`if (!F->Shader().flags.bRendering) continue;`): they are collision or
+shadow only and the game never draws them. The build-1935 editor still drew
+them with their engine shader; it loaded the library only for building.
+
+Such a material is `gameInvisible`, with `compilerShaderKnown` and
+`compilerShaderFlags` for the Material Inspector. On the local data, 147
+surfaces in 104 assets: `def_shaders\def_kolizion` 33 (collision walls,
+flags Collision, LIGHT_Vertex), `flora\flora_collision` 113 (tree collision
+shapes) and `props\invisible_shadow` 1. One `def_kolizion` surface of
+`lex\lex_escape_zabor` is an invisible boundary wall of 55,000 m² around
+`l01_escape`. Its engine shader is opaque `def_shaders\def_vertex` and its
+texture `prop\prop_Lampa_G_red` is 8 x 8 and fully transparent, so the
+build-1935 editor, and this preview with the switch on, drew it as solid
+black.
+
+View > Show Game-Invisible Geometry (on by default, as build 1935 drew
+it; saved in `wxConfig`) hides what the game never draws. Off:
+* `HideEditorHomOccluders` marks the instances of `eoHOM` assets invisible:
+  not drawn, decoded, framed against or picked;
+* the renderer skips `gameInvisible` slots in the main, late, wireframe
+  and clay passes (`drawGameInvisibleSurfaces`), and clicks pass through
+  them (`EditorStaticMeshRay::skipSurface`).
+
+`gameInvisible` slots are sorted after the other slots of their category
+and never cast preview shadows. The historical editor had no such switch.
 
 ## Fidelity levels
 

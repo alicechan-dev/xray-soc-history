@@ -1,5 +1,6 @@
 #include "editor_render/EditorRenderScene.h"
 
+#include "editor_assets/EditorHistoricalMaterial.h"
 #include "editor_assets/EditorObjectLibrary.h"
 #include "editor_model/EditorItemType.h"
 #include "editor_model/EditorTreeModel.h"
@@ -63,4 +64,24 @@ EditorRenderScene BuildHistoricalRenderScene(
         scene.Add(std::move(instance));
     }
     return scene;
+}
+
+EditorRenderScene HideEditorHomOccluders(const EditorRenderScene& scene,
+    const EditorRenderAssetRegistry& registry, std::size_t* hidden)
+{
+    EditorRenderScene result;
+    std::size_t count = 0;
+    for (EditorRenderInstance instance : scene.Instances())
+    {
+        const EditorRenderObjectAsset* asset =
+            instance.assetId.empty() ? nullptr : registry.Find(instance.assetId);
+        if (instance.visible && asset && (asset->objectFlags & EditorObjectHomFlag))
+        {
+            instance.visible = false;
+            ++count;
+        }
+        result.Add(std::move(instance));
+    }
+    if (hidden) *hidden = count;
+    return result;
 }

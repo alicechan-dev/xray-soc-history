@@ -220,14 +220,15 @@ void wxEditorViewport::SetRenderScene(EditorRenderScene scene,
     EditorRenderAssetRegistry* assets,
     EditorRenderGeometryCache* geometryCache)
 {
-    renderScene_ = std::move(scene);
+    sceneSource_ = std::move(scene);
+    renderAssets_ = assets;
+    ApplyViewFilters();
     const std::size_t generation = assets ? assets->Generation() : 0;
     if (generation != renderAssetGeneration_)
     {
         d3dRenderer_.ClearGeometryCache();
         renderAssetGeneration_ = generation;
     }
-    renderAssets_ = assets;
     geometryCache_ = geometryCache;
     // A different set of assets (another level, or objects added or removed)
     // starts a new texture working set: queued and decoded-but-unuploaded
@@ -250,6 +251,32 @@ void wxEditorViewport::SetRenderScene(EditorRenderScene scene,
     d3dRenderer_.BindTextures(&textureSet_);
     d3dRenderer_.SetScene(renderScene_);
     Refresh(false);
+}
+
+void wxEditorViewport::SetGameInvisibleVisible(bool visible)
+{
+    if (visible == gameInvisibleVisible_) return;
+    gameInvisibleVisible_ = visible;
+    d3dOptions_.drawGameInvisibleSurfaces = visible;
+    ApplyViewFilters();
+    PrepareActiveSceneGeometry();
+    d3dRenderer_.SetScene(renderScene_);
+    Refresh(false);
+}
+
+void wxEditorViewport::ApplyViewFilters()
+{
+    hiddenHomOccluders_ = 0;
+    renderScene_ = gameInvisibleVisible_ || !renderAssets_ ? sceneSource_ :
+        HideEditorHomOccluders(sceneSource_, *renderAssets_, &hiddenHomOccluders_);
+}
+
+EditorStaticMeshSurfaceFilter wxEditorViewport::HiddenSurfaceFilter() const
+{
+    const EditorGameDataRoot* root = textureSet_.Root();
+    if (gameInvisibleVisible_ || !root) return {};
+    return [root](const EditorStaticAssetGeometry& geometry, std::uint32_t surface)
+    { return root->IsGameInvisible(geometry.surfaces[surface]); };
 }
 
 void wxEditorViewport::TogglePreviewLabels()
@@ -999,7 +1026,8 @@ void wxEditorViewport::OnMouseButton(wxMouseEvent& event)
             const EditorStaticMeshPickResult meshPick = geometryCache_
                 ? PickEditorStaticMesh(renderScene_,*geometryCache_,
                     controller_.State(),static_cast<float>(event.GetX()),
-                    static_cast<float>(event.GetY()))
+                    static_cast<float>(event.GetY()),d3dOptions_.backfaceCulling,
+                    HiddenSurfaceFilter())
                 : EditorStaticMeshPickResult{};
             selectionHandler_(meshPick.hit ? meshPick.logicalPath :
                 controller_.OnPrimaryClick(event.GetX(),event.GetY()));
